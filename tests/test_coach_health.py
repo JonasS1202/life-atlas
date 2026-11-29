@@ -506,6 +506,68 @@ class CoachHealthUnit(unittest.TestCase):
         self.assertNotIn("intraday_avg_hr", act_sparse)
         self.assertNotIn("hr_source", act_sparse)
 
+    def test_google_health_scope_isolation_and_403_disallowed_scopes_fail_fast(self):
+        from unittest import mock
+        from atlas_lib import gcal_provider
+
+        # 1. Both Google Health and Google Calendar authorize URLs enforce include_granted_scopes=false
+        gh_url = coach_connectors.build_google_health_authorize_url(
+            "12345.apps.googleusercontent.com", "http://127.0.0.1:8765/google-health-callback", "st-1", "ch-1"
+        )
+        self.assertIn("include_granted_scopes=false", gh_url)
+        self.assertNotIn("include_granted_scopes=true", gh_url)
+
+        gcal_url = gcal_provider.build_gcal_authorize_url(
+            "12345.apps.googleusercontent.com", "http://127.0.0.1:8765/gcal-callback", "st-2", "ch-2"
+        )
+        self.assertIn("include_granted_scopes=false", gcal_url)
+        self.assertNotIn("include_granted_scopes=true", gcal_url)
+
+        # 2. Stored token scopes containing calendar/drive immediately flag disallowed_oauth_scopes
+        env = {
+            "GOOGLE_HEALTH_CLIENT_ID": "12345.apps.googleusercontent.com",
+            "GOOGLE_HEALTH_CLIENT_SECRET": "demo-secret",
+            "GOOGLE_HEALTH_ACCESS_TOKEN": "tok-demo",
+            "GOOGLE_HEALTH_REFRESH_TOKEN": "rtok-demo",
+            "GOOGLE_HEALTH_EXPIRES_AT": str(int(time.time() + 3600)),
+            "GOOGLE_HEALTH_REFRESH_ISSUED_AT": str(int(time.time() - 86400)),
+            "GOOGLE_HEALTH_SCOPES": "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/googlehealth.sleep.readonly",
+        }
+        coach_connectors.save_secret_env(self.brain, "google_health", env)
+        st_bad = coach_connectors.google_health_token_status(self.brain)
+        self.assertTrue(st_bad["needs_renew"])
+        self.assertFalse(st_bad["connected"])
+        self.assertEqual(st_bad["auth_error"], "disallowed_oauth_scopes")
+
+        # 3. Runtime HTTP 403 DISALLOWED_OAUTH_SCOPES fails fast after 1 API call and surfaces warning
+        env["GOOGLE_HEALTH_SCOPES"] = "https://www.googleapis.com/auth/googlehealth.sleep.readonly"
+        coach_connectors.save_secret_env(self.brain, "google_health", env)
+        err_403_payload = {
+            "error": {
+                "code": 403,
+                "message": "Request contains disallowed OAuth scope(s).",
+                "status": "PERMISSION_DENIED",
+                "details": [{
+                    "reason": "DISALLOWED_OAUTH_SCOPES",
+                    "domain": "health.googleapis.com",
+                    "metadata": {"disallowed_scopes": "cl,drive"},
+                }],
+            }
+        }
+        with mock.patch.object(coach_connectors, "_gh_api_get", return_value=(403, err_403_payload)) as m_get:
+            store = health_engine.load_biometrics_store(self.brain)
+            res = coach_connectors.pull_all_wellness_into_biometrics(
+                self.brain, store, days=7, intraday_days=7, execute=True, today=dt.date(2026, 11, 29)
+            )
+            # Must fail fast on first stream instead of firing all 15+ endpoints
+            self.assertEqual(m_get.call_count, 1)
+            self.assertIn("google_health_disallowed_scopes", res["auth_warnings"])
+            self.assertEqual(res["imported_days"], 0)
+        st_after = coach_connectors.google_health_token_status(self.brain)
+        self.assertEqual(st_after["auth_error"], "disallowed_oauth_scopes")
+        self.assertTrue(st_after["needs_renew"])
+        self.assertFalse(st_after["connected"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2,6 +2,12 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [2.0.2] - 2026-11-29
+
+- **Google Health API v4 OAuth Scope Isolation & Fail-Fast 403 Diagnostics (`atlas_lib/coach_connectors.py`, `atlas_lib/gcal_provider.py`, `atlas_lib/cli_coach.py`):**
+  - **Strict Scope Isolation (`include_granted_scopes=false`):** Switched both `build_google_health_authorize_url()` and `build_gcal_authorize_url()` from `include_granted_scopes=true` to `include_granted_scopes=false`. When Google Health shares a Google Cloud Desktop OAuth client with Google Calendar or Google Drive, Google no longer bundles `calendar`/`drive` scopes into the Health token (which `health.googleapis.com/v4` strictly rejects with `HTTP 403 DISALLOWED_OAUTH_SCOPES`), while leaving separate Calendar/Drive refresh tokens untouched.
+  - **Fail-Fast HTTP 403/401 Detection & Clear Renew Prompts:** `_gh_api_get()`/`_gh_api_post()` now parse error payloads instead of silently returning `{}`; `google_health_pull_biometrics()` fails fast on `DISALLOWED_OAUTH_SCOPES` or `401` after the first request, persists `GOOGLE_HEALTH_AUTH_ERROR`, flags `needs_renew=True` in `google_health_token_status()` (including local detection of contaminated `GOOGLE_HEALTH_SCOPES`), and surfaces an actionable 1-click renew hint in `coach sync` and `coach context`.
+
 ## [2.0.1] - 2026-11-29
 
 - **Zero-Secret 1-Click Strava OAuth via Stateless Token Broker (`atlas_lib/cli_coach.py`, `atlas_lib/cal_engine.py`):**

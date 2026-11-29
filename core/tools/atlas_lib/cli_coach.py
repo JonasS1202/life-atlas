@@ -1403,6 +1403,10 @@ def _coach_sync(
             f"{matched} calendar workout(s) marked [x], {pend_cnt} ride check-in(s) pending{w_bit}{i_bit}{bf_bit}.")
         if "google_health_refresh_expired" in wellness_auth_warns:
             say("  [!] Google Health refresh token expired (7d Testing Mode). Run `atlas.py coach auth-google-health --renew` (1 click) to resume.")
+        if "google_health_disallowed_scopes" in wellness_auth_warns:
+            say("  [!] Google Health rejected OAuth token (HTTP 403 DISALLOWED_OAUTH_SCOPES: non-Health scopes like Calendar/Drive were bundled). Run `atlas.py coach auth-google-health --renew` (1 click) to mint a clean Health-only token.")
+        if "google_health_unauthorized" in wellness_auth_warns or "google_health_permission_denied" in wellness_auth_warns:
+            say("  [!] Google Health API authorization failed (HTTP 401/403). Run `atlas.py coach auth-google-health --renew` (1 click) to reconnect.")
     return synced_count
 
 
@@ -1863,10 +1867,16 @@ def _coach_context(
         f"Intervals.icu={'connected' if conn['intervals_connected'] else 'optional'}"
     )
     if conn.get("google_health_needs_renew"):
-        say(
-            f"  [!] GOOGLE HEALTH TOKEN EXPIRING/EXPIRED (7d Testing Mode): Offer 1-click renew directly in chat "
-            f"(`[💚 Google Health erneuern (1-Klick)]({base_url_ctx}/google-health-connect)` or on 'jo' run `atlas.py coach auth-google-health --renew`)."
-        )
+        if conn.get("google_health_auth_error") == "disallowed_oauth_scopes":
+            say(
+                f"  [!] GOOGLE HEALTH TOKEN REJECTED (HTTP 403 DISALLOWED_OAUTH_SCOPES — non-Health scopes bundled): Offer 1-click renew directly in chat "
+                f"(`[💚 Google Health erneuern (1-Klick)]({base_url_ctx}/google-health-connect)` or on 'jo' run `atlas.py coach auth-google-health --renew`)."
+            )
+        else:
+            say(
+                f"  [!] GOOGLE HEALTH TOKEN EXPIRING/EXPIRED (7d Testing Mode): Offer 1-click renew directly in chat "
+                f"(`[💚 Google Health erneuern (1-Klick)]({base_url_ctx}/google-health-connect)` or on 'jo' run `atlas.py coach auth-google-health --renew`)."
+            )
     say("  On-Demand Pull & 1-Hz Simulation CLI (NEVER compute W'bal/VO2 in your head!):")
     say("    - `atlas.py coach simulate --dsl \"15m WU 55-68%, 3x (13x 30s@388W / 15s@205W) / 4m@150W\" [--prior-kj 1600 --cho-g-h 60]`")
     say("    - `atlas.py coach simulate --solve [all|float-30-15|classic-30-15|hard-start-4x4|shuttle-1-4] [--prior-kj 1782 --cho-g-h 42.5,90 --form-pct 0,-2]`")

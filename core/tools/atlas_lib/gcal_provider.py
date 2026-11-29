@@ -405,7 +405,8 @@ def build_gcal_authorize_url(
         "scope": " ".join(GCAL_SCOPES),
         "access_type": "offline",
         "prompt": "consent",
-        "include_granted_scopes": "true",
+        # Keep Calendar tokens isolated from unrelated scopes (e.g. Google Health) on shared OAuth clients.
+        "include_granted_scopes": "false",
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
         "state": state,

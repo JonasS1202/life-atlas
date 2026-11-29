@@ -117,14 +117,23 @@ def google_health_token_status(brain: str) -> dict[str, Any]:
     configured = bool((cid and csec) or (cid and broker))
     has_tok = bool(gh.get("GOOGLE_HEALTH_REFRESH_TOKEN") or gh.get("GOOGLE_HEALTH_ACCESS_TOKEN"))
     auth_err = (gh.get("GOOGLE_HEALTH_AUTH_ERROR") or "").strip()
+    stored_scopes = (gh.get("GOOGLE_HEALTH_SCOPES") or "").strip().lower()
+    if not auth_err and stored_scopes and any(bad in stored_scopes for bad in ("/auth/calendar", "/auth/drive")):
+        auth_err = "disallowed_oauth_scopes"
     is_internal = str(gh.get("GOOGLE_HEALTH_WORKSPACE_INTERNAL") or "").strip().lower() in ("1", "true", "yes")
     issued_at = health_engine.safe_int(gh.get("GOOGLE_HEALTH_REFRESH_ISSUED_AT"))
     days_left: float | None = None
     needs_renew = False
+    fatal_auth_err = auth_err in ("refresh_expired", "disallowed_oauth_scopes", "unauthorized")
     if has_tok:
         if auth_err == "refresh_expired":
             needs_renew = True
             days_left = 0.0
+        elif fatal_auth_err:
+            needs_renew = True
+            if issued_at and not is_internal:
+                age_days = max(0.0, (time.time() - float(issued_at)) / 86400.0)
+                days_left = round(max(0.0, GOOGLE_HEALTH_TESTING_TOKEN_TTL_DAYS - age_days), 1)
         elif issued_at and not is_internal:
             age_days = max(0.0, (time.time() - float(issued_at)) / 86400.0)
             days_left = round(max(0.0, GOOGLE_HEALTH_TESTING_TOKEN_TTL_DAYS - age_days), 1)
@@ -132,7 +141,7 @@ def google_health_token_status(brain: str) -> dict[str, Any]:
                 needs_renew = True
     return {
         "configured": configured,
-        "connected": has_tok and auth_err != "refresh_expired",
+        "connected": has_tok and not fatal_auth_err,
         "has_tokens": has_tok,
         "needs_renew": needs_renew,
         "days_until_testing_expiry": days_left,
@@ -1018,7 +1027,9 @@ def build_google_health_authorize_url(
         "scope": " ".join(GOOGLE_HEALTH_SCOPES),
         "access_type": "offline",
         "prompt": "consent",
-        "include_granted_scopes": "true",
+        # Keep Health tokens strictly isolated: Google Health API v4 rejects tokens
+        # carrying non-Health scopes (e.g. calendar, drive) on shared OAuth clients.
+        "include_granted_scopes": "false",
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
         "state": state,
@@ -1166,6 +1177,30 @@ def _local_tz_offset_seconds() -> int:
         return 0
 
 
+def _gh_parse_error_payload(he: urllib.error.HTTPError) -> dict[str, Any]:
+    try:
+        raw = he.read().decode("utf-8", errors="replace")[:4096]
+        return json.loads(raw) if raw.strip().startswith("{") else {}
+    except Exception:
+        return {}
+
+
+def _gh_classify_http_error(status: int, payload: dict[str, Any]) -> str:
+    err_obj = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
+    msg = str(err_obj.get("message") or "").lower()
+    reasons: set[str] = set()
+    for det in err_obj.get("details") or []:
+        if isinstance(det, dict) and det.get("reason"):
+            reasons.add(str(det["reason"]).strip().upper())
+    if status == 403 and ("DISALLOWED_OAUTH_SCOPES" in reasons or "disallowed oauth scope" in msg):
+        return "disallowed_oauth_scopes"
+    if status == 401:
+        return "unauthorized"
+    if status == 403:
+        return "permission_denied"
+    return ""
+
+
 def _gh_api_get(token: str, url: str) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
     try:
@@ -1173,7 +1208,7 @@ def _gh_api_get(token: str, url: str) -> tuple[int, dict[str, Any]]:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, (json.loads(raw) if raw.strip().startswith("{") else {})
     except urllib.error.HTTPError as he:
-        return he.code, {}
+        return he.code, _gh_parse_error_payload(he)
     except Exception:
         return 0, {}
 
@@ -1190,7 +1225,7 @@ def _gh_api_post(token: str, url: str, body: dict[str, Any]) -> tuple[int, dict[
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, (json.loads(raw) if raw.strip().startswith("{") else {})
     except urllib.error.HTTPError as he:
-        return he.code, {}
+        return he.code, _gh_parse_error_payload(he)
     except Exception:
         return 0, {}
 
@@ -1201,6 +1236,7 @@ def _gh_reconcile_all(
     filter_expr: str = "",
     page_size: int = 200,
     max_pages: int = 20,
+    error_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     page_token = ""
@@ -1213,6 +1249,10 @@ def _gh_reconcile_all(
         url = f"{GOOGLE_HEALTH_API_BASE}/dataTypes/{data_type}/dataPoints:reconcile?" + "&".join(params)
         st, payload = _gh_api_get(token, url)
         if st != 200 or not isinstance(payload, dict):
+            if error_out is not None:
+                cls = _gh_classify_http_error(st, payload if isinstance(payload, dict) else {})
+                if cls and cls not in error_out:
+                    error_out.append(cls)
             break
         dps = payload.get("dataPoints")
         if isinstance(dps, list):
@@ -1229,6 +1269,7 @@ def _gh_rollup_all(
     method: str,
     body: dict[str, Any],
     max_pages: int = 20,
+    error_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     page_token = ""
@@ -1239,6 +1280,10 @@ def _gh_rollup_all(
         url = f"{GOOGLE_HEALTH_API_BASE}/dataTypes/{data_type}/dataPoints:{method}"
         st, payload = _gh_api_post(token, url, req_body)
         if st != 200 or not isinstance(payload, dict):
+            if error_out is not None:
+                cls = _gh_classify_http_error(st, payload if isinstance(payload, dict) else {})
+                if cls and cls not in error_out:
+                    error_out.append(cls)
             break
         dps = payload.get("rollupDataPoints")
         if isinstance(dps, list):
@@ -1672,16 +1717,30 @@ def google_health_pull_biometrics(
 
     # 1. Reconciled daily & session streams (fast, paginated cleanly via AIP-160 filters; up to 60 pages for 730d backfills)
     max_p_daily = max(12, min(60, int(eff_days / 15) + 12))
+    api_errors: list[str] = []
+    sleep_pts = _gh_reconcile_all(
+        token, "sleep", f'sleep.interval.end_time >= "{start_iso}T00:00:00Z"',
+        page_size=100, max_pages=60, error_out=api_errors,
+    )
+    # Fail fast on fatal token/scope errors (e.g. HTTP 403 DISALLOWED_OAUTH_SCOPES or 401)
+    # instead of firing 15 doomed API calls and silently returning 0 days.
+    for fatal_err in ("disallowed_oauth_scopes", "unauthorized"):
+        if fatal_err in api_errors:
+            env = load_secret_env(brain, "google_health")
+            env["GOOGLE_HEALTH_AUTH_ERROR"] = fatal_err
+            save_secret_env(brain, "google_health", env)
+            return {"ok": False, "source": "google_health", "days": [], "intraday": {}, "auth_error": fatal_err}
+
     raw_bundle: dict[str, Any] = {
-        "sleep": _gh_reconcile_all(token, "sleep", f'sleep.interval.end_time >= "{start_iso}T00:00:00Z"', page_size=100, max_pages=60),
-        "daily_rhr": _gh_reconcile_all(token, "daily-resting-heart-rate", f'daily_resting_heart_rate.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
-        "daily_hrv": _gh_reconcile_all(token, "daily-heart-rate-variability", f'daily_heart_rate_variability.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
-        "daily_resp": _gh_reconcile_all(token, "daily-respiratory-rate", f'daily_respiratory_rate.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
-        "daily_temp": _gh_reconcile_all(token, "daily-sleep-temperature-derivations", f'daily_sleep_temperature_derivations.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
-        "daily_spo2": _gh_reconcile_all(token, "daily-oxygen-saturation", f'daily_oxygen_saturation.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
-        "weight": _gh_reconcile_all(token, "weight", f'weight.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=200, max_pages=60),
-        "body_fat": _gh_reconcile_all(token, "body-fat", f'body_fat.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=200, max_pages=60),
-        "vo2_max": _gh_reconcile_all(token, "vo2-max", f'vo2_max.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=100, max_pages=20),
+        "sleep": sleep_pts,
+        "daily_rhr": _gh_reconcile_all(token, "daily-resting-heart-rate", f'daily_resting_heart_rate.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily, error_out=api_errors),
+        "daily_hrv": _gh_reconcile_all(token, "daily-heart-rate-variability", f'daily_heart_rate_variability.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily, error_out=api_errors),
+        "daily_resp": _gh_reconcile_all(token, "daily-respiratory-rate", f'daily_respiratory_rate.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily, error_out=api_errors),
+        "daily_temp": _gh_reconcile_all(token, "daily-sleep-temperature-derivations", f'daily_sleep_temperature_derivations.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily, error_out=api_errors),
+        "daily_spo2": _gh_reconcile_all(token, "daily-oxygen-saturation", f'daily_oxygen_saturation.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily, error_out=api_errors),
+        "weight": _gh_reconcile_all(token, "weight", f'weight.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=200, max_pages=60, error_out=api_errors),
+        "body_fat": _gh_reconcile_all(token, "body-fat", f'body_fat.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=200, max_pages=60, error_out=api_errors),
+        "vo2_max": _gh_reconcile_all(token, "vo2-max", f'vo2_max.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=100, max_pages=20, error_out=api_errors),
         "steps_daily": [],
         "azm_daily": [],
         "steps_hourly": [],
@@ -1701,8 +1760,8 @@ def google_health_pull_biometrics(
             },
             "windowSizeDays": 1,
         }
-        raw_bundle["steps_daily"].extend(_gh_rollup_all(token, "steps", "dailyRollUp", body_d, max_pages=5))
-        raw_bundle["azm_daily"].extend(_gh_rollup_all(token, "active-zone-minutes", "dailyRollUp", body_d, max_pages=5))
+        raw_bundle["steps_daily"].extend(_gh_rollup_all(token, "steps", "dailyRollUp", body_d, max_pages=5, error_out=api_errors))
+        raw_bundle["azm_daily"].extend(_gh_rollup_all(token, "active-zone-minutes", "dailyRollUp", body_d, max_pages=5, error_out=api_errors))
         cur_s = cur_e
 
     # 3. Hourly steps `:rollUp` (windowSize=3600s, rolling window <= 30d) for permanent pre-workout NEAT
@@ -1715,7 +1774,7 @@ def google_health_pull_biometrics(
         },
         "windowSize": "3600s",
         "pageSize": 1000,
-    }, max_pages=4))
+    }, max_pages=4, error_out=api_errors))
 
     # 4. 5-Min HR `:rollUp` (max 14 days per request -> 2-3 chunks for 30 days)
     hr_cur = intra_start_utc
@@ -1728,7 +1787,7 @@ def google_health_pull_biometrics(
             },
             "windowSize": "300s",
             "pageSize": 1000,
-        }, max_pages=6))
+        }, max_pages=6, error_out=api_errors))
         hr_cur = hr_end
 
     # 5. Intraday nocturnal HRV samples (capped to last min(eff_intra, 14) days to keep sync snappy)
@@ -1739,9 +1798,21 @@ def google_health_pull_biometrics(
         f'heart_rate_variability.sample_time.physical_time >= "{hrv_cut}T00:00:00Z"',
         page_size=200,
         max_pages=10,
+        error_out=api_errors,
     )
 
     parsed_days, parsed_intra = parse_google_health_payloads(raw_bundle, intraday_cutoff_iso=intra_cutoff)
+    if not parsed_days and api_errors:
+        err_code = api_errors[0]
+        if err_code in ("disallowed_oauth_scopes", "unauthorized"):
+            env = load_secret_env(brain, "google_health")
+            env["GOOGLE_HEALTH_AUTH_ERROR"] = err_code
+            save_secret_env(brain, "google_health", env)
+        return {"ok": False, "source": "google_health", "days": [], "intraday": {}, "auth_error": err_code}
+    if parsed_days and not api_errors and status.get("auth_error"):
+        env = load_secret_env(brain, "google_health")
+        if env.pop("GOOGLE_HEALTH_AUTH_ERROR", None) is not None:
+            save_secret_env(brain, "google_health", env)
     return {"ok": True, "source": "google_health", "days": parsed_days, "intraday": parsed_intra, "auth_error": ""}
 
 
@@ -1772,8 +1843,13 @@ def pull_all_wellness_into_biometrics(
             mock_file=google_health_mock,
             today=ref_today,
         )
-        if gh_res.get("auth_error") == "refresh_expired":
+        gh_err = str(gh_res.get("auth_error") or "").strip()
+        if gh_err == "refresh_expired":
             auth_warnings.append("google_health_refresh_expired")
+        elif gh_err == "disallowed_oauth_scopes":
+            auth_warnings.append("google_health_disallowed_scopes")
+        elif gh_err in ("unauthorized", "permission_denied"):
+            auth_warnings.append(f"google_health_{gh_err}")
         if gh_res.get("days"):
             cnt = health_engine.merge_biometrics_days(store, gh_res["days"], source="google_health")
             imported_days += cnt
