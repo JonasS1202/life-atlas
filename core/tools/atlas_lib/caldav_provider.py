@@ -1456,6 +1456,9 @@ def build_ics_payload(
             new_vevents.insert(0, _patch_vevent_lines([], event_body, uid=uid, account_email=account_email))
     else:
         # Patch or insert single-instance RECURRENCE-ID override without touching the master series
+        parsed_all = parse_ics_vevents(existing_ics)
+        vtz_map = parsed_all[0].get("vtz_offsets") or {} if parsed_all else {}
+        master_parsed = next((v for v in parsed_all if "RECURRENCE-ID" not in v["props"]), None)
         master_blk = next((b for b in vevents if not any(ln.upper().startswith("RECURRENCE-ID") for ln in b)), [])
         master_uid = uid
         for ln in master_blk:
@@ -1470,7 +1473,7 @@ def build_ics_payload(
             if rid_ln:
                 p = _parse_ics_prop_line(rid_ln)
                 if p:
-                    r_dt, r_all = _parse_ics_datetime(p[2], p[1])
+                    r_dt, r_all = _parse_ics_datetime(p[2], p[1], vtz_map)
                     if r_dt is not None and _rec_id_key(r_dt, r_all) == recurrence_id:
                         new_vevents.append(
                             _patch_vevent_lines(blk, event_body, uid=master_uid, account_email=account_email, recurrence_id=recurrence_id)
@@ -1479,10 +1482,52 @@ def build_ics_payload(
                         continue
             new_vevents.append(blk)
         if not matched_ov:
-            # Seed override from master fields + new overrides
+            # Seed override from master fields + occurrence-specific DTSTART/DTEND from recurrence_id + master duration
             seed_blk = [ln for ln in master_blk if not ln.upper().startswith(("RRULE", "EXDATE", "RDATE"))]
+            eff_body = dict(event_body)
+            if "start" not in eff_body or "end" not in eff_body:
+                rid_is_date = len(recurrence_id) == 8 and recurrence_id.isdigit()
+                rid_val, rid_all = _parse_ics_datetime(
+                    recurrence_id, {"VALUE": "DATE"} if rid_is_date else {}, vtz_map
+                )
+                occ_delta = dt.timedelta(days=1 if rid_all else 0, hours=0 if rid_all else 1)
+                if master_parsed is not None:
+                    m_props = master_parsed["props"]
+                    ms_pair = m_props.get("DTSTART")
+                    me_pair = m_props.get("DTEND")
+                    md_pair = m_props.get("DURATION")
+                    ms_val, ms_all = _parse_ics_datetime(ms_pair[1], ms_pair[0], vtz_map) if ms_pair else (None, rid_all)
+                    if ms_val is not None and me_pair:
+                        me_val, _ = _parse_ics_datetime(me_pair[1], me_pair[0], vtz_map)
+                        if me_val is not None and type(me_val) is type(ms_val):
+                            delta_cand = me_val - ms_val
+                            if delta_cand > dt.timedelta(0):
+                                occ_delta = delta_cand
+                    elif md_pair:
+                        td_m = _parse_ics_duration(md_pair[1])
+                        if td_m is not None and td_m > dt.timedelta(0):
+                            occ_delta = td_m
+                if rid_val is not None:
+                    if "start" not in eff_body:
+                        if rid_all or not isinstance(rid_val, dt.datetime):
+                            eff_body["start"] = {"date": rid_val.isoformat()}
+                        else:
+                            eff_body["start"] = {"dateTime": gcal_provider.to_rfc3339(rid_val)}
+                    if "end" not in eff_body:
+                        st_obj = eff_body.get("start") or {}
+                        if st_obj.get("date"):
+                            try:
+                                base_d = dt.date.fromisoformat(str(st_obj["date"])[:10])
+                                step_days = max(1, occ_delta.days)
+                                eff_body["end"] = {"date": (base_d + dt.timedelta(days=step_days)).isoformat()}
+                            except ValueError:
+                                pass
+                        elif st_obj.get("dateTime"):
+                            base_dt = gcal_provider.parse_rfc3339(str(st_obj["dateTime"]))
+                            if base_dt is not None:
+                                eff_body["end"] = {"dateTime": gcal_provider.to_rfc3339(base_dt + occ_delta)}
             new_vevents.append(
-                _patch_vevent_lines(seed_blk, event_body, uid=master_uid, account_email=account_email, recurrence_id=recurrence_id)
+                _patch_vevent_lines(seed_blk, eff_body, uid=master_uid, account_email=account_email, recurrence_id=recurrence_id)
             )
 
     flat: list[str] = [*header]
@@ -2101,6 +2146,40 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
             return base, rid
         return event_id, ""
 
+    def list_event_instances(
+        self,
+        account_id: str,
+        calendar_id: str,
+        event_id: str,
+        time_min: str = "",
+        time_max: str = "",
+    ) -> list[dict[str, Any]]:
+        """Expand a recurring CalDAV `.ics` resource into individual instances within `[time_min, time_max]`."""
+        creds = self._account_creds(account_id)
+        cal_url = self._resolve_cal_url(account_id, calendar_id)
+        item_id, _rid = self._split_event_id(event_id)
+        item_url = urllib.parse.urljoin(cal_url, item_id)
+        st, hdrs, raw = self._dav_request(account_id, "GET", item_url)
+        if st in (404, 410) or not raw:
+            return []
+        if st >= 400:
+            raise gcal_provider.CalendarProviderError(
+                f"CalDAV list_event_instances failed for {account_id}/{calendar_id}/{item_id} (HTTP {st})",
+                status=st, code="api_error",
+            )
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        t_min_utc = _to_aware_utc(gcal_provider.parse_rfc3339(time_min) or (now_utc - dt.timedelta(days=14)))
+        t_max_utc = _to_aware_utc(gcal_provider.parse_rfc3339(time_max) or (now_utc + dt.timedelta(days=90)))
+        return expand_ics_to_provider_events(
+            raw.decode("utf-8", errors="replace"),
+            item_id,
+            hdrs.get("etag", ""),
+            t_min_utc,
+            t_max_utc,
+            single_events=True,
+            account_email=creds["email"],
+        )
+
     def upsert_event(
         self,
         account_id: str,
@@ -2264,6 +2343,7 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
         time_zone: str = "UTC",
     ) -> dict[str, list[dict[str, str]]]:
         """Compute busy spans across one or more CalDAV calendars via window `calendar-query` (universal RFC 4791)."""
+        tz = _resolve_tzinfo(time_zone)
         out: dict[str, list[dict[str, str]]] = {}
         for cid in calendar_ids:
             res = self.pull_events(
@@ -2274,9 +2354,29 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
             for ev in res.get("events") or []:
                 if ev.get("status") == "cancelled" or ev.get("transparency") == "transparent":
                     continue
-                st = (ev.get("start") or {}).get("dateTime")
-                en = (ev.get("end") or {}).get("dateTime")
+                start_obj = ev.get("start") or {}
+                end_obj = ev.get("end") or {}
+                st = start_obj.get("dateTime")
+                en = end_obj.get("dateTime")
                 if st and en:
                     spans.append({"start": st, "end": en})
+                elif start_obj.get("date"):
+                    try:
+                        sd = dt.date.fromisoformat(str(start_obj["date"])[:10])
+                        ed = (
+                            dt.date.fromisoformat(str(end_obj["date"])[:10])
+                            if end_obj.get("date")
+                            else (sd + dt.timedelta(days=1))
+                        )
+                        if ed <= sd:
+                            ed = sd + dt.timedelta(days=1)
+                        s_dt = dt.datetime(sd.year, sd.month, sd.day, 0, 0, 0, tzinfo=tz)
+                        e_dt = dt.datetime(ed.year, ed.month, ed.day, 0, 0, 0, tzinfo=tz)
+                        spans.append({
+                            "start": gcal_provider.to_rfc3339(s_dt),
+                            "end": gcal_provider.to_rfc3339(e_dt),
+                        })
+                    except ValueError:
+                        pass
             out[str(cid)] = spans
         return out

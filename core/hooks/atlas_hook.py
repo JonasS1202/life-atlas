@@ -20,6 +20,7 @@ stop:    daily log line from the `Atlas:` line; auto-commit and push the brain; 
 
 Behaviour switches live in brain/settings.md (frontmatter). Any error ends with exit code 0 and no output.
 """
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -65,8 +66,8 @@ MAINT_CHANGES = 50
 DEFAULTS = {"briefing": "daily", "questions": "per-briefing", "maintenance_days": "7", "reminder": "signals",
             "deadline_days": "30", "overdue_todo_policy": "brief_propose", "daily_log": "on",
             "inbox_cloud": "", "calendar_ics": "", "evening_hour": "18"}
-MARKER = re.compile(r"(?mi)^[\s>*_`-]*atlas\s*\**\s*:")
-MARKER_LINE = re.compile(r"(?mi)^[\s>*_`-]*atlas\s*\**\s*:\s*(.+?)\s*$")
+MARKER = re.compile(r"(?mi)^[\s>*_`-]*atlas[\s*_`]*:")
+MARKER_LINE = re.compile(r"(?mi)^[\s>*_`-]*atlas[\s*_`]*:[\s*_`]*(.+?)\s*$")
 AUTOMATED = re.compile(r"<task-notification>|\[SYSTEM NOTIFICATION|Subagent hand-back|<side-sessions-event>")
 DATE_ITEM = re.compile(r"^\s*(?:-\s*)?(\[[ xX-]\]\s*)?(?:yearly\s+|--)?(\d{4}-\d{2}-\d{2}|\d{2}-\d{2})"
                        r"(?:\.\.(\d{4}-\d{2}-\d{2}))?\b\s*[-:–—]?\s*(.*)$", re.I)
@@ -126,6 +127,71 @@ TODO_RX = re.compile(
 
 # ---------------------------------------------------------------- small helpers
 
+_STATE_THREAD_LOCK = threading.RLock()
+_PROBE_ERRORS = []
+
+
+@contextlib.contextmanager
+def _state_lock():
+    """Cross-platform advisory file lock around `state.json` read-modify-write (fail-open)."""
+    lock_fh = None
+    locked_mode = None
+    with _STATE_THREAD_LOCK:
+        try:
+            state_dir = os.path.dirname(STATE)
+            os.makedirs(state_dir, exist_ok=True)
+            lock_path = os.path.join(state_dir, "state.lock")
+            lock_fh = open(lock_path, "a+b")
+            if os.name == "nt":
+                import msvcrt
+                lock_fh.seek(0)
+                if os.path.getsize(lock_path) == 0:
+                    lock_fh.write(b"0")
+                    lock_fh.flush()
+                    lock_fh.seek(0)
+                for _ in range(60):
+                    try:
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked_mode = "nt"
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+            else:
+                import fcntl
+                for _ in range(60):
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked_mode = "posix"
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+        except Exception:
+            if lock_fh is not None:
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
+                lock_fh = None
+        try:
+            yield
+        finally:
+            if lock_fh is not None:
+                try:
+                    if locked_mode == "nt":
+                        import msvcrt
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    elif locked_mode == "posix":
+                        import fcntl
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
+
+
 def _state():
     try:
         with open(STATE, encoding="utf-8") as fh:
@@ -143,7 +209,23 @@ def _save_json(path, data):
 
 
 def _save_state(st):
-    _save_json(STATE, st)
+    if PROBE:
+        return
+    with _state_lock():
+        _save_json(STATE, st)
+
+
+def update_state(fn):
+    """Atomically reload, mutate via `fn(st)`, and persist `state.json` under lock (strict no-op on PROBE)."""
+    if PROBE:
+        st = _state()
+        fn(st)
+        return st
+    with _state_lock():
+        st = _state()
+        fn(st)
+        _save_json(STATE, st)
+        return st
 
 
 def _now():
@@ -165,14 +247,22 @@ def _age_days(iso):
 
 
 def _log_hook_error(where, exc):
-    """Append a bounded diagnostic entry to `_atlas/cache/hook_errors.log` (strictly <= MAX_ERR_LOG_BYTES, fail-open)."""
+    """Append a bounded diagnostic entry atomically to `_atlas/cache/hook_errors.log` (under PROBE: stderr + fail-fast)."""
     try:
-        os.makedirs(os.path.dirname(ERR_LOG), exist_ok=True)
         stamp = _now_iso()
         err_msg = str(exc).splitlines()[0].strip() if str(exc) else ""
         header = f"[{stamp}] {where}: {type(exc).__name__}" + (f": {err_msg}" if err_msg else "")
         tb_lines = [ln.rstrip() for ln in traceback.format_exception(type(exc), exc, exc.__traceback__)[-4:]]
         entry = (header[:400] + "\n  " + "\n  ".join(tb_lines)[:1200]).rstrip() + "\n"
+        if PROBE:
+            _PROBE_ERRORS.append(header[:400])
+            try:
+                sys.stderr.write(entry)
+                sys.stderr.flush()
+            except Exception:
+                pass
+            return
+        os.makedirs(os.path.dirname(ERR_LOG), exist_ok=True)
         entry_b = entry.encode("utf-8", errors="replace")[:MAX_ERR_LOG_BYTES]
         old_b = b""
         if os.path.isfile(ERR_LOG):
@@ -190,31 +280,89 @@ def _log_hook_error(where, exc):
             else:
                 nl2 = tail.find(b"\n")
                 combined = tail[nl2 + 1:] if nl2 >= 0 and nl2 + 1 < len(tail) else tail
-        with open(ERR_LOG, "wb") as fh:
+        tmp = f"{ERR_LOG}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        with open(tmp, "wb") as fh:
             fh.write(combined[:MAX_ERR_LOG_BYTES])
+        os.replace(tmp, ERR_LOG)
     except Exception:
         pass
 
 
-def _recent_hook_error(st):
-    """Return `(iso, summary)` when a fresh hook error (< 24h) newer than `last_error_notified` exists."""
-    if not os.path.isfile(ERR_LOG):
-        return None
+def _parse_hook_error_groups(max_age_days=1.0, newer_than="", log_path=None):
+    """Aggregate hook error log entries within `max_age_days` (and > `newer_than`) by `(where, exc_type)`."""
+    path = log_path or ERR_LOG
+    if not os.path.isfile(path):
+        return []
     try:
-        with open(ERR_LOG, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             lines = fh.read().splitlines()
     except OSError:
-        return None
-    notified = str((st or {}).get("last_error_notified") or "")
-    for line in reversed(lines):
+        return []
+    groups = {}
+    for line in lines:
         m = re.match(r"^\[([^\]]+)\]\s+(.+)$", line)
-        if m:
-            iso, summ = m.group(1).strip(), m.group(2).strip()
-            age = _age_days(iso)
-            if age is not None and age < 1.0 and iso > notified:
-                return iso, summ[:200]
-            return None
-    return None
+        if not m:
+            continue
+        iso, rest = m.group(1).strip(), m.group(2).strip()
+        age = _age_days(iso)
+        if age is None or age >= max_age_days:
+            continue
+        if newer_than and iso <= newer_than:
+            continue
+        m_det = re.match(r"^([^:\s]+):\s*([^:\s]+)(?::\s*(.*))?$", rest)
+        if m_det:
+            where, exc_type, msg = m_det.group(1).strip(), m_det.group(2).strip(), (m_det.group(3) or "").strip()
+        else:
+            where, exc_type, msg = "hook", "Error", rest
+        is_timeout = (
+            exc_type == "TimeoutExpired"
+            or "timeout" in exc_type.lower()
+            or "timed out" in msg.lower()
+        )
+        key = (where, exc_type)
+        g = groups.get(key)
+        if g is None:
+            groups[key] = {
+                "where": where,
+                "exc_type": exc_type,
+                "msg": msg,
+                "count": 1,
+                "latest_iso": iso,
+                "is_timeout": is_timeout,
+            }
+        else:
+            g["count"] += 1
+            if iso > g["latest_iso"]:
+                g["latest_iso"] = iso
+                if msg:
+                    g["msg"] = msg
+            g["is_timeout"] = g["is_timeout"] and is_timeout
+    return sorted(groups.values(), key=lambda g: (1 if g["is_timeout"] else 0, -g["count"], g["where"], g["exc_type"]))
+
+
+def _recent_hook_error(st):
+    """Aggregate all fresh (< 24h) unnotified hook errors by `(where, ExcType)`.
+
+    Code exceptions are prioritized ahead of timeouts and reported immediately; transient timeouts are
+    reported once they occur >= 3x in 24h. Output is bounded to top 3 groups and <= 240 chars.
+    """
+    notified = str((st or {}).get("last_error_notified") or "")
+    groups = _parse_hook_error_groups(max_age_days=1.0, newer_than=notified)
+    reportable = [g for g in groups if (not g["is_timeout"]) or g["count"] >= 3]
+    if not reportable:
+        return None
+    max_iso = max(g["latest_iso"] for g in reportable)
+    parts = []
+    for g in reportable[:3]:
+        cnt_p = f"{g['count']}x " if g["count"] > 1 else ""
+        msg_bit = f" ({g['msg'][:45]})" if g["msg"] else ""
+        parts.append(f"{cnt_p}{g['where']}: {g['exc_type']}{msg_bit}")
+    if len(reportable) > 3:
+        parts.append(f"+{len(reportable) - 3} more")
+    summary = "; ".join(parts)
+    if len(summary) > 240:
+        summary = summary[:237].rstrip() + "..."
+    return max_iso, summary
 
 
 def _root():
@@ -249,29 +397,7 @@ def _show(rel, cwd):
 
 def frontmatter(text):
     """Small YAML subset: `key: value`, `key: [a, b]` and `key:` followed by `- item` lines."""
-    if not text.startswith("---"):
-        return {}
-    end = text.find("\n---", 3)
-    if end < 0:
-        return {}
-    out, key = {}, None
-    for line in text[3:end].splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        m = re.match(r"^([A-Za-z_][\w-]*)\s*:\s*(.*)$", line)
-        if m and not line.startswith((" ", "\t", "-")):
-            key, val = m.group(1).lower(), re.sub(r"\s+#.*$", "", m.group(2)).strip()
-            if val.startswith("[") and val.endswith("]"):
-                out[key] = [v.strip().strip("\"'") for v in val[1:-1].split(",") if v.strip()]
-            else:
-                out[key] = val.strip("\"'") if val else []
-            continue
-        m = re.match(r"^\s*-\s+(.*)$", line)
-        if m and key is not None:
-            if not isinstance(out.get(key), list):
-                out[key] = [out[key]] if out.get(key) else []
-            out[key].append(m.group(1).strip().strip("\"'"))
-    return out
+    return graph_engine.parse_frontmatter(text)
 
 
 def _as_list(v):
@@ -374,10 +500,8 @@ def emit_context(agent, event, text, persistent=None):
     if agent == "claude":
         name = "SessionStart" if event == "session" else "UserPromptSubmit"
         out = {"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}}
-    elif persistent if persistent is not None else (event == "session"):
-        out = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
     else:
-        out = {"injectSteps": [{"ephemeralMessage": text}]}
+        out = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
     sys.stdout.write(json.dumps(out))
 
 
@@ -458,20 +582,27 @@ def _parse_cal_line(raw, rel, today, default_kind="deadline"):
         rest = cal_sync.LOCAL_FLAG_RX.sub(" ", rest)
         rest = cal_sync.FORCE_SYNC_FLAG_RX.sub(" ", rest)
         rest = re.sub(r"\s+", " ", rest).strip()
-    yearly = bool(re.match(r"^\s*(?:-\s*)?(?:\[[ xX-]\]\s*)?(?:yearly\s+|--)", no_id, re.I)) or len(d1_str) == 5 or kind == "birthday"
+    explicit_yearly = bool(re.match(r"^\s*(?:-\s*)?(?:\[[ xX-]\]\s*)?(?:yearly\s+|--)", no_id, re.I)) or len(d1_str) == 5
+    yearly = explicit_yearly or kind == "birthday"
     try:
         if len(d1_str) == 5:
             mm, dd = map(int, d1_str.split("-"))
             start = end = _next_yearly(mm, dd, today)
         else:
             start = dt.date.fromisoformat(d1_str)
-            if yearly and not d2_str:
+            is_instance_date = (
+                not explicit_yearly
+                and (bool(sync_id) or (rel.startswith("calendar/") and start.year >= today.year - 1))
+            )
+            if yearly and not d2_str and not is_instance_date:
                 birth_year = start.year
                 start = end = _next_yearly(start.month, start.day, today)
                 if birth_year < start.year and f"{start.year - birth_year}" not in rest:
                     rest = f"{rest} ({start.year - birth_year})"
             else:
                 end = dt.date.fromisoformat(d2_str) if d2_str else start
+                if is_instance_date:
+                    yearly = False
     except ValueError:
         return None
     if end < start:
@@ -747,7 +878,7 @@ def open_todos(include_done=False):
                                 continue
                             if _already_dated_in_calendar(headline):
                                 continue
-                            prio = "high" if re.search(r"\b(phase 5|nachziehen|nachtragen|frist)\b", headline, re.I) else "med"
+                            prio = "high" if re.search(r"\b(urgent|dringend|nachziehen|nachtragen|frist|deadline)\b", headline, re.I) else "med"
                             _add_todo("open", prio, headline, rel, line_no=idx_ln, can_toggle=False)
     return sorted(out, key=lambda x: (x["_r"], x["what"]))
 
@@ -1292,7 +1423,8 @@ def compute_goals_hash(cal_items=None):
     if cal_items is None:
         try:
             cal_items = calendar_items(load_index(budget=INDEX_BUDGET_S), days=365, past_days=14, include_done=True)
-        except Exception:
+        except Exception as exc:
+            _log_hook_error("coach.goals_hash", exc)
             cal_items = []
     anchors = []
     for it in cal_items or []:
@@ -1315,7 +1447,8 @@ def parse_macro_plan(cal_items=None):
     if cal_items is None:
         try:
             cal_items = calendar_items(load_index(budget=INDEX_BUDGET_S), days=365, past_days=14, include_done=True)
-        except Exception:
+        except Exception as exc:
+            _log_hook_error("coach.macro_plan_cal", exc)
             cal_items = []
     cur_hash = compute_goals_hash(cal_items)
     res = {
@@ -1469,7 +1602,7 @@ def _extract_coach_context(idx, cal_items=None):
     """Extract athlete physiology metrics, training schedule, macro plan, Strava state & power curves (0 LLM tokens)."""
     metrics, macro_goals, schedule = [], [], ""
     seen_m, seen_g = set(), set()
-    ftp_watts = 300
+    ftp_watts = 250
 
     def _add_m(label, val, icon=""):
         val = _clean_md_inline(val)
@@ -1541,7 +1674,7 @@ def _extract_coach_context(idx, cal_items=None):
                     _add_m("Biometrie", val, "⚖️")
                 elif "max hr" in k_low:
                     _add_m("Herzfrequenz", val, "❤️")
-            if not schedule and re.search(r"\d{2}:\d{2}\s*[–-]\s*\d{2}:\d{2}.*(?:Vitalitäts|Rennrad|Workout|Training|Weekday Window)", s, re.I):
+            if not schedule and re.search(r"\d{2}:\d{2}\s*[–-]\s*\d{2}:\d{2}.*(?:Rennrad|Cycling|Workout|Training|Weekday Window)", s, re.I):
                 m_sch = re.search(r"(\d{2}:\d{2}\s*[–-]\s*\d{2}:\d{2})", s)
                 if m_sch:
                     schedule = f"{m_sch.group(1)} Uhr (Mo–Fr)"
@@ -1553,11 +1686,11 @@ def _extract_coach_context(idx, cal_items=None):
                 m_sl = re.search(r"(\d{2}:\d{2}\s*[–-]\s*\d{2}:\d{2})", s)
                 if m_sl:
                     _add_m("Schlaf-Fenster", f"{m_sl.group(1)} Uhr", "🌙")
-            if any(w in s for w in ("Ausdauer-Motor:", "Oberkörper-Hypertrophie:")):
+            if re.match(r"^(?:[-*]\s*)?(?:\*\*)?(?:Endurance|Strength|Ausdauer|Kraft|Hypertrophie|Primary\s+Goal|Prim[aä]rziel)[^:]{0,30}(?:\*\*)?:", s, re.I):
                 parts = s.lstrip("-* ").split(":", 1)
                 if len(parts) == 2:
                     _add_g(parts[0], parts[1], "Physiologie-Säule", rel)
-            elif "Münsterland Giro" in s or ("Events & Ziele" in text and s.startswith("- **") and "Enge " not in s and "Indoor" not in s):
+            elif ("Events & Ziele" in text or "Goal Events" in text or "Race Goals" in text) and s.startswith("- **") and "Enge " not in s and "Indoor" not in s:
                 _add_g("Ziel-Events & Wettkämpfe", s.lstrip("-* "), "Wettkämpfe", rel)
 
     macro = parse_macro_plan(cal_items=cal_items)
@@ -1623,7 +1756,8 @@ def _extract_coach_context(idx, cal_items=None):
             if ep_map
         }
         depth = tel["depth"]
-    except Exception:
+    except Exception as exc:
+        _log_hook_error("coach.telemetry", exc)
         tel_compact = {}
         p_curve = c_state["power_curve"]
         dur_tiers = {}
@@ -1635,7 +1769,7 @@ def _extract_coach_context(idx, cal_items=None):
         "metrics": metrics,
         "ftp_watts": ftp_watts,
         "macro_goals": macro_goals,
-        "schedule": schedule or "17:00 – 20:00 Uhr",
+        "schedule": schedule,
         "macro": macro,
         "strava_connected": c_state["strava_connected"],
         "connectors": coach_connectors.connector_status_summary(BRAIN),
@@ -1668,10 +1802,14 @@ def deadlines(idx, days=30):
 
 
 def actionable_tasks(idx=None, include_upcoming_days=0):
-    """Return priority-ordered actionable tasks (overdue & due-today `[todo]`/`[deadline]` + undated `open_todos`)."""
+    """Return priority-ordered actionable tasks with stable #1..#k numbering.
+
+    Order is strictly: `[urgent_dated (overdue & due-today)] -> [undated open_todos] -> [upcoming_dated]`,
+    so `#1..#k` (urgent + undated) keep identical IDs across `include_upcoming_days=0` and `>0`.
+    """
     if idx is None:
         idx = load_index(budget=INDEX_BUDGET_S)
-    out = []
+    urgent_dated, upcoming_dated = [], []
     dated = calendar_items(idx, days=max(0, int(include_upcoming_days or 0)), past_days=3650, include_done=False)
     for it in dated:
         if it["kind"] not in ("todo", "deadline"):
@@ -1691,7 +1829,7 @@ def actionable_tasks(idx=None, include_upcoming_days=0):
         else:
             prio, badge = "scheduled", f"in {delta} d · {it['start'].isoformat()}"
         what_clean = _clean_md_inline(it["what"])
-        out.append({
+        item = {
             "source": "due_fm" if int(it.get("line") or 0) == 0 else "dated",
             "kind": it["kind"],
             "prio": prio,
@@ -1704,13 +1842,19 @@ def actionable_tasks(idx=None, include_upcoming_days=0):
             "rel": it["rel"],
             "line": int(it.get("line") or 0),
             "can_toggle": bool(it.get("can_toggle", False)),
-        })
+        }
+        if delta <= 0:
+            urgent_dated.append(item)
+        else:
+            upcoming_dated.append(item)
 
+    all_dated = urgent_dated + upcoming_dated
+    undated = []
     for td in open_todos(include_done=False):
         w_clean = td["what"]
         t_new = _cal_tokens(w_clean)
         dup = False
-        for ex in out:
+        for ex in all_dated:
             if ex["what"].lower() == w_clean.lower():
                 dup = True
                 break
@@ -1726,7 +1870,7 @@ def actionable_tasks(idx=None, include_upcoming_days=0):
                     break
         if dup:
             continue
-        out.append({
+        undated.append({
             "source": "undated",
             "kind": "todo",
             "prio": td["prio"],
@@ -1739,6 +1883,7 @@ def actionable_tasks(idx=None, include_upcoming_days=0):
             "can_toggle": bool(td.get("can_toggle", False)),
         })
 
+    out = urgent_dated + undated + upcoming_dated
     for i, item in enumerate(out, 1):
         item["num"] = i
     return out
@@ -1856,61 +2001,82 @@ def foreign_items(root, user_home=None):
 
 def session_warmup(cwd, session):
     """Warm up git remote & SQLite index on Antigravity `SessionStart` without burning daily state."""
-    st = _state()
+    st_snap = _state()
     try:
         msg = pull()
     except Exception as exc:
         _log_hook_error("warmup.pull", exc)
         msg = ""
-    if msg:
-        prev = st.get("pending_pull_msg", "")
-        st["pending_pull_msg"] = (prev + "\n" + msg).strip() if prev and msg not in prev else (msg or prev)
     load_index(budget=INDEX_BUDGET_S)
     try:
         conn_w = coach_connectors.connector_status_summary(BRAIN)
         if conn_w.get("strava_connected") or conn_w.get("garmin_connected") or conn_w.get("google_health_connected"):
-            last_s = st.get("last_strava_sync")
-            age_m = ((dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(last_s)).total_seconds() / 60.0) if last_s else 9999
-            if age_m >= 60:
+            last_s = st_snap.get("last_strava_sync")
+            age_d = _age_days(last_s) if last_s else None
+            age_m = (age_d * 1440.0) if age_d is not None else 9999.0
+            if age_m >= 60.0:
                 atlas_py = os.path.join(_TOOLS_DIR, "atlas.py")
                 subprocess.run(
                     [sys.executable, "-I", "-B", atlas_py, "--root", _root(), "coach", "sync", "--days", "14", "--execute"],
                     capture_output=True, text=True, timeout=8,
                 )
-                st = _state()
     except Exception as exc:
         _log_hook_error("warmup.coach_sync", exc)
-    if session:
-        _session(st, session)["warmed_at"] = _now_iso()
-    st["last_hook_run"] = _now_iso()
-    _save_state(st)
-    _sync_antigravity_router(st)
+
+    def _mut(cur):
+        if msg:
+            prev = cur.get("pending_pull_msg", "")
+            cur["pending_pull_msg"] = (prev + "\n" + msg).strip() if prev and msg not in prev else (msg or prev)
+        if session:
+            _session(cur, session)["warmed_at"] = _now_iso()
+        cur["last_hook_run"] = _now_iso()
+
+    st_saved = update_state(_mut)
+    if not PROBE:
+        _sync_antigravity_router(st_saved)
     sys.stdout.write("{}")
+
+
+def _weekly_brief_due(last_str):
+    if not last_str:
+        return True
+    try:
+        return (dt.date.today() - dt.date.fromisoformat(str(last_str)[:10])).days >= 7
+    except ValueError:
+        return True
 
 
 def session_text(cwd, session, skip_pull=False):
     s = settings()
     st = _state()
     lines = ["Atlas · ok"]
+    err_notified = ""
+    popped_pending = ""
+    set_briefing = ""
+    set_evening = ""
+    set_weekly = ""
     fresh_err = _recent_hook_error(st)
     if fresh_err:
         err_iso, err_sum = fresh_err
-        lines.append(f"Hook warning (recent logged error in _atlas/cache/hook_errors.log): {err_sum}")
+        lines.append(
+            f"Hook warning (recent logged error in _atlas/cache/hook_errors.log — tell the user in 1 line): {err_sum}"
+        )
         if not PROBE:
-            st["last_error_notified"] = err_iso
+            err_notified = err_iso
     if PROBE:
         msg = ""
     elif skip_pull:
-        msg = st.pop("pending_pull_msg", "")
+        popped_pending = st.get("pending_pull_msg", "")
+        msg = popped_pending
     else:
         try:
             msg = pull()
         except Exception as exc:
             _log_hook_error("session.pull", exc)
             msg = ""
-        pend_msg = st.pop("pending_pull_msg", "")
-        if pend_msg and pend_msg not in msg:
-            msg = (pend_msg + "\n" + msg).strip()
+        popped_pending = st.get("pending_pull_msg", "")
+        if popped_pending and popped_pending not in msg:
+            msg = (popped_pending + "\n" + msg).strip()
     if msg:
         lines.append(msg)
     idx = load_index(budget=INDEX_BUDGET_S)
@@ -1919,10 +2085,9 @@ def session_text(cwd, session, skip_pull=False):
     due = deadlines(idx, days=horizon_days)
     mode = s.get("briefing", "daily")
     last = st.get("last_briefing", "")
-    brief = (mode == "daily" and last != today) or (mode == "weekly" and (not last or (
-        dt.date.today() - dt.date.fromisoformat(last)).days >= 7))
+    brief = (mode == "daily" and last != today) or (mode == "weekly" and _weekly_brief_due(last))
     if brief:
-        st["last_briefing"] = today
+        set_briefing = today
         parts = []
         todo_policy = str(s.get("overdue_todo_policy", "brief_propose") or "brief_propose").strip().lower()
         if todo_policy == "rollover_today" and not PROBE:
@@ -1976,8 +2141,8 @@ def session_text(cwd, session, skip_pull=False):
                             free_hint = " Suggested light/free days: " + ", ".join(
                                 f"{d['date']} ({d['weekday']})" for d in free_days
                             ) + "."
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log_hook_error("session.suggest_free_days", exc)
                 stale_bit = (
                     " For STALE (>=7d) [todo] items, proactively offer 4 options: done, move to a suggested free day, "
                     "`unschedule` (park in undated backlog & clear calendar clutter), or skip."
@@ -2045,7 +2210,8 @@ def session_text(cwd, session, skip_pull=False):
             _log_hook_error("session.coach", exc)
         try:
             open_conf = graph_engine.open_conflicts(BRAIN, CONFLICTS_FILE)
-        except Exception:
+        except Exception as exc:
+            _log_hook_error("session.open_conflicts", exc)
             open_conf = []
         if open_conf:
             c_preview = "; ".join(f"[{c.get('id')}] {c.get('summary')}" for c in open_conf[:3])
@@ -2094,19 +2260,30 @@ def session_text(cwd, session, skip_pull=False):
                 f"{w.isoformat()} {what} [{_show(rel, cwd)}]" for w, _d, what, rel in urgent[:5]) + more_u)
     hour = dt.datetime.now().hour
     if s.get("questions") == "evening-3" and hour >= _int(s.get("evening_hour"), 18) and st.get("last_evening") != today:
-        st["last_evening"] = today
+        set_evening = today
         lines.append("Evening (settings): offer the user three short diary questions; keep the answers in "
                      f"journal/{today[:4]}/{today}.md and anything lasting on its page.")
     if s.get("questions") == "weekly-session" and (_age_days(st.get("last_weekly", "1970-01-01T00:00:00+00:00"))
                                                    or 99) >= 7:
-        st["last_weekly"] = _now_iso()
+        set_weekly = _now_iso()
         lines.append("Weekly session (settings): offer a short /atlas-interview round today.")
-    if session:
-        _session(st, session)["session_injected"] = today
-    st["last_hook_run"] = _now_iso()
     if not PROBE:  # `atlas.py probe` must not use up the day's briefing
-        _save_state(st)
-        _sync_antigravity_router(st)
+        def _mut_session(cur):
+            if err_notified:
+                cur["last_error_notified"] = err_notified
+            if popped_pending and cur.get("pending_pull_msg") == popped_pending:
+                cur.pop("pending_pull_msg", None)
+            if set_briefing:
+                cur["last_briefing"] = set_briefing
+            if set_evening:
+                cur["last_evening"] = set_evening
+            if set_weekly:
+                cur["last_weekly"] = set_weekly
+            if session:
+                _session(cur, session)["session_injected"] = today
+            cur["last_hook_run"] = _now_iso()
+        st_saved = update_state(_mut_session)
+        _sync_antigravity_router(st_saved)
     return "\n".join(lines)
 
 
@@ -2168,13 +2345,15 @@ def route(prompt, cwd, idx):
     here = _norm_path(cwd) if cwd else ""
     text = _norm_text(prompt)
     for p in projects(idx):
+        inactive = str(p.get("status") or "").strip().lower() in ("done", "archived")
         for full in p["resolved"]:
             r = _norm_path(full).rstrip("/")
             if here and (here == r or here.startswith(r + "/")):
                 found.setdefault(p["slug"], (p, "chat runs in its folder"))
             if r and r in text:
                 found.setdefault(p["slug"], (p, "path in message"))
-        for name in p["names"]:
+        cand_names = [p["slug"]] if inactive else p["names"]
+        for name in cand_names:
             rx = _name_rx(name)
             if rx and rx.search(text):
                 found.setdefault(p["slug"], (p, f"'{name}' in message"))
@@ -2427,20 +2606,20 @@ def _detect_user_extensions(prompt):
 def prompt_text(prompt, cwd, session):
     idx = load_index(budget=INDEX_BUDGET_S)
     st = _state()
-    sess = _session(st, session)
+    sess = dict(st.get("sessions", {}).get(session or "unknown", {}))
     lines = []
+    new_routed = []
+    new_project = ""
+    new_coach_mode = ""
+    new_signal = ""
 
     # 1. Explicit privacy opt-out (`do-not-store` overrides all capture/learning nudges for this turn)
     do_not_store = bool(SIGNAL_DO_NOT_STORE.search(prompt))
     if do_not_store:
-        sess["do_not_store"] = True
-        sess.pop("signal", None)
         lines.append(
             "Atlas privacy guard (do-not-store): Do NOT store the facts or content of this message in brain/ or journal/; "
             "only record a general 'never store <topic>' rule in howto/ if requested."
         )
-    else:
-        sess.pop("do_not_store", None)
 
     # 2. Project routing (Charter §1.1 & §1.5: inside a project, step back and act like a normal coding agent)
     routes = route(prompt, cwd, idx)
@@ -2463,11 +2642,12 @@ def prompt_text(prompt, cwd, session):
         lines.append(f"Atlas route -> project '{p['title']}' ({why}). Read {_show(p['page'], cwd)} first, then the "
                      f"repository's own agent files in {where} (CLAUDE.md, AGENTS.md, GEMINI.md, .claude/rules, "
                      f".agents/rules) once; after that work there like a normal coding agent.{linked_ctx}")
-        sess.setdefault("routed", []).append(p["slug"])
-        sess["project"] = p["slug"]
+        seen.add(p["slug"])
+        new_routed.append(p["slug"])
+        new_project = p["slug"]
 
     explicit_atlas_cmd = bool(re.search(r"(?i)(?:^|\s)/atlas-[a-z-]+", prompt))
-    in_project = bool(sess.get("project")) and not explicit_atlas_cmd
+    in_project = bool(new_project or sess.get("project")) and not explicit_atlas_cmd
 
     # 3. Domain & user-extension routers (Coach, Mail, Tasks/Calendar, Custom Skills — only outside code-project mode)
     tools_py = _show("_atlas/tools/atlas.py", cwd)
@@ -2490,7 +2670,7 @@ def prompt_text(prompt, cwd, session):
                     f"Atlas coach -> mode '{c_mode}' ({c_why}). Run `{py} -I {tools_py} coach context --mode {c_mode}{depth_flag}` "
                     f"and follow {_show('_atlas/procedures/coach.md', cwd)}.{stale_note}"
                 )
-                sess["coach_mode"] = c_mode
+                new_coach_mode = c_mode
             elif sess.get("coach_mode") and not MAIL_RX.search(prompt) and not TODO_RX.search(prompt):
                 lines.append(
                     f"Atlas coach (active session follow-up): Persist any athlete answers/biometrics immediately in "
@@ -2509,8 +2689,8 @@ def prompt_text(prompt, cwd, session):
             try:
                 if cal_sync.get_sync_ui_summary(BRAIN).get("enabled"):
                     sync_extra = f" | Calendar Sync/FreeBusy/Invites: `{py} -I {tools_py} cal status|freebusy|show|create|rsvp|conflicts|sync`."
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_hook_error("prompt.cal_sync_summary", exc)
             lines.append(
                 f"Atlas tasks/calendar -> Use `{py} -I {tools_py} todo` (`list|done|move|unschedule|skip|add \"<text>\" [--to YYYY-MM-DD] [--time HH:MM] [--kind event|todo|deadline|blocked|goal]`) or `{py} -I {tools_py} calendar`.{sync_extra}"
             )
@@ -2554,7 +2734,7 @@ def prompt_text(prompt, cwd, session):
         else:
             kind = ""
         if kind:
-            sess["signal"] = kind
+            new_signal = kind
             lines.append(f"Atlas learning signal ({kind}): {LEARN_HINTS[kind]}.")
 
     # 5. Surgical named-entity / alias / ID / domain-tag leads (zero speculative full-text noise; skipped inside code projects)
@@ -2572,7 +2752,26 @@ def prompt_text(prompt, cwd, session):
             lines.append(f"Atlas entity leads (read matched leads directly; run `{py} -I {tools_py} find <words>` only if a lead is missing):")
             for rel, summary, terms in found:
                 lines.append(f"- {_show(rel, cwd)}" + (f" — {summary}" if summary else "") + f" [{', '.join(terms)}]")
-    _save_state(st)
+
+    if not PROBE:
+        def _mut_prompt(cur):
+            cs = _session(cur, session)
+            if do_not_store:
+                cs["do_not_store"] = True
+                cs.pop("signal", None)
+            else:
+                cs.pop("do_not_store", None)
+            if new_routed:
+                existing_r = cs.setdefault("routed", [])
+                for slug in new_routed:
+                    if slug not in existing_r:
+                        existing_r.append(slug)
+                cs["project"] = new_project
+            if new_coach_mode:
+                cs["coach_mode"] = new_coach_mode
+            if new_signal:
+                cs["signal"] = new_signal
+        update_state(_mut_prompt)
     return "\n".join(lines)
 
 
@@ -2597,13 +2796,13 @@ def autocommit_and_push():
         return
     branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "main"
     ok = _git("push", "-q", "-u", "origin", branch, timeout=12).returncode == 0
-    st = _state()
-    if ok:
-        st["last_push"] = _now_iso()
-        st.pop("push_failed", None)
-    else:
-        st["push_failed"] = _now_iso()
-    _save_state(st)
+    def _mut_push(cur):
+        if ok:
+            cur["last_push"] = _now_iso()
+            cur.pop("push_failed", None)
+        else:
+            cur["push_failed"] = _now_iso()
+    update_state(_mut_push)
 
 
 def _autolink_daily_entry(line_text, journal_dir):
@@ -2620,12 +2819,15 @@ def _autolink_daily_entry(line_text, journal_dir):
     return out
 
 
+_NOTHING_NEW_RX = re.compile(r"^(?:nothing\s+new|nichts\s+neues)(?:\s*\([^)]*\))?\.?$", re.I)
+
+
 def daily_log(text, context):
     """Append the `Atlas:` line(s) to journal/<year>/<date>.md (0 tokens: the script writes it)."""
     # Antigravity transcripts are JSON: cut the line where the JSON string ends ("}, ", ...).
     found = [re.split(r'(?<!\\)"\s*[,}\]]', m.group(1))[0].strip().strip('"\\')
              for m in MARKER_LINE.finditer(text or "")]
-    found = [f for f in found if f and not f.lower().startswith("reminder")]
+    found = [f for f in found if f and not f.lower().startswith("reminder") and not _NOTHING_NEW_RX.match(f)]
     if not found:
         return
     today = dt.date.today().isoformat()
@@ -2688,41 +2890,48 @@ def _claude_turn_did_work(transcript_path):
     return False
 
 
-def _decide(session, marker_seen, did_work):
+def _decide(session, marker_seen, did_work, dry_run=False):
     """Reminder text or None. Settings `reminder`: signals (default) | every-turn | rare."""
     s = settings()
-    st = _state()
-    sess = _session(st, session)
-    sess["turns"] = sess.get("turns", 0) + 1
-    if sess.pop("do_not_store", False):
-        sess.pop("signal", None)
-        _save_state(st)
-        return None
-    signal = sess.pop("signal", "")
-    if marker_seen:
-        sess["last_marker"], sess["since_marker"] = _now_iso(), 0
-        _save_state(st)
-        return None
-    sess["since_marker"] = sess.get("since_marker", 0) + 1
-    mode = s.get("reminder", "signals")
-    reason = None
-    if signal in ("explicit", "correction") and mode in ("signals", "every-turn", "rare"):
-        reason = REMINDER_SIGNAL.format(kind=signal)
-    elif signal == "fact" and mode in ("signals", "every-turn"):
-        reason = REMINDER_SIGNAL.format(kind="new fact/date/amount")
-    elif did_work and mode == "every-turn":
-        reason = REMINDER
-    elif did_work and mode == "signals":
-        last = max(sess.get("last_marker", ""), sess.get("last_nag", ""))
-        if not last or (_age_days(last) or 0) * 1440 >= NAG_MINUTES:
+    result = [None]
+
+    def _apply(st):
+        sess = _session(st, session)
+        sess["turns"] = sess.get("turns", 0) + 1
+        if sess.pop("do_not_store", False):
+            sess.pop("signal", None)
+            result[0] = None
+            return
+        signal = sess.pop("signal", "")
+        if marker_seen:
+            sess["last_marker"], sess["since_marker"] = _now_iso(), 0
+            result[0] = None
+            return
+        sess["since_marker"] = sess.get("since_marker", 0) + 1
+        mode = s.get("reminder", "signals")
+        reason = None
+        if signal in ("explicit", "correction") and mode in ("signals", "every-turn", "rare"):
+            reason = REMINDER_SIGNAL.format(kind=signal)
+        elif signal == "fact" and mode in ("signals", "every-turn"):
+            reason = REMINDER_SIGNAL.format(kind="new fact/date/amount")
+        elif did_work and mode == "every-turn":
             reason = REMINDER
-    if reason and sess.get("since_marker", 0) >= LEARN_SUGGEST_TURNS and not sess.get("learn_suggested"):
-        sess["learn_suggested"] = True
-        reason += LEARN_SUGGEST.format(n=sess["since_marker"])
-    if reason:
-        sess["last_nag"] = _now_iso()
-    _save_state(st)
-    return reason
+        elif did_work and mode == "signals":
+            last = max(sess.get("last_marker", ""), sess.get("last_nag", ""))
+            if not last or (_age_days(last) or 0) * 1440 >= NAG_MINUTES:
+                reason = REMINDER
+        if reason and sess.get("since_marker", 0) >= LEARN_SUGGEST_TURNS and not sess.get("learn_suggested"):
+            sess["learn_suggested"] = True
+            reason += LEARN_SUGGEST.format(n=sess["since_marker"])
+        if reason:
+            sess["last_nag"] = _now_iso()
+        result[0] = reason
+
+    if dry_run or PROBE:
+        _apply(_state())
+    else:
+        update_state(_apply)
+    return result[0]
 
 
 def _auto_heal_dirty_brain_pages():
@@ -2754,8 +2963,8 @@ def _auto_heal_dirty_brain_pages():
                         dirty.append(os.path.relpath(full, BRAIN).replace("\\", "/"))
                 except OSError:
                     continue
-        st["last_autoheal_ts"] = time.time()
-        _save_state(st)
+        now_ts = time.time()
+        update_state(lambda cur: cur.__setitem__("last_autoheal_ts", now_ts))
     if not dirty:
         return 0
     return graph_engine.auto_heal_pages(BRAIN, dirty, tag_vocab_map=tag_vocab(), db_path=CACHE)
@@ -2765,17 +2974,20 @@ READONLY_AG_TOOLS = {
     "read_file", "view_file", "view_file_outline", "view_code_item", "grep_search", "find_by_name",
     "list_dir", "list_resources", "read_resource", "read_url", "read_url_content", "search_web",
     "ask_question", "list_plugin_accounts", "search_marketplace", "manage_task", "manage_subagents",
+    "update_focus", "update_steps", "read_board", "swarm_wait",
 }
 _BENIGN_REDIRECT_RX = re.compile(
     r"(?i)(?:\b\d+>&\d+|\b[12]>\s*(?:/dev/null|\$null|NUL)\b)"
 )
 _MUTATING_SHELL_RX = re.compile(
-    r"(?i)(?:>>?|(?<!-)--(?:execute|fix)\b|\btodo\s+(?:done|move|skip|reopen|add)\b|"
+    r"(?i)(?:(?<!-)--(?:execute|fix)\b|\btodo\s+(?:done|move|unschedule|skip|reopen|add)\b|"
+    r"\bcal\s+(?:create|update|delete|rsvp|sync|push|auth|resolve|init)\b|"
     r"\bcoach\s+(?:note|sync|zwo|auth-strava)\b|\bstate\s+--set\b|"
     r"\bmail\s+(?:init|ingest|move|copy|trash|delete|flags|labels|mkdir)\b|"
     r"\bgit(?:\.exe)?\s+(?:commit|push|add|tag|checkout|switch|merge|rebase|reset|stash|clean|rm|mv)\b|"
+    r"\bfind\b[^\n]*\s-(?:delete|exec|execdir|ok|okdir)\b|"
     r"\b(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|tee|install|dd|truncate|"
-    r"del|erase|ren|copy|move|md|rd|icacls|attrib|"
+    r"del|erase|ren|copy|move|icacls|attrib|"
     r"Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Clear-Content)\b|"
     r"\bsed\s+-i\b|\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z0-9.]+\s+)*-c\b)"
 )
@@ -2790,13 +3002,80 @@ _READONLY_CMD_HEAD_RX = re.compile(
 )
 
 
+def _split_shell_segments(cmd):
+    """Quote-aware splitter on unquoted `&&`, `||`, `;`, `|`.
+
+    Returns None (fail-closed -> treated as mutating) on any unquoted `>` / `&`,
+    process substitution (`<(` / `>(`), unterminated quote, or command substitution
+    (`$(` or backtick, both unquoted and inside double quotes).
+    """
+    segs, buf = [], []
+    quote = None
+    i, n = 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        nxt = cmd[i + 1] if i + 1 < n else ""
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(nxt)
+            i += 2
+            continue
+        if quote == '"':
+            if ch == "`" or (ch == "$" and nxt == "("):
+                return None
+            if ch == '"':
+                quote = None
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "`" or (ch in ("$", "<", ">") and nxt == "(") or ch == ">":
+            return None
+        if (ch == "&" and nxt == "&") or (ch == "|" and nxt == "|"):
+            seg = "".join(buf).strip()
+            if seg:
+                segs.append(seg)
+            buf = []
+            i += 2
+            continue
+        if ch == "&":
+            return None
+        if ch in (";", "|"):
+            seg = "".join(buf).strip()
+            if seg:
+                segs.append(seg)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if quote is not None:
+        return None
+    seg = "".join(buf).strip()
+    if seg:
+        segs.append(seg)
+    return segs
+
+
 def _is_readonly_shell_cmd(cmd_raw):
     cmd = _BENIGN_REDIRECT_RX.sub(" ", str(cmd_raw or "")).strip()
     if not cmd:
         return True
     if _MUTATING_SHELL_RX.search(cmd):
         return False
-    parts = [p.strip() for p in re.split(r"\|\||&&|[;|]", cmd) if p.strip()]
+    parts = _split_shell_segments(cmd)
+    if parts is None:
+        return False
     if not parts:
         return True
     for seg in parts:
@@ -2843,7 +3122,7 @@ def _parse_antigravity_turn(transcript_path):
             continue
 
     if not rows:
-        return tail[-60_000:], bool(AG_WORK.search(tail[-60_000:]))
+        return "", bool(AG_WORK.search(tail[-60_000:]))
 
     last_user_idx = -1
     for i, r in enumerate(rows):
@@ -2882,71 +3161,110 @@ def _parse_antigravity_turn(transcript_path):
 
 
 def _detect_deleted_open_calendar_tasks():
-    """Return open non-workout tasks present in `HEAD:calendar/README.md` that vanished completely from disk.
+    """Return open non-workout tasks present in `HEAD:calendar/*.md` that vanished completely from disk.
 
-    Marking a task `[x]` or `[-]`, rescheduling its date/time, promoting an undated task into `## Timeline`,
-    or slightly rewording it are all recognized as preserved (zero false positives). Only genuinely deleted
-    open non-workout lines are returned so the Stop hook can alert before an accidental edit goes unnoticed.
+    Covers `calendar/README.md` and all extra `calendar/*.md` layer files whose frontmatter
+    `cal_mode` is not `read-only`. Marking a task `[x]` or `[-]`, rescheduling its date/time,
+    promoting an undated task into `## Timeline`, or slightly rewording it are all recognized
+    as preserved (zero false positives).
     """
     if not os.path.isdir(os.path.join(BRAIN, ".git")):
         return []
-    st_res = _git("status", "--porcelain", "--", "calendar/README.md")
+    st_res = _git("status", "--porcelain", "--", "calendar")
     if st_res.returncode != 0 or not (st_res.stdout or "").strip():
         return []
-    head_res = _git("show", "HEAD:calendar/README.md")
-    if head_res.returncode != 0 or not head_res.stdout:
+    dirty_rels = []
+    for raw_ln in st_res.stdout.splitlines():
+        if len(raw_ln) < 4:
+            continue
+        p_part = raw_ln[3:].strip()
+        if " -> " in p_part:
+            p_part = p_part.split(" -> ", 1)[1].strip()
+        p_part = p_part.strip('"')
+        if p_part.startswith("calendar/") and p_part.lower().endswith(".md") and p_part not in dirty_rels:
+            dirty_rels.append(p_part)
+    if not dirty_rels:
         return []
-    head_lines = head_res.stdout.splitlines()
-    cal_path = os.path.join(BRAIN, "calendar", "README.md")
-    if os.path.isfile(cal_path):
-        try:
-            with open(cal_path, encoding="utf-8", errors="replace") as fh:
-                cur_lines = fh.read().splitlines()
-        except OSError:
-            return []
-    else:
-        cur_lines = []
-
-    cur_all = []
-    cur_sync_ids = set()
-    for _idx, _box, rest in cal_engine.find_checkbox_lines(cur_lines):
-        clean_r, cur_uid = cal_sync.strip_sync_comment(rest)
-        if cur_uid:
-            cur_sync_ids.add(cur_uid)
-        n = cal_engine._norm_todo_compare(clean_r)
-        if n:
-            cur_all.append((n, _cal_tokens(n)))
 
     deleted = []
-    for _idx, box, rest in cal_engine.find_checkbox_lines(head_lines):
-        if box != " ":
+    for rel in dirty_rels:
+        head_res = _git("show", f"HEAD:{rel}")
+        if head_res.returncode != 0 or not head_res.stdout:
             continue
-        if "[workout" in rest.lower():
+        head_fm = frontmatter(head_res.stdout)
+        if str(head_fm.get("cal_mode") or "").strip().lower() == "read-only":
             continue
-        head_clean, head_uid = cal_sync.strip_sync_comment(rest)
-        if head_uid and head_uid in cur_sync_ids:
-            continue
-        old_norm = cal_engine._norm_todo_compare(head_clean)
-        if len(old_norm) < 3:
-            continue
-        old_toks = _cal_tokens(old_norm)
-        found = False
-        for c_norm, c_toks in cur_all:
-            if old_norm == c_norm or old_norm in c_norm or c_norm in old_norm:
-                found = True
-                break
-            if old_toks and c_toks:
-                ov = len(old_toks & c_toks)
-                if ov >= 2 and ov / max(min(len(old_toks), len(c_toks)), 1) >= 0.6:
+        head_lines = head_res.stdout.splitlines()
+        cal_path = os.path.join(BRAIN, rel)
+        if os.path.isfile(cal_path):
+            try:
+                with open(cal_path, encoding="utf-8", errors="replace") as fh:
+                    cur_text = fh.read()
+            except OSError:
+                continue
+            cur_fm = frontmatter(cur_text)
+            if str(cur_fm.get("cal_mode") or "").strip().lower() == "read-only":
+                continue
+            cur_lines = cur_text.splitlines()
+        else:
+            cur_lines = []
+
+        cur_all = []
+        cur_sync_ids = set()
+        for _idx, _box, rest in cal_engine.find_checkbox_lines(cur_lines):
+            clean_r, cur_uid = cal_sync.strip_sync_comment(rest)
+            if cur_uid:
+                cur_sync_ids.add(cur_uid)
+            n = cal_engine._norm_todo_compare(clean_r)
+            if n:
+                cur_all.append((n, _cal_tokens(n)))
+
+        for _idx, box, rest in cal_engine.find_checkbox_lines(head_lines):
+            if box != " ":
+                continue
+            if "[workout" in rest.lower():
+                continue
+            head_clean, head_uid = cal_sync.strip_sync_comment(rest)
+            if head_uid and head_uid in cur_sync_ids:
+                continue
+            old_norm = cal_engine._norm_todo_compare(head_clean)
+            if len(old_norm) < 3:
+                continue
+            old_toks = _cal_tokens(old_norm)
+            found = False
+            for c_norm, c_toks in cur_all:
+                if old_norm == c_norm or old_norm in c_norm or c_norm in old_norm:
                     found = True
                     break
-        if not found:
-            deleted.append(head_clean.strip()[:120])
+                if old_toks and c_toks:
+                    ov = len(old_toks & c_toks)
+                    if ov >= 2 and ov / max(min(len(old_toks), len(c_toks)), 1) >= 0.6:
+                        found = True
+                        break
+            if not found:
+                label = head_clean.strip()[:120]
+                if rel != "calendar/README.md":
+                    label = f"{label} ({rel})"
+                deleted.append(label)
     return deleted
 
 
 def stop(agent, data):
     if PROBE:
+        # Read-only dry-run under `ATLAS_PROBE=1`: exercises payload parsing, transcript parsing,
+        # calendar safety guard, and decision logic with zero disk/git/remote mutations.
+        _ = _state()
+        _ = settings()
+        if agent == "claude":
+            session = str(data.get("session_id") or "")
+            last = data.get("last_assistant_message") or ""
+            tp = data.get("transcript_path")
+            did_work = bool(tp and os.path.isfile(tp) and _claude_turn_did_work(tp))
+        else:
+            session = str(data.get("conversationId") or "")
+            last, did_work = _parse_antigravity_turn(data.get("transcriptPath"))
+        _ = _detect_deleted_open_calendar_tasks()
+        _ = _decide(session, bool(MARKER.search(last)), did_work, dry_run=True)
         return
     st = _state()
     s = settings()
@@ -2972,23 +3290,26 @@ def stop(agent, data):
         deleted_cal_tasks = _detect_deleted_open_calendar_tasks()
     except Exception as exc:
         _log_hook_error("stop.calendar_guard", exc)
-    try:
-        cal_sync.auto_push_on_stop(BRAIN, timeout=4.0)
-    except Exception as exc:
-        _log_hook_error("stop.cal_sync_push", exc)
-    try:
-        autocommit_and_push()
-    except Exception as exc:
-        _log_hook_error("stop.autocommit", exc)
+    if not deleted_cal_tasks:
+        try:
+            cal_sync.auto_push_on_stop(BRAIN, timeout=4.0)
+        except Exception as exc:
+            _log_hook_error("stop.cal_sync_push", exc)
+        try:
+            autocommit_and_push()
+        except Exception as exc:
+            _log_hook_error("stop.autocommit", exc)
     guard_reason = None
     if deleted_cal_tasks:
         preview = "; ".join(deleted_cal_tasks[:4])
         if len(deleted_cal_tasks) > 4:
             preview += f" (+{len(deleted_cal_tasks) - 4} more)"
         guard_reason = (
-            f"Atlas safety guard - {len(deleted_cal_tasks)} open task(s) were deleted from calendar/README.md "
-            f"instead of marked [x] or [-]: {preview}. Restore any accidentally removed task(s) from git "
-            f"(`git -C brain show HEAD~1:calendar/README.md`) or confirm intentional deletion with the user."
+            f"Atlas safety guard - {len(deleted_cal_tasks)} open task(s) were deleted from calendar/ "
+            f"instead of marked [x] or [-]: {preview}. Auto-commit and external calendar push were skipped "
+            f"to protect these tasks. Restore any accidentally removed task(s) from git "
+            f"(`git -C brain checkout -- calendar/` or `git -C brain show HEAD:calendar/README.md`) "
+            f"or confirm intentional deletion with the user."
         )
     marker = bool(MARKER.search(last))
     if agent == "claude":
@@ -3009,13 +3330,17 @@ def stop(agent, data):
         return
     # Extra state guard in case older Antigravity builds omit `continuationActive`.
     key = hashlib.sha256((session + (data.get("lastUserInput") or "")).encode("utf-8")).hexdigest()[:16]
+    if guard_reason:
+        g_key = f"guard:{key}"
+        if _state().get("antigravity_last_guard") != g_key:
+            update_state(lambda cur: cur.__setitem__("antigravity_last_guard", g_key))
+            emit_continue(agent, guard_reason)
+        return
     if _state().get("antigravity_last_nudge") == key:
         return
-    reason = guard_reason or _decide(session, marker, ag_did_work)
+    reason = _decide(session, marker, ag_did_work)
     if reason:
-        st = _state()
-        st["antigravity_last_nudge"] = key
-        _save_state(st)
+        update_state(lambda cur: cur.__setitem__("antigravity_last_nudge", key))
         emit_continue(agent, reason)
 
 
@@ -3026,7 +3351,11 @@ def main():
     event = sys.argv[2] if len(sys.argv) > 2 else ""
     if agent not in ("claude", "antigravity") or event not in ("session", "prompt", "stop"):
         return
-    raw = sys.stdin.buffer.read().decode("utf-8", errors="replace") if not sys.stdin.isatty() else ""
+    if sys.stdin.isatty():
+        raw = ""
+    else:
+        buf = getattr(sys.stdin, "buffer", None)
+        raw = buf.read().decode("utf-8", errors="replace") if buf is not None else sys.stdin.read()
     data = json.loads(raw or "{}")
     if agent == "antigravity":
         paths = data.get("workspacePaths") or []
@@ -3051,7 +3380,7 @@ def main():
             today = dt.date.today().isoformat()
             st_pre = _state()
             sess_pre = st_pre.get("sessions", {}).get(session, {}) if session else {}
-            need_session = (not session) or (sess_pre.get("session_injected") != today)
+            need_session = PROBE or (not session) or (sess_pre.get("session_injected") != today)
             s_out = ""
             if need_session:
                 # `SessionStart` (`session_warmup`) owns git pull in Antigravity so `PreInvocation` stays <300 ms
@@ -3066,8 +3395,13 @@ def main():
 
 
 if __name__ == "__main__":
+    _PROBE_ERRORS.clear()
     try:
         main()
     except Exception as exc:
         _log_hook_error("main", exc)
+        if PROBE:
+            sys.exit(1)
+    if PROBE and _PROBE_ERRORS:
+        sys.exit(1)
     sys.exit(0)

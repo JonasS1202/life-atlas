@@ -6,8 +6,11 @@
 Every test builds a throwaway Atlas in ~/.atlas-tests/<run>/ (outside temp folders, which Atlas treats as application
 data and refuses to move from) and removes it afterwards. Nothing outside that folder is touched.
 """
+import datetime as dt
+import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -513,7 +516,7 @@ class Coach(AtlasCase):
         with open(cal_path, "w", encoding="utf-8") as fh:
             fh.write(
                 "---\nsummary: Calendar\ntags: [atlas, calendar]\n---\n# Calendar & To-Dos\n\n## Timeline\n\n"
-                f"- [ ] {d_race} [goal:A] Münsterland Giro (125 km)\n"
+                f"- [ ] {d_race} [goal:A] City Classic (125 km)\n"
                 f"- [ ] {d_yest} 17:30 [workout:cycling] Endurance + Finale (105m | 100m Z2@70%, 5m Z5@120%)\n"
                 f"- [ ] {d_tmrw} 17:30 [workout:cycling] Threshold 4x8m (90m | 15m WU 55-75%, 4x 8m@102% / 4m@55%, 19m Z2@68%, 10m CD 65-50%)\n\n"
                 "## Open To-Dos\n"
@@ -612,10 +615,12 @@ class Coach(AtlasCase):
         self.assertIn("[readiness=AMBER", res_sq_poor)
         self.assertIn("| 49 | 7.0 (poor) |", self.read(os.path.join(self.brain, "coach", "readiness.md")))
 
-        # 4. Verify Pro Telemetry Context, 1-Click Strava Connect Link & Hook Routing + Staleness Detection
-        auth_out = self.atlas("coach", "auth-strava").stdout
+        # 4. Verify Pro Telemetry Context, BYO Strava Connect Link (no embedded keys!) & Hook Routing + Staleness Detection
+        auth_unconf = self.atlas("coach", "auth-strava").stdout
+        self.assertIn("Setup Required", auth_unconf)
+        auth_out = self.atlas("coach", "auth-strava", "--client-id", "demo-cid", "--client-secret", "demo-sec").stdout
         self.assertIn("/strava-connect", auth_out)
-        self.assertIn("client_id=91804", auth_out)
+        self.assertIn("client_id=demo-cid", auth_out)
         ctx_out = self.atlas("coach", "context", "--mode", "plan-14d", "--no-sync").stdout
         self.assertIn("PHYSIOLOGICAL TELEMETRY & LOAD", ctx_out)
         self.assertIn("VO2max", ctx_out)
@@ -1053,11 +1058,13 @@ from test_graph_engine import GraphEngineUnit  # noqa: E402,F401
 from test_coach_mail import CoachMailUnit  # noqa: E402,F401
 from test_coach_health import CoachHealthUnit  # noqa: E402,F401
 from test_coach_physics import (  # noqa: E402,F401
-    TestBlock1GoldenMasterKumpelMatrix,
+    TestBlock1GoldenMasterArchetypeMatrix,
     TestBlock2SolverAndPhenotypeInvariants,
     TestBlock3ChorleyAndSubstrateConservation,
     TestBlock4EnvironmentSpikesAndDurability,
     TestBlock5RunningBridgeRedsAndReadinessOverrides,
+    TestBlock6TauReconstitutionAndMyotypeSplit,
+    TestBlock7V182CoachRescueAndPrivacy,
 )
 from test_ui_cal import UiCalUnit  # noqa: E402,F401
 from test_cal_sync import CalSyncUnit  # noqa: E402,F401
@@ -1453,7 +1460,7 @@ class UiReleaseV11(AtlasCase):
         self.assertIn("Quartalsplanung", c1_text)
 
         # 3. Turn 2 in the SAME conversation `c1` (`invocationNum=0`) does NOT repeat `Atlas · ok` or briefing,
-        #    ignores pronoun/greeting filler (`Ich`, `moin`, `atlas`), and uses hidden `ephemeralMessage` for real hints
+        #    ignores pronoun/greeting filler (`Ich`, `moin`, `atlas`), and uses `systemMessage` (migrated off deprecated `ephemeralMessage`)
         c1_turn2 = self.hook("antigravity", "prompt", {
             "conversationId": "c1",
             "invocationNum": 0,
@@ -1473,9 +1480,9 @@ class UiReleaseV11(AtlasCase):
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         c1_t3_json = json.loads(res_c1_turn3.stdout.strip())
-        self.assertIn("ephemeralMessage", c1_t3_json["injectSteps"][0])
-        self.assertNotIn("systemMessage", c1_t3_json["injectSteps"][0])
-        self.assertIn("strom.md", c1_t3_json["injectSteps"][0]["ephemeralMessage"])
+        self.assertIn("systemMessage", c1_t3_json["injectSteps"][0])
+        self.assertNotIn("ephemeralMessage", c1_t3_json["injectSteps"][0])
+        self.assertIn("strom.md", c1_t3_json["injectSteps"][0]["systemMessage"]["systemMessage"])
 
         # 4. Turn 1 in a SECOND conversation `c2` on the same day gets `Atlas · ok` + `Due today/overdue`, NOT briefing
         c2_turn1 = self.hook("antigravity", "prompt", {
@@ -2046,6 +2053,11 @@ class UiReleaseV11(AtlasCase):
         )
         hk_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(hk_mod)
+        hk_mod.BRAIN = self.brain
+        hk_mod.STATE = os.path.join(self.brain, "_atlas", "state.json")
+        hk_mod.CACHE = os.path.join(self.brain, "_atlas", "cache", "index.sqlite")
+        hk_mod.ERR_LOG = os.path.join(self.brain, "_atlas", "cache", "hook_errors.log")
+        hk_mod.CONFLICTS_FILE = os.path.join(self.brain, "_atlas", "conflicts.json")
 
         readonly_cmds = [
             r'"C:\Users\Alex Morgan\AppData\Local\Programs\Python\Python312\python.exe" -I "C:\Users\Alex Morgan\Atlas\brain\_atlas\tools\atlas.py" find Matrix',
@@ -2145,7 +2157,7 @@ class UiReleaseV11(AtlasCase):
         self.page("coach/profile.md", (
             "---\nsummary: Profile\ntags: [sport]\ndepth: pro\nsex: male\nage: 25\ncreatine: false\n---\n"
             "# Athlete Profile\n\n| Metric | Value | Notes |\n|---|---|---|\n"
-            "| Biometrie | 186 cm · 75,0 kg · 11,5 % KFA | Test |\n"
+            "| Biometrie | 180 cm · 75,0 kg · 11,5 % KFA | Test |\n"
             "| CP / W' | 294 W / 31.4 kJ | Anchor |\n"
             "| Max HR / Rest HR | 200 bpm / 48 bpm | Test |\n"
         ))
@@ -2187,6 +2199,11 @@ class UiReleaseV11(AtlasCase):
         spec_hk = importlib.util.spec_from_file_location("atlas_hook_v145", os.path.join(REPO, "core", "hooks", "atlas_hook.py"))
         hk_m = importlib.util.module_from_spec(spec_hk)
         spec_hk.loader.exec_module(hk_m)
+        hk_m.BRAIN = self.brain
+        hk_m.STATE = os.path.join(self.brain, "_atlas", "state.json")
+        hk_m.CACHE = os.path.join(self.brain, "_atlas", "cache", "index.sqlite")
+        hk_m.ERR_LOG = os.path.join(self.brain, "_atlas", "cache", "hook_errors.log")
+        hk_m.CONFLICTS_FILE = os.path.join(self.brain, "_atlas", "conflicts.json")
         mode7, _, _ = hk_m.detect_coach_mode("Wenn ich heute beim Laufen 310 W hatte und gestern auf der Rolle ein 1580 W 5s-Peak, was heißt das für CP und Laktatbildung?")
         self.assertEqual(mode7, "daily")
 
@@ -2199,6 +2216,11 @@ class UiReleaseV11(AtlasCase):
         spec_hk = importlib.util.spec_from_file_location("atlas_hook_v146", os.path.join(REPO, "core", "hooks", "atlas_hook.py"))
         hk_m = importlib.util.module_from_spec(spec_hk)
         spec_hk.loader.exec_module(hk_m)
+        hk_m.BRAIN = self.brain
+        hk_m.STATE = os.path.join(self.brain, "_atlas", "state.json")
+        hk_m.CACHE = os.path.join(self.brain, "_atlas", "cache", "index.sqlite")
+        hk_m.ERR_LOG = os.path.join(self.brain, "_atlas", "cache", "hook_errors.log")
+        hk_m.CONFLICTS_FILE = os.path.join(self.brain, "_atlas", "conflicts.json")
 
         # 1. Extreme Diesel FatMax uses unified Mader >=95%-MFO plateau and stays cleanly below LT1
         body_d = {"mass_kg_7d": 64.0, "kfa_pct": 10.0, "kfa_calibrated": True, "ffm_kg": 57.6, "vol_rel_ind": 0.4533, "v_la_l": 29.01}
@@ -2248,7 +2270,7 @@ class UiReleaseV11(AtlasCase):
         self.page("coach/profile.md", (
             "---\nsummary: Profile\ntags: [sport]\ndepth: pro\nsex: male\nage: 25\n---\n"
             "# Athlete Profile\n\nStand: 2026-11-18.\n\n| Metric | Value | Notes |\n|---|---|---|\n"
-            "| **Biometrie** | 186 cm · 75,0 kg · ~11,5 % KFA | Test |\n"
+            "| **Biometrie** | 180 cm · 75,0 kg · ~11,5 % KFA | Test |\n"
             "| **CP / W'** | 294 W / 31.4 kJ | Anchor |\n"
             "| **Max HR / Rest HR** | ~200 bpm / — bpm | Test |\n"
         ))
@@ -2410,6 +2432,437 @@ class UiReleaseV11(AtlasCase):
             "coach", "compare", "--epoch-a", "2024-07-01..2024-07-31", "--epoch-b", f"{d1}..{d0}"
         ).stdout
         self.assertIn("[Biometrics B", cmp_out)
+
+
+class CoreV182SafetyAndRegressions(AtlasCase):
+    """v1.8.2: Fail-fast probe & rollback safety net, hook error observability, quote-aware stop guard, move security, coach CLI & privacy gate."""
+
+    def _git_cmd(self, repo, *args):
+        return subprocess.run(
+            ["git", "-C", repo, *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+
+    def _load_bound_hook(self, name="atlas_hook_v182"):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(name, self.hookf)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.BRAIN = self.brain
+        mod.STATE = os.path.join(self.brain, "_atlas", "state.json")
+        mod.CACHE = os.path.join(self.brain, "_atlas", "cache", "index.sqlite")
+        mod.ERR_LOG = os.path.join(self.brain, "_atlas", "cache", "hook_errors.log")
+        mod.CONFLICTS_FILE = os.path.join(self.brain, "_atlas", "conflicts.json")
+        return mod
+
+    def test_runtime_exception_probe_and_core_apply_rollback(self):
+        """Runtime exceptions (both uncaught in main() and swallowed in inner hook try/except) MUST fail probe and trigger clean rollback."""
+        # Create an external project folder so `--grant` persists a real permission rule
+        ext_proj = os.path.join(self.tmp, "ext-repo")
+        os.makedirs(ext_proj, exist_ok=True)
+        self.page("projects/ext-repo/README.md", f"---\nsummary: Ext\ntags: [project]\npath: {fwd(ext_proj)}\n---\n# Ext\n")
+        self.atlas("wire", "--agent", "claude", "--grant", "--execute")
+        self.atlas("wire", "--agent", "antigravity", "--router-mode", "copy", "--execute")
+        st_before = json.loads(self.read(os.path.join(self.brain, "_atlas", "state.json")))
+        self.assertTrue(st_before["wired"]["claude:project"]["grant"])
+        self.assertEqual(st_before["wired"]["antigravity:project"]["router_mode"], "copy")
+
+        # Baseline probe passes with exit 0 and empty stderr, and leaves state.json & hook_errors.log clean
+        err_log = os.path.join(self.brain, "_atlas", "cache", "hook_errors.log")
+        self.assertFalse(os.path.exists(err_log))
+        st_raw_pre = self.read(os.path.join(self.brain, "_atlas", "state.json"))
+        pr = self.atlas("probe")
+        self.assertEqual(pr.returncode, 0, pr.stdout + pr.stderr)
+        self.assertIn("OK  ", pr.stdout)
+        self.assertFalse(os.path.exists(err_log))
+        self.assertEqual(self.read(os.path.join(self.brain, "_atlas", "state.json")), st_raw_pre)
+
+        # Case A: Upstream introduces an uncaught runtime exception inside hook `main()` (valid Python syntax!)
+        up_a = os.path.join(self.tmp, "up_runtime_main")
+        shutil.copytree(REPO, up_a, ignore=shutil.ignore_patterns(".git", "__pycache__", "_atlas"))
+        with open(os.path.join(up_a, "core", "VERSION"), "w", encoding="utf-8") as fh:
+            fh.write("9.8.0\n")
+        hk_a = os.path.join(up_a, "core", "hooks", "atlas_hook.py")
+        hk_txt = self.read(hk_a).replace(
+            "def main():\n",
+            "def main():\n    raise RuntimeError('simulated runtime bug in hook main')\n",
+            1,
+        )
+        with open(hk_a, "w", encoding="utf-8") as fh:
+            fh.write(hk_txt)
+        # Also add a new upstream file to verify rollback cleans `_atlas/.base/` too
+        with open(os.path.join(up_a, "core", "procedures", "phantom_v98.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Phantom\n")
+
+        res_a = self.atlas("core-apply", "--source", up_a, "--execute", check=False)
+        self.assertNotEqual(res_a.returncode, 0, res_a.stdout + res_a.stderr)
+        self.assertIn("ROLLED BACK", res_a.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.brain, "_atlas", "procedures", "phantom_v98.md")))
+        self.assertFalse(os.path.exists(os.path.join(self.brain, "_atlas", ".base", "procedures", "phantom_v98.md")))
+        st_after_a = json.loads(self.read(os.path.join(self.brain, "_atlas", "state.json")))
+        self.assertEqual(st_after_a["version"], st_before["version"])
+        self.assertTrue(st_after_a["wired"]["claude:project"]["grant"])
+        self.assertEqual(st_after_a["wired"]["antigravity:project"]["router_mode"], "copy")
+        self.assertEqual(self.atlas("probe").returncode, 0)
+
+        # Case B: Upstream introduces an exception inside an inner `try/except` (`_log_hook_error` path in `session_text`)
+        up_b = os.path.join(self.tmp, "up_inner_err")
+        shutil.copytree(REPO, up_b, ignore=shutil.ignore_patterns(".git", "__pycache__", "_atlas"))
+        with open(os.path.join(up_b, "core", "VERSION"), "w", encoding="utf-8") as fh:
+            fh.write("9.8.1\n")
+        hk_b = os.path.join(up_b, "core", "hooks", "atlas_hook.py")
+        hk_b_txt = self.read(hk_b).replace(
+            'open_conf = graph_engine.open_conflicts(BRAIN, CONFLICTS_FILE)',
+            'raise KeyError("simulated_inner_hook_bug")',
+            1,
+        )
+        with open(hk_b, "w", encoding="utf-8") as fh:
+            fh.write(hk_b_txt)
+        res_b = self.atlas("core-apply", "--source", up_b, "--execute", check=False)
+        self.assertNotEqual(res_b.returncode, 0, res_b.stdout + res_b.stderr)
+        self.assertIn("ROLLED BACK", res_b.stdout)
+        self.assertFalse(os.path.exists(err_log), "PROBE run must never pollute hook_errors.log")
+        self.assertEqual(self.atlas("probe").returncode, 0)
+
+        # Rollback path traversal must be rejected
+        rb_bad = self.atlas("core-apply", "--rollback", "../escape", check=False)
+        self.assertNotEqual(rb_bad.returncode, 0)
+        self.assertIn("Invalid rollback id", rb_bad.stdout + rb_bad.stderr)
+
+    def test_hook_error_observability_and_check_reporting(self):
+        """Code exceptions in hook_errors.log are never shadowed by later timeouts and surface in session + `atlas.py check`."""
+        hk = self._load_bound_hook("atlas_hook_err_obs")
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        t1 = (now - dt.timedelta(minutes=10)).isoformat()
+        t2 = (now - dt.timedelta(minutes=5)).isoformat()
+        t3 = (now - dt.timedelta(minutes=2)).isoformat()
+        os.makedirs(os.path.dirname(hk.ERR_LOG), exist_ok=True)
+        with open(hk.ERR_LOG, "w", encoding="utf-8") as fh:
+            fh.write(f"[{t1}] session.coach: KeyError: 'missing_metric'\n")
+            fh.write(f"[{t2}] warmup.pull: TimeoutExpired: git pull timed out\n")
+
+        # Code exception MUST win over a newer timeout (no last-entry shadowing!)
+        res = hk._recent_hook_error({})
+        self.assertIsNotNone(res)
+        self.assertIn("session.coach: KeyError", res[1])
+        self.assertNotIn("TimeoutExpired", res[1])  # single transient timeout (<3x) is suppressed in banner
+
+        # Session banner instructs agent to report in 1 line
+        s_txt = hk.session_text(self.root, "obs-sess", skip_pull=True)
+        self.assertIn("Hook warning", s_txt)
+        self.assertIn("tell the user in 1 line", s_txt)
+        self.assertIn("KeyError", s_txt)
+
+        # `atlas.py check` emits WARN for code error and INFO for 1 timeout
+        chk = self.atlas("check", check=False).stdout
+        self.assertIn("WARN  hook_errors.log: 1 hook error(s) in last 7d: session.coach: KeyError", chk)
+        self.assertIn("INFO  hook_errors.log: 1 hook timeout(s) in last 7d", chk)
+
+        # >= 3 timeouts escalate to WARN in `atlas.py check` and surface in `_recent_hook_error`
+        with open(hk.ERR_LOG, "a", encoding="utf-8") as fh:
+            fh.write(f"[{t3}] warmup.pull: TimeoutExpired: git pull timed out\n")
+            fh.write(f"[{now.isoformat()}] warmup.pull: TimeoutExpired: git pull timed out\n")
+        chk2 = self.atlas("check", check=False).stdout
+        self.assertIn("WARN  hook_errors.log: 3 hook timeout(s) in last 7d", chk2)
+
+    def test_stable_actionable_tasks_birthday_fix_status_done_and_daily_log(self):
+        """Stable task #1..#k ordering, no birthday `(1)` on synced/recent calendar items, `status: done` skip, and `daily_log` filtering."""
+        hk = self._load_bound_hook("atlas_hook_tasks_v182")
+        today = dt.date.today()
+        d_over = (today - dt.timedelta(days=2)).isoformat()
+        d_today = today.isoformat()
+        d_future = (today + dt.timedelta(days=5)).isoformat()
+        bday_soon = today + dt.timedelta(days=3)
+        bday_this_yr = bday_soon.isoformat()
+        bday_last_yr = dt.date(today.year - 1, bday_soon.month, min(bday_soon.day, 28)).isoformat()
+        bday_real = dt.date(1995, bday_soon.month, min(bday_soon.day, 28)).isoformat()
+
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Cal\ntags: [atlas, calendar]\n---\n# Calendar\n\n## Timeline\n\n"
+            f"- [ ] {d_over} [todo] Overdue task alpha\n"
+            f"- [ ] {d_today} [todo] Today task beta\n"
+            f"- [ ] {d_future} [todo] Upcoming task gamma\n"
+            f"- [ ] {bday_this_yr} [birthday] Alex Birthday <!-- g:bday1111 -->\n"
+            f"- [ ] {bday_last_yr} [birthday] Old Synced Birthday <!-- g:bday0000 -->\n"
+            f"- [ ] {bday_real} [birthday] Sam Real Birthyear\n\n"
+            "## Open To-Dos\n\n"
+            "- [ ] [high] Undated task delta\n",
+        )
+        idx = hk.load_index()
+        t_brief = hk.actionable_tasks(idx, include_upcoming_days=0)
+        t_all = hk.actionable_tasks(idx, include_upcoming_days=30)
+        # First 3 tasks (urgent + undated) MUST have identical #1..#3 IDs across both views!
+        self.assertEqual([t["what"] for t in t_brief], [t["what"] for t in t_all[:len(t_brief)]])
+        self.assertEqual([t["num"] for t in t_brief], [1, 2, 3])
+        self.assertEqual(t_all[2]["source"], "undated")
+        self.assertEqual(t_all[3]["what"], "Upcoming task gamma")
+
+        # Synced current-year birthday appears without `(1)`/`(0)`, last-year synced birthday does NOT roll over with `(1)`,
+        # while real 1995 birthyear rolls over with real age
+        cal_items = hk.calendar_items(idx, days=10, past_days=0, include_done=False)
+        alex_b = next(it for it in cal_items if "Alex Birthday" in it["what"])
+        sam_b = next(it for it in cal_items if "Sam Real Birthyear" in it["what"])
+        self.assertNotIn("(1)", alex_b["what"])
+        self.assertNotIn("(0)", alex_b["what"])
+        self.assertFalse(any("Old Synced Birthday" in it["what"] for it in cal_items))
+        self.assertIn(f"({bday_soon.year - 1995})", sam_b["what"])
+
+        # `status: done` project skipped by alias in `route()` and excluded from `_rule_changes()`, but explicit slug still routes
+        proj_dir = os.path.join(self.root, "code", "legacy-tool")
+        os.makedirs(proj_dir, exist_ok=True)
+        self.page(
+            "projects/legacy-tool/README.md",
+            "---\nsummary: Finished tool\ntags: [project]\naliases: [OldAliasName]\nstatus: done\npath: code/legacy-tool\n---\n# Legacy Tool\n",
+        )
+        idx = hk.load_index()
+        self.assertEqual(hk.route("talk about OldAliasName please", self.root, idx), [])
+        self.assertEqual(len(hk.route("open legacy-tool please", self.root, idx)), 1)
+        self.atlas("wire", "--agent", "antigravity", "--execute")
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".agents", "rules", "atlas-legacy-tool.md")))
+
+        # `daily_log` skips `nothing new` / `nichts neues` and cleanly strips bold around `**Atlas:** ...`
+        hk.daily_log("Done.\nAtlas: nothing new.\nAtlas: nichts neues\n", "—")
+        j_path = os.path.join(self.brain, "journal", today.isoformat()[:4], f"{today.isoformat()}.md")
+        self.assertFalse(os.path.exists(j_path))
+        hk.daily_log("Updated.\n**Atlas:** saved contract renewal in brain/calendar/README.md\n", "—")
+        j_txt = self.read(j_path)
+        self.assertIn("saved contract renewal", j_txt)
+        self.assertNotIn("**", j_txt)
+
+    def test_stop_hook_quote_aware_readonly_and_calendar_guard(self):
+        """Quote-aware shell tokenizer (`grep -E 'a|b'` vs `$(...)` / `> out`), invalid JSONL no leak, and Stop guard skipping auto-commit/push."""
+        hk = self._load_bound_hook("atlas_hook_stop_v182")
+        self.assertTrue(hk._is_readonly_shell_cmd('grep -E "foo|bar" README.md | head -n 5'))
+        self.assertTrue(hk._is_readonly_shell_cmd("grep -E 'a|b' file.txt 2>/dev/null"))
+        self.assertFalse(hk._is_readonly_shell_cmd('echo "$(rm -rf /tmp/x)"'))
+        self.assertFalse(hk._is_readonly_shell_cmd('echo "`id`"'))
+        self.assertFalse(hk._is_readonly_shell_cmd("echo hi > out.txt"))
+        self.assertFalse(hk._is_readonly_shell_cmd("find . -name '*.tmp' -delete"))
+        self.assertFalse(hk._is_readonly_shell_cmd("python3 -I brain/_atlas/tools/atlas.py todo unschedule 1"))
+        for t in ("update_focus", "update_steps", "read_board", "swarm_wait"):
+            self.assertIn(t, hk.READONLY_AG_TOOLS)
+
+        # Truncated/unparseable JSONL must NEVER return raw JSON as assistant text
+        bad_tp = os.path.join(self.tmp, "truncated.jsonl")
+        with open(bad_tp, "w", encoding="utf-8") as fh:
+            fh.write('{"type":"PLANNER_RESPONSE","thinking":"Atlas: leaked secret","content":"partial')
+        text_out, _did_w = hk._parse_antigravity_turn(bad_tp)
+        self.assertEqual(text_out, "")
+
+        # Stop-hook Calendar Safety Guard covers extra writable `calendar/*.md` layers, skips `cal_mode: read-only`,
+        # skips `autocommit_and_push`, and fires on Antigravity even when `antigravity_last_nudge == key`!
+        d_t = (dt.date.today() + dt.timedelta(days=2)).isoformat()
+        self.page(
+            "calendar/work.md",
+            f"---\nsummary: Work\ntags: [calendar]\n---\n# Work\n\n## Timeline\n\n- [ ] {d_t} [todo] Important sprint review\n",
+        )
+        self.page(
+            "calendar/readonly.md",
+            f"---\nsummary: RO\ntags: [calendar]\ncal_mode: read-only\n---\n# RO\n\n## Timeline\n\n- [ ] {d_t} [event] External holiday\n",
+        )
+        self._git_cmd(self.brain, "add", "-A")
+        self._git_cmd(self.brain, "commit", "-q", "-m", "seed calendar layers")
+        # Delete the open task from BOTH layers (read-only deletion must be ignored; work.md deletion MUST trigger guard)
+        self.page("calendar/work.md", "---\nsummary: Work\ntags: [calendar]\n---\n# Work\n\n## Timeline\n\n")
+        self.page("calendar/readonly.md", "---\nsummary: RO\ntags: [calendar]\ncal_mode: read-only\n---\n# RO\n\n## Timeline\n\n")
+
+        deleted = hk._detect_deleted_open_calendar_tasks()
+        self.assertEqual(len(deleted), 1, deleted)
+        self.assertIn("Important sprint review", deleted[0])
+
+        # Pre-seed `antigravity_last_nudge` with the exact turn key to prove `guard_reason` still fires!
+        key = hashlib.sha256(("ag-guard-sess" + "clean calendar").encode("utf-8")).hexdigest()[:16]
+        hk.update_state(lambda cur: cur.__setitem__("antigravity_last_nudge", key))
+        res_stop = subprocess.run(
+            [sys.executable, "-I", "-B", self.hookf, "antigravity", "stop"],
+            input=json.dumps({
+                "conversationId": "ag-guard-sess",
+                "lastUserInput": "clean calendar",
+                "terminationReason": "model_stop",
+                "fullyIdle": True,
+            }),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(res_stop.returncode, 0)
+        self.assertIn("Atlas safety guard", res_stop.stdout)
+        self.assertIn("Important sprint review", res_stop.stdout)
+        # Auto-commit MUST have been skipped so `calendar/work.md` is still dirty and recoverable via `HEAD`
+        dirty_status = self._git_cmd(self.brain, "status", "--porcelain", "--", "calendar/work.md").stdout.strip()
+        self.assertTrue(dirty_status, "Stop hook must NOT auto-commit when calendar safety guard fires!")
+
+    def test_move_security_windows_quoting_secret_scan_and_ext_env(self):
+        """`cmd_move` symlink/dst/copy/duplicate guards, Windows `cmd /c` quoting, expanded secret scanner, and `ATLAS_CORE_TOOLS`."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("atlas_cli_v182", self.tool)
+        cli_m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli_m)
+
+        # 1. Windows `cmd /c` quoting uses backslashes & double-quotes for Antigravity, POSIX quoting on Linux
+        win_ag = cli_m._hook_cmd(
+            r"C:\Users\My User\Atlas\brain",
+            r"C:\Program Files\Python312\python.exe",
+            "antigravity",
+            "session",
+            platform_name="nt",
+        )
+        self.assertTrue(win_ag.startswith(r'"C:\Program Files\Python312\python.exe" -I "C:\Users\My User\Atlas\brain\_atlas\hooks\atlas_hook.py"'), win_ag)
+        self.assertNotIn("/", win_ag)
+        self.assertIn("cal", cli_m.BUILTIN_COMMANDS)
+
+        # 2. `cmd_move` security guards: symlink -> _secrets, copy from _secrets, dst inside _atlas, duplicate dst
+        sec_file = os.path.join(self.brain, "_secrets", "api.env")
+        os.makedirs(os.path.dirname(sec_file), exist_ok=True)
+        with open(sec_file, "w", encoding="utf-8") as fh:
+            fh.write("TOKEN=supersecret\n")
+        plain_a = os.path.join(self.tmp, "a.txt")
+        plain_b = os.path.join(self.tmp, "b.txt")
+        with open(plain_a, "w", encoding="utf-8") as fh:
+            fh.write("A\n")
+        with open(plain_b, "w", encoding="utf-8") as fh:
+            fh.write("B\n")
+        sym_sec = os.path.join(self.tmp, "link_to_secret")
+        if hasattr(os, "symlink"):
+            os.symlink(sec_file, sym_sec)
+
+        bad_plans = [
+            [{"op": "copy", "src": sec_file, "dst": os.path.join(self.tmp, "stolen.env")}],
+            [{"op": "move", "src": plain_a, "dst": os.path.join(self.brain, "_atlas", "evil.txt")}],
+            [
+                {"op": "copy", "src": plain_a, "dst": os.path.join(self.tmp, "dup.txt")},
+                {"op": "copy", "src": plain_b, "dst": os.path.join(self.tmp, "dup.txt")},
+            ],
+        ]
+        if os.path.islink(sym_sec):
+            bad_plans.append([{"op": "copy", "src": sym_sec, "dst": os.path.join(self.tmp, "stolen2.env")}])
+        for idx_p, ops in enumerate(bad_plans):
+            pf = os.path.join(self.tmp, f"bad_plan_{idx_p}.json")
+            with open(pf, "w", encoding="utf-8") as fh:
+                json.dump({"operations": ops}, fh)
+            r = self.atlas("move", "--plan", pf, "--execute", check=False)
+            self.assertNotEqual(r.returncode, 0, f"Plan {idx_p} must be rejected: {r.stdout}")
+
+        # 3. Expanded secret scanner catches `github_pat_` and `ya29.` in tracked non-.md files
+        leak_json = os.path.join(self.brain, "notes", "config.json")
+        os.makedirs(os.path.dirname(leak_json), exist_ok=True)
+        with open(leak_json, "w", encoding="utf-8") as fh:
+            fh.write('{"gh": "github_pat_1234567890ABCDEFGHIJKL", "g": "ya29.a0AfH6SMB_example_token_12345"}\n')
+        self._git_cmd(self.brain, "add", "notes/config.json")
+        self._git_cmd(self.brain, "commit", "-q", "-m", "add leak fixture")
+        chk_leak = self.atlas("check", check=False).stdout
+        self.assertIn("notes/config.json:1", chk_leak)
+
+        # 4. User script receives `ATLAS_CORE_TOOLS`
+        sc = os.path.join(self.brain, "howto", "scripts", "check_env_v182.py")
+        os.makedirs(os.path.dirname(sc), exist_ok=True)
+        with open(sc, "w", encoding="utf-8") as fh:
+            fh.write("import os; print('CORE_TOOLS=' + os.environ.get('ATLAS_CORE_TOOLS', ''))\n")
+        ext_out = self.atlas("run", "check-env-v182").stdout
+        self.assertIn("CORE_TOOLS=", ext_out)
+        self.assertIn("_atlas/tools", ext_out.replace("\\", "/"))
+
+    def test_coach_v182_cli_fixes(self):
+        """No phantom 60m workout on plain `coach note`, `[feedback:]` before `<!-- g:uid -->`, `indoor`/`spike_filter_v` cache recompute, and `coach inspect` preserving other days."""
+        today = dt.date.today()
+        d1 = (today - dt.timedelta(days=1)).isoformat()
+        d2 = (today - dt.timedelta(days=2)).isoformat()
+        self.atlas("coach", "--init", "--execute")
+
+        # 1. Plain note on a day without activities does NOT invent a phantom 60m cycling workout
+        self.page(
+            "calendar/README.md",
+            f"---\nsummary: Cal\ntags: [atlas, calendar]\n---\n# Calendar\n\n## Timeline\n\n"
+            f"- [ ] {d1} 17:30 [workout:cycling] Endurance 60m <!-- g:deadbeef -->\n",
+        )
+        self.atlas("coach", "note", "--date", d2, "--text", "Rest day mobility", "--execute")
+        acts_p = os.path.join(self.brain, "coach", "activities.json")
+        acts_now = json.loads(self.read(acts_p)) if os.path.isfile(acts_p) else []
+        self.assertFalse(any(str(a.get("id", "")).startswith("manual-") for a in acts_now), acts_now)
+
+        # Explicit `--log-workout --sport running --duration 35` DOES create a 35m running entry
+        self.atlas("coach", "note", "--date", d2, "--text", "Easy jog", "--log-workout", "--sport", "running", "--duration", "35", "--execute")
+        acts_now = json.loads(self.read(acts_p))
+        man = next(a for a in acts_now if a.get("id") == f"manual-{d2}")
+        self.assertEqual(man["sport"], "running")
+        self.assertEqual(man["duration_min"], 35)
+
+        # 2. `[feedback: ...]` is placed BEFORE `<!-- g:deadbeef -->` sync marker
+        self.atlas("coach", "note", "--date", d1, "--text", "Smooth legs", "--log-workout", "--sport", "cycling", "--duration", "60", "--execute")
+        cal_txt = self.read(os.path.join(self.brain, "calendar", "README.md"))
+        self.assertIn("[feedback: Smooth legs] <!-- g:deadbeef -->", cal_txt)
+
+        # 3. `coach sync` persists `indoor` & `workout_type` and recomputes stale `spike_filter_v < 2` streams from cache
+        # Seed a ride with a 2-second 1600W power meter glitch at spike_filter_v=1 in cache
+        stream_dir = os.path.join(self.brain, "_atlas", "cache", "strava", "streams")
+        os.makedirs(stream_dir, exist_ok=True)
+        glitched_watts = [200] * 120 + [1600, 1600] + [200] * 120
+        with open(os.path.join(stream_dir, "77001.json"), "w", encoding="utf-8") as fh:
+            json.dump({"watts": glitched_watts, "heartrate": [140] * len(glitched_watts)}, fh)
+        acts_now.append({
+            "id": "77001", "date": d2, "name": "Old Glitched Ride", "sport": "cycling",
+            "device_watts": True, "duration_min": 4, "peaks_fresh": {"5s": 999}, "spike_filter_v": 1,
+        })
+        with open(acts_p, "w", encoding="utf-8") as fh:
+            json.dump(acts_now, fh)
+
+        mock_f = os.path.join(self.tmp, "strava_v182.json")
+        with open(mock_f, "w", encoding="utf-8") as fh:
+            json.dump([{
+                "id": "77002", "start_date_local": f"{d1}T17:30:00Z", "name": "Indoor Tempo",
+                "sport_type": "Ride", "trainer": True, "workout_type": 3, "moving_time": 1800,
+                "device_watts": True, "streams": {"watts": [240] * 1800, "heartrate": [150] * 1800},
+            }], fh)
+        self.atlas("coach", "sync", "--mock-file", mock_f, "--days", "14", "--execute")
+        acts_after = json.loads(self.read(acts_p))
+        a_new = next(a for a in acts_after if str(a["id"]) == "77002")
+        a_old = next(a for a in acts_after if str(a["id"]) == "77001")
+        self.assertTrue(a_new["indoor"])
+        self.assertEqual(a_new["workout_type"], 3)
+        self.assertGreaterEqual(int(a_old.get("spike_filter_v") or 0), 2)
+        self.assertLess(int((a_old.get("peaks_fresh") or {}).get("5s") or 0), 400)
+
+    def test_public_repo_privacy_gate(self):
+        """Zero private personal names, local paths, domains, or embedded Strava keys anywhere in tracked repository files."""
+        # Patterns are assembled dynamically so this test file never embeds any forbidden literal.
+        tokens = [
+            "bus" + "ch",
+            "schul" + "te",
+            "bpl" + "uss",
+            "/home/" + "jo" + "nas",
+            "jo" + "nas@",
+            "stw" + "da",
+            "lan" + "manager",
+            "lower" + "heroes",
+            "ol" + "pe",
+            "m\u00fcnster" + "land",
+            "186" + " cm",
+            "kum" + "pel [a-e]",
+            "_STRAVA_" + "DEFAULT_KEY",
+            "918" + "04",
+        ]
+        rx = re.compile("|".join(tokens), re.I)
+        res = self._git_cmd(REPO, "ls-files")
+        self.assertEqual(res.returncode, 0)
+        hits = []
+        for rel in res.stdout.splitlines():
+            rel = rel.strip()
+            if not rel or rel == "LICENSE":
+                continue
+            full = os.path.join(REPO, rel)
+            if not os.path.isfile(full):
+                continue
+            try:
+                with open(full, "rb") as fh:
+                    if b"\x00" in fh.read(4096):
+                        continue
+                txt = self.read(full)
+            except OSError:
+                continue
+            for lineno, line in enumerate(txt.splitlines(), 1):
+                m = rx.search(line)
+                if m:
+                    hits.append(f"{rel}:{lineno} ({m.group(0)})")
+        self.assertEqual(hits, [], "Private data found in tracked public-repo files:\n  " + "\n  ".join(hits[:20]))
 
 
 if __name__ == "__main__":

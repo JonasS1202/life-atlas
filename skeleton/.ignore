@@ -2,3 +2,5 @@
 _secrets/
 _archive/
 _atlas/migrations/
+_atlas/cache/
+_atlas/.base/

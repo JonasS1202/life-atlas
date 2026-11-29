@@ -32,7 +32,7 @@ HOOK_PATH = os.path.join(REPO_ROOT, "core", "hooks", "atlas_hook.py")
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-from atlas_lib import cal_engine, cal_sync, gcal_provider  # noqa: E402
+from atlas_lib import cal_engine, cal_sync, caldav_provider, gcal_provider  # noqa: E402
 
 
 def _write(path: str, text: str) -> None:
@@ -155,10 +155,19 @@ class FakeGCalAPI:
                 for ev in self.events.get((acct, cid), {}).values():
                     if ev.get("status") == "cancelled" or ev.get("transparency") == "transparent":
                         continue
-                    st = (ev.get("start") or {}).get("dateTime")
-                    en = (ev.get("end") or {}).get("dateTime")
+                    s_obj = ev.get("start") or {}
+                    e_obj = ev.get("end") or {}
+                    st = s_obj.get("dateTime")
+                    en = e_obj.get("dateTime")
                     if st and en:
                         busy.append({"start": st, "end": en})
+                    elif s_obj.get("date") and e_obj.get("date"):
+                        sd = dt.date.fromisoformat(str(s_obj["date"])[:10])
+                        ed = dt.date.fromisoformat(str(e_obj["date"])[:10])
+                        busy.append({
+                            "start": gcal_provider.to_rfc3339(dt.datetime.combine(sd, dt.time.min).astimezone()),
+                            "end": gcal_provider.to_rfc3339(dt.datetime.combine(ed, dt.time.min).astimezone()),
+                        })
                 out_cals[cid] = {"busy": busy}
             return 200, {"calendars": out_cals}
 
@@ -198,7 +207,62 @@ class FakeGCalAPI:
             # GET /calendars/{cid}/events/{ev_id}/instances
             if method == "GET" and len(parts) == 5 and parts[4] == "instances":
                 ev_id = parts[3]
-                return 200, {"items": list(self.instances.get((acct, cid, ev_id), []))}
+                if (acct, cid, ev_id) in self.instances:
+                    return 200, {"items": list(self.instances[(acct, cid, ev_id)])}
+                master = self.events.get((acct, cid), {}).get(ev_id)
+                if not master or not master.get("recurrence"):
+                    return 200, {"items": []}
+                rrule_raw = str(master["recurrence"][0])
+                if rrule_raw.upper().startswith("RRULE:"):
+                    rrule_raw = rrule_raw[6:]
+                t_min_s = (qs.get("timeMin") or [""])[0]
+                t_max_s = (qs.get("timeMax") or [""])[0]
+                s_obj = master.get("start") or {}
+                e_obj = master.get("end") or {}
+                is_all_day = bool(s_obj.get("date") and not s_obj.get("dateTime"))
+                if is_all_day:
+                    sd0 = dt.date.fromisoformat(str(s_obj["date"])[:10])
+                    ed0 = dt.date.fromisoformat(str(e_obj.get("date") or s_obj["date"])[:10])
+                    dur_days = max(1, (ed0 - sd0).days)
+                    w_start_u = (gcal_provider.parse_rfc3339(t_min_s).astimezone(dt.timezone.utc) if t_min_s else dt.datetime(sd0.year, sd0.month, sd0.day, tzinfo=dt.timezone.utc))
+                    w_end_u = (gcal_provider.parse_rfc3339(t_max_s).astimezone(dt.timezone.utc) if t_max_s else (w_start_u + dt.timedelta(days=90)))
+                    occ_dates = caldav_provider._expand_rrule(sd0, True, rrule_raw, w_start_u, w_end_u)
+                    gen_insts = []
+                    for od in occ_dates:
+                        od_d = od.date() if isinstance(od, dt.datetime) else od
+                        iid = f"{ev_id}_{od_d.strftime('%Y%m%d')}"
+                        inst = json.loads(json.dumps(master))
+                        inst.pop("recurrence", None)
+                        inst["id"] = iid
+                        inst["recurringEventId"] = ev_id
+                        inst["start"] = {"date": od_d.isoformat()}
+                        inst["end"] = {"date": (od_d + dt.timedelta(days=dur_days)).isoformat()}
+                        gen_insts.append(inst)
+                        self.events.setdefault((acct, cid), {}).setdefault(iid, inst)
+                    return 200, {"items": gen_insts}
+                s_dt0 = gcal_provider.parse_rfc3339(str(s_obj.get("dateTime") or ""))
+                e_dt0 = gcal_provider.parse_rfc3339(str(e_obj.get("dateTime") or ""))
+                if not s_dt0:
+                    return 200, {"items": []}
+                dur_td = (e_dt0 - s_dt0) if (e_dt0 and e_dt0 > s_dt0) else dt.timedelta(hours=1)
+                w_start_u = (gcal_provider.parse_rfc3339(t_min_s).astimezone(dt.timezone.utc) if t_min_s else s_dt0.astimezone(dt.timezone.utc))
+                w_end_u = (gcal_provider.parse_rfc3339(t_max_s).astimezone(dt.timezone.utc) if t_max_s else (w_start_u + dt.timedelta(days=90)))
+                occ_dts = caldav_provider._expand_rrule(s_dt0, False, rrule_raw, w_start_u, w_end_u)
+                gen_insts = []
+                for o_sdt in occ_dts:
+                    if not isinstance(o_sdt, dt.datetime):
+                        o_sdt = dt.datetime.combine(o_sdt, s_dt0.timetz())
+                    o_edt = o_sdt + dur_td
+                    iid = f"{ev_id}_{o_sdt.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+                    inst = json.loads(json.dumps(master))
+                    inst.pop("recurrence", None)
+                    inst["id"] = iid
+                    inst["recurringEventId"] = ev_id
+                    inst["start"] = {"dateTime": gcal_provider.to_rfc3339(o_sdt), "timeZone": s_obj.get("timeZone", "UTC")}
+                    inst["end"] = {"dateTime": gcal_provider.to_rfc3339(o_edt), "timeZone": e_obj.get("timeZone", "UTC")}
+                    gen_insts.append(inst)
+                    self.events.setdefault((acct, cid), {}).setdefault(iid, inst)
+                return 200, {"items": gen_insts}
 
             # GET / PATCH / DELETE /calendars/{cid}/events/{ev_id}
             if len(parts) == 4:
@@ -213,7 +277,19 @@ class FakeGCalAPI:
                         return 404, {"error": "not found"}
                     cur = store[ev_id]
                     for k, v in (req_json or {}).items():
-                        if k == "extendedProperties" and isinstance(v, dict):
+                        if k == "recurrence" and v is not None and cur.get("recurringEventId"):
+                            return 400, {"error": {"code": 400, "message": "Cannot set recurrence on recurring instance"}}
+                        if k in ("start", "end") and isinstance(v, dict):
+                            merged_dt = dict(cur.get(k) or {})
+                            for dk, dv in v.items():
+                                if dv is None:
+                                    merged_dt.pop(dk, None)
+                                else:
+                                    merged_dt[dk] = dv
+                            if merged_dt.get("date") and merged_dt.get("dateTime"):
+                                return 400, {"error": {"code": 400, "message": "Invalid start/end: both date and dateTime"}}
+                            cur[k] = merged_dt
+                        elif k == "extendedProperties" and isinstance(v, dict):
                             cur.setdefault("extendedProperties", {}).setdefault("private", {}).update(v.get("private") or {})
                         elif v is None:
                             cur.pop(k, None)
@@ -983,6 +1059,247 @@ class CalSyncUnit(unittest.TestCase):
         # Second `--reformat` run must be a 0-op (100 % idempotent!)
         r_ref2 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, reformat=True, today=self.today)
         self.assertEqual(r_ref2["pushed_updated"], 0)
+
+    def test_v182_p0_sync_comment_non_trailing_and_jahrestag(self) -> None:
+        """P0-1: Non-trailing & duplicate `<!-- g:uid -->` strip cleanly; P0-9: Jahrestag/Hochzeitstag stay local-only."""
+        raw = "- [ ] 2026-11-26 17:30 [workout:cycling] Sweet Spot (60m | 3x15m@88%) <!-- g:aaaa1111 --> [feedback: strong legs] <!-- g:bbbb2222 -->"
+        cleaned, uid = cal_sync.strip_sync_comment(raw)
+        self.assertEqual(uid, "aaaa1111")
+        self.assertNotIn("<!-- g:", cleaned)
+        self.assertEqual(cleaned, "- [ ] 2026-11-26 17:30 [workout:cycling] Sweet Spot (60m | 3x15m@88%) [feedback: strong legs]")
+
+        parsed = cal_sync.parse_atlas_timeline_line(raw, "calendar/README.md", line_no=1, today=self.today)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["sync_id"], "aaaa1111")
+        ev_body = cal_sync.format_atlas_for_gcal(parsed, "aaaa1111", timezone="Europe/Berlin")
+        self.assertEqual(ev_body["summary"], "🚴 Sweet Spot")
+        self.assertIn("Dauer: 60 min", ev_body["description"])
+        self.assertIn("Feedback: strong legs", ev_body["description"])
+        self.assertNotIn("<!-- g:", ev_body["description"])
+
+        cfg = cal_sync._deep_merge_defaults({})
+        for raw_ann in ("- [ ] 2026-11-28 Jahrestag mit Partner", "- [ ] 2026-11-29 Hochzeitstag Eltern"):
+            p_ann = cal_sync.parse_atlas_timeline_line(raw_ann, "calendar/README.md", line_no=2, today=self.today)
+            self.assertEqual(p_ann["kind"], "birthday")
+            self.assertEqual(p_ann["subkind"], "anniversary")
+            self.assertFalse(cal_sync._should_sync_item(p_ann, cfg))
+
+    def test_v182_p0_due_lifecycle_status_local_orphan_and_cross_dedup(self) -> None:
+        """P0-2: Pass C `due:` updates in-place on `[x]`, deletes on `[-]`/`#local`/removal, and cross-dedups vs calendar/."""
+        cal_sync.discover_calendars(self.brain, provider=self.provider, execute=True)
+        cfg = cal_sync.load_sync_config(self.brain)
+        pers_ly = next(ly for ly in cfg["layers"] if ly["id"] == "personal")
+        tasks_cid = pers_ly["subcalendars"]["tasks"]
+        readme_p = os.path.join(self.brain, "calendar", "README.md")
+        tax_p = os.path.join(self.brain, "areas", "finance", "tax.md")
+
+        _write(readme_p, "# Calendar\n\n## Timeline\n- [ ] 2026-11-29 [deadline] Stromvertrag prüfen\n")
+        _write(
+            tax_p,
+            "---\nsummary: Tax\ntags: [finance]\ndue:\n"
+            "  - 2026-11-28 Steuererklärung abgeben\n"
+            "  - 2026-11-29 Stromvertrag prüfen\n"
+            "  - 2026-12-02 Versicherung kündigen\n"
+            "  - 2026-12-03 Vertrag verlängern\n"
+            "---\n# Tax\n",
+        )
+        r1 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        # 1 from README.md (`Stromvertrag prüfen`) + 3 non-duplicate `due:` items = 4 total (NOT 5!)
+        self.assertEqual(r1["pushed_new"], 4)
+        self.assertTrue(any("[skip due-dup]" in a and "Stromvertrag" in a for a in r1["actions"]))
+        tax_evs = [e for e in self.fake.events[("personal", tasks_cid)].values() if "Steuererklärung" in e["summary"]]
+        self.assertEqual(len(tax_evs), 1)
+        tax_ev_id = tax_evs[0]["id"]
+
+        # 1. Mark `[x]` on Steuererklärung, `[-]` on Vertrag verlängern, remove Versicherung kündigen
+        _write(
+            tax_p,
+            "---\nsummary: Tax\ntags: [finance]\ndue:\n"
+            '  - "[x] 2026-11-28 Steuererklärung abgeben"\n'
+            "  - 2026-11-29 Stromvertrag prüfen\n"
+            '  - "[-] 2026-12-03 Vertrag verlängern"\n'
+            "---\n# Tax\n",
+        )
+        r2 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r2["pushed_new"], 0)
+        self.assertEqual(r2["pushed_updated"], 1)
+        self.assertEqual(r2["pushed_deleted"], 2)  # `due_skipped` + `due_removed`
+        self.assertEqual(self.fake.events[("personal", tasks_cid)][tax_ev_id]["summary"], "✓ ⏳ Steuererklärung abgeben")
+        # Still exactly ONE remote event for Steuererklärung (no duplicate!)
+        tax_evs_after = [e for e in self.fake.events[("personal", tasks_cid)].values() if "Steuererklärung" in e["summary"]]
+        self.assertEqual(len(tax_evs_after), 1)
+
+        # 2. Mark `#local` on Steuererklärung -> deletes remote event cleanly
+        _write(
+            tax_p,
+            "---\nsummary: Tax\ntags: [finance]\ndue:\n"
+            '  - "[x] 2026-11-28 Steuererklärung abgeben #local"\n'
+            "  - 2026-11-29 Stromvertrag prüfen\n"
+            "---\n# Tax\n",
+        )
+        r3 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r3["pushed_deleted"], 1)
+        self.assertEqual(self.fake.events[("personal", tasks_cid)][tax_ev_id]["status"], "cancelled")
+
+    def test_v182_p0_allday_timed_patch_and_birthday_instance_update(self) -> None:
+        """P0-6: All-Day <-> Timed PATCH nullifies opposing keys; updating a recurring birthday instance omits `recurrence`."""
+        cal_sync.discover_calendars(self.brain, provider=self.provider, execute=True)
+        readme_p = os.path.join(self.brain, "calendar", "README.md")
+        _write(readme_p, "# Calendar\n\n## Timeline\n- [ ] 2026-11-27 [event] Werkstatt Termin\n")
+
+        r1 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r1["pushed_new"], 1)
+        ev = next(e for e in self.fake.events[("personal", "user@example.com")].values() if "Werkstatt" in e["summary"])
+        self.assertIn("date", ev["start"])
+        self.assertNotIn("dateTime", ev["start"])
+
+        # Switch All-Day -> Timed (`14:00-15:00`) -> strict FakeGCalAPI Merge Patch MUST succeed (zero HTTP 400!)
+        with open(readme_p, encoding="utf-8") as fh:
+            txt = fh.read()
+        _write(readme_p, txt.replace("2026-11-27 [event] Werkstatt Termin", "2026-11-27 14:00-15:00 [event] Werkstatt Termin"))
+        r2 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r2["warnings"], [])
+        self.assertEqual(r2["pushed_updated"], 1)
+        ev_timed = self.fake.events[("personal", "user@example.com")][ev["id"]]
+        self.assertIn("dateTime", ev_timed["start"])
+        self.assertNotIn("date", ev_timed["start"])
+
+        # Switch Timed -> All-Day back -> strict FakeGCalAPI Merge Patch MUST succeed!
+        with open(readme_p, encoding="utf-8") as fh:
+            txt = fh.read()
+        _write(readme_p, txt.replace("2026-11-27 14:00-15:00 [event] Werkstatt Termin", "2026-11-27 [event] Werkstatt Termin"))
+        r3 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r3["warnings"], [])
+        self.assertEqual(r3["pushed_updated"], 1)
+        ev_allday = self.fake.events[("personal", "user@example.com")][ev["id"]]
+        self.assertIn("date", ev_allday["start"])
+        self.assertNotIn("dateTime", ev_allday["start"])
+
+        # Recurring birthday instance update MUST NOT send `recurrence` (strict FakeGCalAPI rejects with HTTP 400!)
+        b_inst = self.fake.seed_event("personal", "user@example.com", {
+            "id": "bday_master_20261128",
+            "recurringEventId": "bday_master",
+            "summary": "🎂 Geburtstag Alex",
+            "start": {"date": "2026-11-28"},
+            "end": {"date": "2026-11-29"},
+            "extendedProperties": {"private": {"atlas_kind": "birthday"}},
+        }, as_delta=True)
+        r4 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r4["pulled_new"], 1)
+        with open(readme_p, encoding="utf-8") as fh:
+            txt = fh.read()
+        _write(readme_p, txt.replace("Geburtstag Alex", "Geburtstag Alex (30)"))
+        r5 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r5["warnings"], [])
+        self.assertEqual(r5["pushed_updated"], 1)
+        self.assertNotIn("recurrence", self.fake.events[("personal", "user@example.com")][b_inst["id"]])
+
+    def test_v182_p0_resolve_conflict_link_shifted_and_deleted_line(self) -> None:
+        """P0-7: `resolve_conflict('link')` re-matches shifted lines by content and refuses if deleted."""
+        cal_sync.discover_calendars(self.brain, provider=self.provider, execute=True)
+        readme_p = os.path.join(self.brain, "calendar", "README.md")
+        _write(readme_p, "# Calendar\n\n## Timeline\n- [ ] 2026-11-27 10:00 [event] Team Meeting\n")
+        self.fake.seed_event("personal", "user@example.com", {
+            "summary": "Budget Review Call",
+            "start": {"dateTime": "2026-11-27T10:00:00+01:00"},
+            "end": {"dateTime": "2026-11-27T11:00:00+01:00"},
+        })
+        r1 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r1["conflicts_added"], 1)
+        cid = cal_sync.list_conflicts(self.brain)[0]["id"]
+
+        # Shift line down by inserting 2 other tasks above it (old line_no now holds `Other Task A`!)
+        _write(
+            readme_p,
+            "# Calendar\n\n## Timeline\n"
+            "- [ ] 2026-11-25 08:00 [event] Other Task A\n"
+            "- [ ] 2026-11-26 08:00 [event] Other Task B\n"
+            "- [ ] 2026-11-27 10:00 [event] Team Meeting\n",
+        )
+        res = cal_sync.resolve_conflict(self.brain, cid, "link")
+        self.assertTrue(res["ok"], res)
+        with open(readme_p, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        line_other = next(ln for ln in lines if "Other Task A" in ln)
+        line_team = next(ln for ln in lines if "Team Meeting" in ln)
+        self.assertNotIn("<!-- g:", line_other)
+        self.assertIn(f"<!-- g:{res['atlas_uid']} -->", line_team)
+
+        # Second conflict where target line is deleted before resolution -> must return ok=False without touching file!
+        _write(
+            readme_p,
+            "# Calendar\n\n## Timeline\n"
+            "- [ ] 2026-11-28 15:00 [event] Ephemeral Sync\n",
+        )
+        self.fake.seed_event("personal", "user@example.com", {
+            "summary": "Unrelated Afternoon Call",
+            "start": {"dateTime": "2026-11-28T15:00:00+01:00"},
+            "end": {"dateTime": "2026-11-28T16:00:00+01:00"},
+        }, as_delta=True)
+        cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        cid2 = cal_sync.list_conflicts(self.brain)[0]["id"]
+        _write(readme_p, "# Calendar\n\n## Timeline\n- [ ] 2026-11-29 09:00 [event] Innocent Bystander\n")
+        res2 = cal_sync.resolve_conflict(self.brain, cid2, "link")
+        self.assertFalse(res2["ok"])
+        with open(readme_p, encoding="utf-8") as fh:
+            self.assertNotIn("<!-- g:", fh.read())
+
+    def test_v182_p0_recurring_create_instances_and_multiday_freebusy(self) -> None:
+        """P0-8: Recurring `create_event_guarded` links instances (never master); P0-10: Multi-day remote FreeBusy spans all days."""
+        cal_sync.discover_calendars(self.brain, provider=self.provider, execute=True)
+        c_rec = cal_sync.create_event_guarded(
+            self.brain, title="Weekly Standup", date_iso="2026-11-30", time_spec="09:00-09:30",
+            account_id="personal", recurrence=["FREQ=WEEKLY;BYDAY=MO"], execute=True, provider=self.provider,
+        )
+        self.assertTrue(c_rec["ok"])
+        self.assertTrue(c_rec["applied"])
+        self.assertGreaterEqual(c_rec["instances_linked"], 10)
+        master_id = c_rec["gcal_event_id"]
+
+        conn = cal_sync._open_db(self.brain)
+        try:
+            rows = conn.execute("SELECT gcal_event_id, recurring_event_id FROM event_links").fetchall()
+        finally:
+            conn.close()
+        self.assertGreaterEqual(len(rows), 10)
+        self.assertTrue(all(r["recurring_event_id"] == master_id for r in rows))
+        self.assertTrue(all(r["gcal_event_id"] != master_id for r in rows))
+
+        # P0-10: Multi-day remote FreeBusy (3-day vacation + pre-window overlapping span)
+        self.fake.seed_event("personal", "user@example.com", {
+            "summary": "Conference Trip",
+            "transparency": "opaque",
+            "start": {"date": "2026-11-26"},
+            "end": {"date": "2026-11-29"},
+        })
+        fb = cal_sync.compute_freebusy(
+            self.brain, days=4, start_date_iso="2026-11-26",
+            work_start_hour=8, work_end_hour=18, min_slot_minutes=30,
+            provider=self.provider, use_remote=True,
+        )
+        self.assertEqual(fb["days"][0]["free"], [])  # Nov 26 blocked
+        self.assertEqual(fb["days"][1]["free"], [])  # Nov 27 blocked (was previously free!)
+        self.assertEqual(fb["days"][2]["free"], [])  # Nov 28 blocked (was previously free!)
+        self.assertEqual(fb["days"][3]["free"][0]["start"], "08:00")  # Nov 29 exclusive end is FREE
+        self.assertEqual(fb["days"][3]["free"][0]["end"], "18:00")
+
+        # Span starting BEFORE `start_date_iso` (Nov 24 14:00 -> Nov 27 11:00)
+        self.fake.events[("personal", "user@example.com")].clear()
+        self.fake.seed_event("work", "user@company.example", {
+            "summary": "Offsite",
+            "transparency": "opaque",
+            "start": {"dateTime": gcal_provider.to_rfc3339(dt.datetime(2026, 11, 24, 14, 0).astimezone())},
+            "end": {"dateTime": gcal_provider.to_rfc3339(dt.datetime(2026, 11, 27, 11, 0).astimezone())},
+        })
+        fb2 = cal_sync.compute_freebusy(
+            self.brain, days=3, start_date_iso="2026-11-26",
+            work_start_hour=8, work_end_hour=18, min_slot_minutes=30,
+            provider=self.provider, use_remote=True,
+        )
+        self.assertEqual(fb2["days"][0]["free"], [])  # Nov 26 fully blocked
+        self.assertEqual(fb2["days"][1]["free"][0]["start"], "11:00")  # Nov 27 blocked until 11:00
+        self.assertEqual(fb2["days"][1]["free"][0]["end"], "18:00")
+        self.assertEqual(fb2["days"][2]["free"][0]["start"], "08:00")  # Nov 28 free
 
 
 if __name__ == "__main__":

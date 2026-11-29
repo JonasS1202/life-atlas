@@ -6,6 +6,7 @@ _atlas/state.json
 _atlas/state.json.tmp
 _atlas/migrations/*/inventory.*
 _atlas/migrations/*/wiring-backup/
+_atlas/migrations/*/core-backup/
 __pycache__/
 *.pyc
 .DS_Store

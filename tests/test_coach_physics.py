@@ -5,7 +5,7 @@ Compatible with both Python stdlib `unittest` (`python3 -I tests/test_coach_phys
 and `pytest` (`pytest tests/test_coach_physics.py`). Zero external dependencies.
 
 5 Verification Blocks:
-  1. Golden-Master Archetypes (Kumpel A–E from the 7-Pillar PDF Matrix)
+  1. Golden-Master Archetypes (Archetypes A–E from the 7-Pillar Reference Matrix)
   2. 1-Hz Solver & Phenotype Invariants (Fast Myotype vs. 64 kg Diesel, 1:4 Shuttle, Compiler-Guard)
   3. Chorley Bi-Exponential & Substrate Conservation Laws
   4. Environment (Townsend / Heat / Indoor / Drivetrain), Spike Quarantine & Intensity-Weighted Durability
@@ -26,20 +26,22 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "core", "tools"))
 sys.path.insert(0, os.path.join(REPO, "core", "hooks"))
 
+from atlas_lib import coach_connectors as cc  # noqa: E402
 from atlas_lib import coach_engine as ce  # noqa: E402
+from atlas_lib import fit_writer as fw  # noqa: E402
 from atlas_lib import pillars_engine as pe  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Block 1: Golden-Master Tests (Kumpel A–E from 7-Pillar PDF Matrix, pp. 24–26)
+# Block 1: Golden-Master Tests (Archetypes A–E from 7-Pillar Reference Matrix)
 # ---------------------------------------------------------------------------
 
-class TestBlock1GoldenMasterKumpelMatrix(unittest.TestCase):
-    """Exact reproducibility of all 5 canonical PDF rider archetypes (Kumpel A through E)."""
+class TestBlock1GoldenMasterArchetypeMatrix(unittest.TestCase):
+    """Exact reproducibility of all 5 canonical rider archetypes (Archetype A through E)."""
 
-    KUMPELS = [
+    ARCHETYPES = [
         {
-            "name": "Kumpel A: Reiner Diesel",
+            "name": "Archetype A: Pure Diesel",
             "mass": 75.0, "height": 180.0, "kfa": 11.0,
             "mmp": {"5s": 903, "15s": 720, "3m": 369, "5m": 344, "12m": 322, "60m": 302},
             "c_opt": 111.0, "t_max_nm": 2.08 * 75.0,
@@ -48,7 +50,7 @@ class TestBlock1GoldenMasterKumpelMatrix(unittest.TestCase):
             "exp_flat": 1068, "exp_climb": 3.69, "exp_cs5m": 1578, "exp_omni_a": 11.0,
         },
         {
-            "name": "Kumpel B: Spritziger Puncheur",
+            "name": "Archetype B: Explosive Puncheur",
             "mass": 75.0, "height": 180.0, "kfa": 11.0,
             "mmp": {"5s": 1305, "15s": 960, "3m": 430, "5m": 374, "12m": 325, "60m": 276},
             "c_opt": 131.0, "t_max_nm": 2.56 * 75.0,
@@ -57,7 +59,7 @@ class TestBlock1GoldenMasterKumpelMatrix(unittest.TestCase):
             "exp_flat": 1011, "exp_climb": 3.49, "exp_cs5m": 1865, "exp_omni_a": 30.0,
         },
         {
-            "name": "Kumpel C: Leichter Bergfahrer",
+            "name": "Archetype C: Lightweight Climber",
             "mass": 61.0, "height": 172.0, "kfa": 8.3,
             "mmp": {"5s": 815, "15s": 640, "3m": 355, "5m": 330, "12m": 308, "60m": 287},
             "c_opt": 117.0, "t_max_nm": 2.16 * 61.0,
@@ -66,7 +68,7 @@ class TestBlock1GoldenMasterKumpelMatrix(unittest.TestCase):
             "exp_flat": 1124, "exp_climb": 4.24, "exp_cs5m": 1785, "exp_omni_a": 12.0,
         },
         {
-            "name": "Kumpel D: Schwerer Sprinter",
+            "name": "Archetype D: Heavy Sprinter",
             "mass": 86.0, "height": 187.0, "kfa": 14.0,
             "mmp": {"5s": 1650, "15s": 1210, "3m": 452, "5m": 388, "12m": 334, "60m": 274},
             "c_opt": 138.0, "t_max_nm": 2.65 * 86.0,
@@ -75,7 +77,7 @@ class TestBlock1GoldenMasterKumpelMatrix(unittest.TestCase):
             "exp_flat": 957, "exp_climb": 3.14, "exp_cs5m": 1751, "exp_omni_a": 42.0,
         },
         {
-            "name": "Kumpel E: Klassiker-Rouleur",
+            "name": "Archetype E: Classics Rouleur",
             "mass": 78.0, "height": 184.0, "kfa": 10.4,
             "mmp": {"5s": 1255, "15s": 970, "3m": 455, "5m": 412, "12m": 376, "60m": 348},
             "c_opt": 124.0, "t_max_nm": 2.46 * 78.0,
@@ -86,7 +88,7 @@ class TestBlock1GoldenMasterKumpelMatrix(unittest.TestCase):
     ]
 
     def test_golden_master_all_five_archetypes(self):
-        for k in self.KUMPELS:
+        for k in self.ARCHETYPES:
             with self.subTest(archetype=k["name"]):
                 m, h, kfa = k["mass"], k["height"], k["kfa"]
                 ffm = m * (1.0 - kfa / 100.0)
@@ -108,7 +110,7 @@ class TestBlock1GoldenMasterKumpelMatrix(unittest.TestCase):
                 p2 = pe.compute_pillar2_metabolic_mader(curves, cp_m["cp_w"], p1["vo2max_rel_clean"], body, t_alac_s=3.0)
                 self.assertAlmostEqual(p2["vlamax_sprint_proxy"], k["exp_vla"], delta=0.02)
                 self.assertAlmostEqual(p2["shuttle_index_eta"], k["exp_eta"], delta=0.05)
-                # Unified Mader FatMax matches PDF matrix within <=2 W and equals >=95%-MFO plateau
+                # Unified Mader FatMax matches reference matrix within <=2 W and equals >=95%-MFO plateau
                 self.assertAlmostEqual(p2["p_fatmax_w"], k["exp_fatmax"], delta=2.0)
                 self.assertEqual(p2["p_fatmax_w"], p2["mader_mfo_peak_w"])
                 self.assertEqual(p2["fatmax_band_w"], p2["mader_fatmax_95_band_w"])
@@ -147,24 +149,24 @@ class TestBlock1GoldenMasterKumpelMatrix(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestBlock2SolverAndPhenotypeInvariants(unittest.TestCase):
-    """Jonas (294W / 31.4kJ) vs. 64 kg Diesel (310W / 10.5kJ), 1:4 Shuttle & Compiler-Guard."""
+    """Fast Myotype (294W / 31.4kJ) vs. 64 kg Diesel (310W / 10.5kJ), 1:4 Shuttle & Compiler-Guard."""
 
-    def test_jonas_vs_64kg_diesel_safety_floor_survives_minus_2pct_daily_cp(self):
-        body_j = {"mass_kg_7d": 75.0, "kfa_pct": 11.5, "kfa_calibrated": True, "ffm_kg": 66.38, "vol_rel_ind": 0.4458, "v_la_l": 33.43}
-        p1_j = pe.compute_pillar1_oxidative(418.0, 31400.0, 75.0, 66.38, True)
-        p2_j = pe.compute_pillar2_metabolic_mader({"fresh": {"15s": {"90d": 1094}}}, 294.0, p1_j["vo2max_rel_clean"], body_j, t_alac_s=2.0, creatine_flag=True)
+    def test_fast_myotype_vs_64kg_diesel_safety_floor_survives_minus_2pct_daily_cp(self):
+        body_fm = {"mass_kg_7d": 75.0, "kfa_pct": 11.5, "kfa_calibrated": True, "ffm_kg": 66.38, "vol_rel_ind": 0.4458, "v_la_l": 33.43}
+        p1_fm = pe.compute_pillar1_oxidative(418.0, 31400.0, 75.0, 66.38, True)
+        p2_fm = pe.compute_pillar2_metabolic_mader({"fresh": {"15s": {"90d": 1094}}}, 294.0, p1_fm["vo2max_rel_clean"], body_fm, t_alac_s=2.0, creatine_flag=True)
 
         body_d = {"mass_kg_7d": 64.0, "kfa_pct": 10.0, "kfa_calibrated": True, "ffm_kg": 57.6, "vol_rel_ind": 0.4533, "v_la_l": 29.01}
         p1_d = pe.compute_pillar1_oxidative(345.0, 10500.0, 64.0, 57.6, True)
         p2_d = pe.compute_pillar2_metabolic_mader({"fresh": {"15s": {"90d": 680}}}, 310.0, p1_d["vo2max_rel_clean"], body_d)
 
-        rx_j = pe.solve_individual_interval_prescriptions(294.0, 31400.0, 418.0, p2_j, {}, 75.0, creatine_flag=True)
+        rx_fm = pe.solve_individual_interval_prescriptions(294.0, 31400.0, 418.0, p2_fm, {}, 75.0, creatine_flag=True)
         rx_d = pe.solve_individual_interval_prescriptions(310.0, 10500.0, 345.0, p2_d, {}, 64.0)
 
-        # Diesel safety floor >= 3.0 kJ; Diesel 30/15 On-power strictly lower than Fast-Myotype Jonas
+        # Diesel safety floor >= 3.0 kJ; Diesel 30/15 On-power strictly lower than Fast-Myotype reference
         self.assertGreaterEqual(rx_d["target_reserve_kj"], 3.0)
         self.assertGreaterEqual(rx_d["vo2max_float_30_15"]["w_bal_min_kj"], 2.9)
-        self.assertLess(rx_d["vo2max_float_30_15"]["on_w"], rx_j["vo2max_float_30_15"]["on_w"])
+        self.assertLess(rx_d["vo2max_float_30_15"]["on_w"], rx_fm["vo2max_float_30_15"]["on_w"])
 
         # Stress test: simulate the Diesel's solved 3x13 Float 30/15 on a -2% daily CP day -> MUST NOT hit 0 kJ!
         d_on = rx_d["vo2max_float_30_15"]["on_w"]
@@ -180,9 +182,9 @@ class TestBlock2SolverAndPhenotypeInvariants(unittest.TestCase):
         self.assertGreater(sim_bad_day["w_bal_min_kj"], 0.5)
 
     def test_1_to_4_lactate_shuttle_corridor_and_iix_cap(self):
-        body_j = {"mass_kg_7d": 75.0, "kfa_pct": 11.5, "kfa_calibrated": True, "ffm_kg": 66.38, "vol_rel_ind": 0.4458, "v_la_l": 33.43}
-        p2_j = pe.compute_pillar2_metabolic_mader({"fresh": {"15s": {"90d": 1094}}}, 294.0, 62.3, body_j)
-        rx = pe.solve_individual_interval_prescriptions(294.0, 31400.0, 418.0, p2_j, {}, 75.0)
+        body_fm = {"mass_kg_7d": 75.0, "kfa_pct": 11.5, "kfa_calibrated": True, "ffm_kg": 66.38, "vol_rel_ind": 0.4458, "v_la_l": 33.43}
+        p2_fm = pe.compute_pillar2_metabolic_mader({"fresh": {"15s": {"90d": 1094}}}, 294.0, 62.3, body_fm)
+        rx = pe.solve_individual_interval_prescriptions(294.0, 31400.0, 418.0, p2_fm, {}, 75.0)
         sh = rx["lactate_shuttle_1_4"]
         self.assertLessEqual(sh["over_w"], rx["iix_cap_w"])
         self.assertGreaterEqual(sh["under_pct"], 80)
@@ -276,27 +278,51 @@ class TestBlock4EnvironmentSpikesAndDurability(unittest.TestCase):
         self.assertAlmostEqual(eff_in["cp_eff_w"], 268.4, delta=0.2)
 
     def test_mateo_march_spike_filter_locks_65_spike_session_and_preserves_intervals(self):
-        # 20-min ride @ 348 W with 65 isolated +15% spikes (~400 W) -> cleaned & locked!
+        # 20-min ride @ 348 W with 65 isolated sensor glitches (+78% / +272 W above neighbors & 15s median) -> cleaned & locked!
         watts = [348.0] * 1200
         for k in range(65):
-            watts[10 + k * 15] = 402.0  # +15.5% isolated 1s glitch
+            watts[10 + k * 15] = 620.0  # genuine isolated 1s glitch (>45%, >=180 W, >1.50x 15s median)
         cleaned, meta = pe.filter_power_spikes(watts)
+        self.assertEqual(pe.SPIKE_FILTER_VERSION, 2)
+        self.assertEqual(ce.SPIKE_FILTER_VERSION, 2)
+        self.assertEqual(meta["spike_filter_version"], 2)
         self.assertEqual(meta["spike_count"], 65)
         self.assertTrue(meta["locked_for_records"])
         self.assertAlmostEqual(sum(cleaned) / len(cleaned), 348.0, delta=0.2)
 
-        # Locked session is excluded from aggregate_epoch_curves()
+        # Locked session is excluded from aggregate_epoch_curves() and tags spike_filter_version=2
         sm = ce.compute_stream_metrics({"watts": watts}, ftp_watts=294, weight_kg=75.0, sport="cycling", cp_watts=294.0, w_prime_j=31400.0)
         self.assertTrue(sm.get("locked_for_records"))
+        self.assertEqual(sm.get("spike_filter_version"), 2)
         today_iso = dt.date.today().isoformat()
         curves = ce.aggregate_epoch_curves([{"date": today_iso, "sport": "cycling", "device_watts": True, **sm}], today=dt.date.today())
         self.assertIsNone(curves["fresh"]["20m"].get("90d"))
 
-        # Legitimate 30/15 intervals & progressive sprint acceleration produce ZERO false spikes
-        legit = [200.0] * 30 + [400.0] * 30 + [200.0] * 15 + [350.0, 550.0, 800.0, 1050.0, 1100.0, 1080.0, 1020.0, 950.0]
-        _, meta_legit = pe.filter_power_spikes(legit)
+        # Realistic outdoor power variance (211->247->201 W, climb surges, 30/15s & sprints) produces ZERO false spikes!
+        outdoor_variance = (
+            [211.0, 247.0, 201.0, 238.0, 195.0, 242.0, 205.0, 249.0, 203.0, 244.0] * 12
+            + [306.0, 344.0, 300.0, 348.0, 302.0, 355.0, 310.0, 352.0] * 10
+            + [200.0] * 30 + [400.0] * 30 + [200.0] * 15
+            + [350.0, 550.0, 800.0, 1050.0, 1100.0, 1080.0, 1020.0, 950.0]
+        )
+        _, meta_legit = pe.filter_power_spikes(outdoor_variance)
         self.assertEqual(meta_legit["spike_count"], 0)
         self.assertFalse(meta_legit["locked_for_records"])
+
+        # Genuine hard glitch (2800 W), impossible torque (>350 Nm @ 40 rpm), and stuck zero-cadence power (>=2s) ARE caught!
+        w_hard = [240.0] * 80
+        c_hard = [90.0] * 80
+        w_hard[15] = 2800.0                         # >2500 W glitch
+        w_hard[35], c_hard[35] = 1800.0, 40.0       # tau = 429.7 Nm > 350 Nm
+        w_hard[55], w_hard[56] = 350.0, 350.0       # stuck ghost power while cad == 0 for 2s
+        c_hard[55], c_hard[56] = 0.0, 0.0
+        cl_h, meta_h = pe.filter_power_spikes(w_hard, cadence=c_hard)
+        self.assertEqual(meta_h["spike_count"], 4)
+        self.assertAlmostEqual(cl_h[15], 240.0, delta=1.0)
+        self.assertAlmostEqual(cl_h[35], 240.0, delta=1.0)
+        self.assertEqual(cl_h[55], 0.0)
+        self.assertEqual(cl_h[56], 0.0)
+        self.assertTrue(meta_h["locked_for_records"])  # 4/80 = 5% > 2% on n>=60 stream
 
     def test_mateo_march_intensity_weighted_durability_and_sex_paradox(self):
         # Exact Mateo-March 2024 male anchors: 2.5 / 5.0 / 7.5 kJ/kg > CP -> -2.2% / -6.1% / -16.2% CP
@@ -616,6 +642,208 @@ class TestBlock6TauReconstitutionAndMyotypeSplit(unittest.TestCase):
         slow_txt = "\n".join(slow_audit["calibration_gaps"])
         self.assertIn("--unit 2", slow_txt)
         self.assertNotIn("do NOT combine 5m + 12m", slow_txt)
+
+
+class TestBlock7V182CoachRescueAndPrivacy(unittest.TestCase):
+    """v1.8.2 P0/P1 regressions: invalid CP gate, [blocked]!=ROT, neutralized skeleton, FIT/Garmin fixes."""
+
+    def test_invalid_cp_model_never_leaks_into_p3_audit_or_formatted_blocks(self):
+        invalid_cp = {
+            "valid": False,
+            "cp_w": 225,
+            "w_prime_j": 39600,
+            "w_prime_kj": 39.6,
+            "r2": 0.78,
+            "quality_flag": "R²=0.78 < 0.98",
+        }
+        mmp = {"5s": 1100, "3m": 380, "5m": 340, "12m": 258, "20m": 240}
+
+        # 1. compute_cp_see_and_omnipd must NOT use invalid 225 W / 39.6 kJ
+        p3_no_fb = pe.compute_cp_see_and_omnipd(mmp, invalid_cp)
+        self.assertFalse(p3_no_fb["cp_model_valid"])
+        self.assertIsNone(p3_no_fb["see_cp_pct"])
+        self.assertIsNone(p3_no_fb["mpr_w"])
+        self.assertIsNone(p3_no_fb["omni_decay_a_w"])
+
+        p3_with_fb = pe.compute_cp_see_and_omnipd(mmp, invalid_cp, fallback_cp_w=300.0, fallback_w_prime_j=None)
+        self.assertFalse(p3_with_fb["cp_model_valid"])
+        self.assertIsNone(p3_with_fb["see_cp_pct"])
+        self.assertEqual(p3_with_fb["mpr_w"], 800)  # 1100 - 300, NOT 1100 - 225 = 875!
+        self.assertIsNone(p3_with_fb["omni_decay_a_w"])
+
+        # 2. audit_missing_inputs_and_questions must NOT treat invalid 39.6 kJ as Fast Myotype
+        audit = pe.audit_missing_inputs_and_questions(
+            profile={"primary_sport": "cycling", "sex": "male", "age": 30, "creatine_flag": False, "explicit_fields": ["weight_kg", "kfa_pct", "height_cm", "rhr", "hr_max"]},
+            body={"mass_calibrated": True, "kfa_calibrated": True},
+            pillar2={"sprint_anchor_status": "calibrated"},
+            cp_model=invalid_cp,
+            readiness_stage2={},
+            playbook_info={"rules": [], "answered_keys": set(), "exists": True},
+            activities=[],
+            cal_items=[],
+            macro_info=None,
+            dna_snapshot=None,
+            today=dt.date(2026, 11, 29),
+            effective_w_prime_kj=None,
+        )
+        cal_txt = "\n".join(audit["calibration_gaps"])
+        self.assertNotIn("39.6", cal_txt)
+        self.assertNotIn("Fast Myotype", cal_txt)
+
+        # 3. format_seven_pillar_blocks must display effective anchor (300W) and NEVER leak 225W / 39.6kJ
+        fake_tel = {
+            "depth": "pro",
+            "profile": {"sex": "male", "age": 30, "creatine_flag": False},
+            "cp_model": invalid_cp,
+            "effective_cp_w": 300,
+            "effective_w_prime_kj": None,
+            "seven_pillars": {
+                "body": {"mass_kg_7d": 74.0, "kfa_pct": 12.0, "kfa_calibrated": True, "ffm_kg": 65.1, "vol_rel_ind": 0.44},
+                "pillar1_oxidative": {},
+                "pillar2_metabolic": {},
+                "pillar3_kinetics": p3_with_fb,
+                "pillar3_prescriptions": {},
+                "pillar4_myotype": {},
+                "pillar5_durability": {},
+                "pillar6_locomotion": {},
+                "pillar7_readiness": {"readiness_flag_4stage": "GRÜN", "today_logged": False, "coaching_directive": "OK"},
+            },
+            "coach_audit": {"missing_critical": [], "calibration_gaps": [], "autonomy_actions": []},
+            "response_model": {},
+        }
+        blk = pe.format_seven_pillar_blocks(fake_tel)
+        self.assertIn("CP=300W (anchor; 90d fit invalid:", blk)
+        self.assertIn("W'=—kJ", blk)
+        self.assertNotIn("CP=225W", blk)
+        self.assertNotIn("39.6kJ", blk)
+
+    def test_blocked_calendar_is_not_physiological_rot(self):
+        today = dt.date(2026, 11, 29)
+        green_rows = [{"date": (today - dt.timedelta(days=i)).isoformat(), "rhr": 48, "hrv_rmssd": 78.0, "sleep_h": 8.0, "soreness": 1} for i in range(7)]
+        prof = {"rhr": 48, "hr_max": 192, "cp_w": 295}
+        pmc = {"ctl": 60.0, "atl": 55.0, "tsb": 5.0, "acwr": 0.92}
+
+        # 1. Logistical [blocked] today (holiday party / travel) -> BLOCKED (NOT RED / ROT / Overreaching!)
+        rdy_log = ce.evaluate_readiness_and_guardrails(
+            green_rows, prof, pmc, [],
+            cal_items=[{"kind": "blocked", "status": "open", "start": today, "end": today, "what": "Team Weihnachtsfeier"}],
+            today=today,
+        )
+        self.assertEqual(rdy_log["status"], "BLOCKED")
+        self.assertEqual(rdy_log["physiological_status"], "GREEN")
+        self.assertEqual(rdy_log["availability"], "BLOCKED")
+
+        p7_log = pe.compute_pillar7_and_stage2_readiness(green_rows, [], prof, rdy_log, 295.0, today=today)
+        self.assertEqual(p7_log["readiness_flag_4stage"], "BLOCKED")
+        self.assertEqual(p7_log["physiological_flag_4stage"], "GRÜN")
+        self.assertIn("NOT overreaching", p7_log["coaching_directive"])
+        self.assertNotIn("Immediate recovery or 3–5d deload", p7_log["coaching_directive"])
+
+        # 2. Illness [blocked] today ("Krank") -> genuine physiological RED & ROT!
+        rdy_sick = ce.evaluate_readiness_and_guardrails(
+            green_rows, prof, pmc, [],
+            cal_items=[{"kind": "blocked", "status": "open", "start": today, "end": today, "what": "Krank"}],
+            today=today,
+        )
+        self.assertEqual(rdy_sick["status"], "RED")
+        self.assertEqual(rdy_sick["physiological_status"], "RED")
+        p7_sick = pe.compute_pillar7_and_stage2_readiness(green_rows, [], prof, rdy_sick, 295.0, today=today)
+        self.assertEqual(p7_sick["readiness_flag_4stage"], "ROT")
+
+        # 3. Upcoming logistical [blocked] in +2d -> status AMBER (backward-compat), physiological GREEN!
+        rdy_soon = ce.evaluate_readiness_and_guardrails(
+            green_rows, prof, pmc, [],
+            cal_items=[{"kind": "blocked", "status": "open", "start": today + dt.timedelta(days=2), "end": today + dt.timedelta(days=2), "what": "Dienstreise"}],
+            today=today,
+        )
+        self.assertEqual(rdy_soon["status"], "AMBER")
+        self.assertEqual(rdy_soon["physiological_status"], "GREEN")
+        self.assertEqual(rdy_soon["availability"], "LIMITED")
+        p7_soon = pe.compute_pillar7_and_stage2_readiness(green_rows, [], prof, rdy_soon, 295.0, today=today)
+        self.assertEqual(p7_soon["readiness_flag_4stage"], "GRÜN")
+
+    def test_neutralized_skeleton_profile_and_partial_edit_safety(self):
+        skel_path = os.path.join(REPO, "skeleton", "coach", "profile.md")
+        with open(skel_path, encoding="utf-8") as fh:
+            skel_txt = fh.read()
+        # Untouched skeleton (even after {{DATE}} substitution) is detected and has zero hardcoded biometrics
+        skel_dated = skel_txt.replace("{{DATE}}", "2026-11-29")
+        self.assertTrue(ce.is_untouched_skeleton_profile(skel_txt))
+        self.assertTrue(ce.is_untouched_skeleton_profile(skel_dated))
+        p_skel = ce.parse_athlete_profile(skel_dated)
+        self.assertTrue(p_skel["is_skeleton"])
+        self.assertIsNone(p_skel["height_cm"])
+        self.assertIsNone(p_skel["ftp_w"])
+        self.assertIsNone(p_skel["hr_max"])
+        self.assertIsNone(p_skel["rhr"])
+        self.assertIsNone(p_skel["vo2max"])
+
+        # Filling ONLY weight -> is_skeleton=False, and NO fantasy FTP/HRmax/height defaults leak in!
+        partial_txt = skel_dated.replace("`— cm` · `— kg`", "`— cm` · `74.0 kg`")
+        self.assertFalse(ce.is_untouched_skeleton_profile(partial_txt))
+        p_part = ce.parse_athlete_profile(partial_txt)
+        self.assertFalse(p_part["is_skeleton"])
+        self.assertEqual(p_part["weight_kg"], 74.0)
+        self.assertIsNone(p_part["ftp_w"])
+        self.assertIsNone(p_part["hr_max"])
+        self.assertIsNone(p_part["height_cm"])
+
+        # Casual bullet profile (no table) -> NOT skeleton
+        casual = "# Profile\n- **Primary Sport:** Running\n- **Weekly Budget:** Run 2x/week, nothing fancy\n"
+        self.assertFalse(ce.is_untouched_skeleton_profile(casual))
+
+    def test_fit_writer_aliases_no_trailing_recovery_proto_v2_and_garmin_cadence(self):
+        spec = {
+            "segments": [
+                {"type": "warmup", "sec": 600, "p_low": 0.55, "p_high": 0.68},
+                {
+                    "type": "intervals",
+                    "repeat": 4,
+                    "on_sec": 480,
+                    "off_sec": 240,
+                    "on_p": 1.02,
+                    "off_p": 0.55,
+                    "on_cad_low": 90,
+                    "on_cad_high": 95,
+                },
+                {"type": "cooldown", "sec": 300, "p_low": 0.60, "p_high": 0.50},
+            ]
+        }
+        # 1. Cycling alias ("gravel" / "ride") resolves to real FIT_TGT_POWER, NOT FIT_TGT_OPEN
+        steps_gravel = fw._expand_parsed_blocks_to_fit_steps(spec, sport="gravel", ftp_watts=300)
+        # 1 WU + 4 active + 3 recovery (NO trailing 4th recovery!) + 1 CD = 9 steps
+        self.assertEqual(len(steps_gravel), 9)
+        self.assertEqual(steps_gravel[-2]["name"], "Int 4/4")
+        self.assertEqual(steps_gravel[-1]["name"], "Cooldown")
+        self.assertEqual(steps_gravel[1]["target_type"], fw.FIT_TGT_POWER)
+        self.assertGreater(steps_gravel[1]["custom_low"], 1000)
+
+        # 2. Running alias ("trailrun") resolves to FIT_TGT_SPEED when cs_mps provided
+        steps_run = fw._expand_parsed_blocks_to_fit_steps(spec, sport="trailrun", cs_mps=4.2)
+        self.assertEqual(len(steps_run), 9)
+        self.assertEqual(steps_run[1]["target_type"], fw.FIT_TGT_SPEED)
+
+        # 3. FIT header protocol_version = 0x20 with cadence targets, 0x10 without cadence targets
+        fit_cad = fw.compile_fit_workout_bytes("Threshold Cadence", sport="ride", parsed_spec=spec, ftp_watts=300)
+        self.assertEqual(fit_cad[1], 0x20)
+        self.assertEqual(fit_cad[8:12], b".FIT")
+
+        spec_no_cad = {"segments": [{"type": "steady", "sec": 1800, "p": 0.70}]}
+        fit_plain = fw.compile_fit_workout_bytes("Easy Z2", sport="ride", parsed_spec=spec_no_cad, ftp_watts=300)
+        self.assertEqual(fit_plain[1], 0x10)
+
+        # 4. Garmin Connect workout payload emits secondaryTargetType cadence for steps with cad_low/cad_high
+        gc_payload = cc.build_garmin_workout_payload("Threshold Cadence", sport="gravel", parsed_spec=spec, ftp_watts=300)
+        gc_steps = gc_payload["workoutSegments"][0]["workoutSteps"]
+        self.assertEqual(len(gc_steps), 9)
+        int1 = gc_steps[1]
+        self.assertEqual(int1["targetType"]["workoutTargetTypeKey"], "power.zone")
+        self.assertEqual(int1["secondaryTargetType"]["workoutTargetTypeId"], 3)
+        self.assertEqual(int1["secondaryTargetType"]["workoutTargetTypeKey"], "cadence")
+        self.assertEqual(int1["secondaryTargetValueOne"], 90.0)
+        self.assertEqual(int1["secondaryTargetValueTwo"], 95.0)
+        # Warmup (no cadence target) must NOT have secondaryTargetType
+        self.assertNotIn("secondaryTargetType", gc_steps[0])
 
 
 if __name__ == "__main__":

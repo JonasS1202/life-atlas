@@ -692,6 +692,111 @@ class CalDAVProviderUnit(unittest.TestCase):
         fm_env = caldav_provider.load_caldav_env(self.brain)
         self.assertEqual(fm_env["CALDAV_FASTMAIL_PASSWORD"], "super-secret-app-pw")
 
+    def test_v182_p0_nth_override_seeding_instances_and_allday_freebusy(self) -> None:
+        """P0-5: Partial override on Nth occurrence preserves its date (no teleport to 1st); P0-8: CalDAV recurring create links instances; P0-10: Opaque all-day blocks FreeBusy."""
+        cal_sync.discover_calendars(self.brain, provider=self.provider, execute=True)
+
+        # 1. P0-5 Timed: weekly RRULE starting Nov 26 -> partial PATCH (no start/end!) on 4th occurrence Dec 17
+        self.server.seed_ics(
+            "/10001/calendars/home/",
+            "weekly-standup.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\n"
+            "UID:weekly-standup@icloud.com\r\n"
+            "DTSTART:20261126T090000Z\r\n"
+            "DTEND:20261126T100000Z\r\n"
+            "RRULE:FREQ=WEEKLY;COUNT=6\r\n"
+            "SUMMARY:Weekly Standup\r\n"
+            "END:VEVENT\r\n"
+            "END:VCALENDAR\r\n",
+        )
+        self.provider.upsert_event(
+            "icloud",
+            "/10001/calendars/home/",
+            {"summary": "4th Occurrence Renamed"},
+            event_id="weekly-standup.ics#20261217T090000Z",
+        )
+        patched_ics = self.server.items["/10001/calendars/home/"]["weekly-standup.ics"]["ics"]
+        vevents = caldav_provider.parse_ics_vevents(patched_ics)
+        self.assertEqual(len(vevents), 2)
+        ov = next(v for v in vevents if "RECURRENCE-ID" in v["props"])
+        self.assertEqual(ov["props"]["RECURRENCE-ID"][1], "20261217T090000Z")
+        self.assertEqual(ov["props"]["DTSTART"][1], "20261217T090000Z")
+        self.assertEqual(ov["props"]["DTEND"][1], "20261217T100000Z")
+        self.assertEqual(ov["props"]["SUMMARY"][1], "4th Occurrence Renamed")
+
+        # 2. P0-5 All-Day: weekly DATE RRULE -> partial PATCH on 3rd occurrence Dec 10
+        self.server.seed_ics(
+            "/10001/calendars/home/",
+            "weekly-day.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\n"
+            "UID:weekly-day@icloud.com\r\n"
+            "DTSTART;VALUE=DATE:20261126\r\n"
+            "DTEND;VALUE=DATE:20261127\r\n"
+            "RRULE:FREQ=WEEKLY;COUNT=5\r\n"
+            "SUMMARY:Weekly Focus Day\r\n"
+            "END:VEVENT\r\n"
+            "END:VCALENDAR\r\n",
+        )
+        self.provider.upsert_event(
+            "icloud",
+            "/10001/calendars/home/",
+            {"summary": "3rd Focus Day Edited"},
+            event_id="weekly-day.ics#20261210",
+        )
+        day_vevents = caldav_provider.parse_ics_vevents(
+            self.server.items["/10001/calendars/home/"]["weekly-day.ics"]["ics"]
+        )
+        day_ov = next(v for v in day_vevents if "RECURRENCE-ID" in v["props"])
+        self.assertEqual(day_ov["props"]["RECURRENCE-ID"][1], "20261210")
+        self.assertEqual(day_ov["props"]["DTSTART"][1], "20261210")
+        self.assertEqual(day_ov["props"]["DTEND"][1], "20261211")
+
+        # 3. P0-8: `create_event_guarded` with RRULE on CalDAV expands & links individual instances (zero master rows!)
+        rec = cal_sync.create_event_guarded(
+            self.brain, title="Bin Day", date_iso="2026-11-30", time_spec="19:00-19:15",
+            account_id="icloud", recurrence=["FREQ=WEEKLY;BYDAY=MO"], execute=True, provider=self.provider,
+        )
+        self.assertTrue(rec["ok"])
+        self.assertGreaterEqual(rec["instances_linked"], 10)
+        conn = cal_sync._open_db(self.brain)
+        try:
+            rows = conn.execute("SELECT gcal_event_id, recurring_event_id FROM event_links").fetchall()
+        finally:
+            conn.close()
+        self.assertGreaterEqual(len(rows), 10)
+        self.assertTrue(all(r["recurring_event_id"] == rec["gcal_event_id"] for r in rows))
+        self.assertTrue(all("#" in r["gcal_event_id"] for r in rows))
+
+        # 4. P0-10: CalDAV opaque All-Day event blocks FreeBusy across ALL days; transparent All-Day stays free!
+        self.server.items["/10001/calendars/home/"].clear()
+        self.server.seed_ics(
+            "/10001/calendars/home/",
+            "vacation.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:vac@icloud.com\r\n"
+            "DTSTART;VALUE=DATE:20261127\r\nDTEND;VALUE=DATE:20261129\r\n"
+            "TRANSP:OPAQUE\r\nSUMMARY:Mountain Cabin\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        self.server.seed_ics(
+            "/10001/calendars/home/",
+            "fyi.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:fyi@icloud.com\r\n"
+            "DTSTART;VALUE=DATE:20261129\r\nDTEND;VALUE=DATE:20261130\r\n"
+            "TRANSP:TRANSPARENT\r\nSUMMARY:Holiday Note\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        fb = cal_sync.compute_freebusy(
+            self.brain, days=3, start_date_iso="2026-11-27",
+            work_start_hour=8, work_end_hour=18, min_slot_minutes=30,
+            provider=self.provider, use_remote=True,
+        )
+        self.assertEqual(fb["days"][0]["free"], [])  # Nov 27 opaque all-day blocked
+        self.assertEqual(fb["days"][1]["free"], [])  # Nov 28 opaque all-day blocked
+        self.assertEqual(fb["days"][2]["free"][0]["start"], "08:00")  # Nov 29 transparent stays free
+        self.assertEqual(fb["days"][2]["free"][0]["end"], "18:00")
+
 
 if __name__ == "__main__":
     unittest.main()

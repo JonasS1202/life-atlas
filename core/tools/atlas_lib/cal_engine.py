@@ -7,9 +7,12 @@ triage, and a minimal headless `127.0.0.1` OAuth loopback callback server (`atla
 """
 import contextlib
 import datetime as dt
+import errno
+import json
 import os
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -26,14 +29,14 @@ CAL_SERVER_HEALTH_TOKEN = OAUTH_SERVER_HEALTH_TOKEN
 _THREAD_WRITE_LOCK = threading.RLock()
 _CHECKBOX_LINE_RX = re.compile(r"^(\s*(?:[-*+]|\d+\.)?\s*)\[([ xX-])\](\s+.*)$")
 _FENCE_RX = re.compile(r"^\s*(`{3,}|~{3,})")
-_SYNC_MARKER_RX = re.compile(r"\s*<!--\s*g:[A-Za-z0-9_-]{4,24}\s*-->\s*$")
+_SYNC_MARKER_RX = re.compile(r"\s*<!--\s*g:[A-Za-z0-9_-]{4,24}\s*-->\s*")
 _ORIG_DATE_RX = re.compile(r"\((?:orig|seit)\s+\d{4}-\d{2}-\d{2}\)", re.I)
 
 
 def _norm_todo_compare(text):
     """Normalize Markdown task text for resilient matching when line numbers shift."""
     s = str(text or "")
-    s = _SYNC_MARKER_RX.sub("", s)
+    s = _SYNC_MARKER_RX.sub(" ", s)
     s = re.sub(r"(?:^|\s)#(?:local|sync)(?=\s|$)", " ", s, flags=re.I)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = s.replace("**", "").replace("`", "").strip()
@@ -104,17 +107,36 @@ def find_checkbox_lines(lines):
             yield idx, m_cb.group(2), m_cb.group(3)
 
 
+def _is_readonly_calendar_md(lines):
+    """Return True if YAML frontmatter declares `cal_mode: read-only` (external mirror, never mutate locally)."""
+    if not lines or lines[0].strip() != "---":
+        return False
+    for line in lines[1:]:
+        s = line.strip()
+        if s in ("---", "..."):
+            break
+        if ":" not in s:
+            continue
+        k, v = s.split(":", 1)
+        if k.strip().lower() == "cal_mode":
+            val = v.split("#", 1)[0].strip().strip("\"'").lower()
+            return val in ("read-only", "readonly")
+    return False
+
+
 @contextlib.contextmanager
-def brain_write_lock(brain):
-    """Serialize read-modify-write calendar/to-do mutations across threads and processes (stdlib only, fail-safe)."""
+def brain_write_lock(brain, timeout=5.0):
+    """Serialize read-modify-write calendar/to-do mutations across threads and processes (stdlib only, bounded timeout)."""
     lock_fh = None
     locked_mode = None
+    eff_timeout = max(0.05, float(timeout))
+    deadline = time.monotonic() + eff_timeout
     with _THREAD_WRITE_LOCK:
+        cache_dir = os.path.join(brain, "_atlas", "cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        lock_path = os.path.join(cache_dir, ".todo.lock")
+        lock_fh = open(lock_path, "a+b")
         try:
-            cache_dir = os.path.join(brain, "_atlas", "cache")
-            os.makedirs(cache_dir, exist_ok=True)
-            lock_path = os.path.join(cache_dir, ".todo.lock")
-            lock_fh = open(lock_path, "a+b")
             if os.name == "nt":
                 import msvcrt
                 lock_fh.seek(0)
@@ -122,42 +144,56 @@ def brain_write_lock(brain):
                     lock_fh.write(b"0")
                     lock_fh.flush()
                     lock_fh.seek(0)
-                for _ in range(40):
+                while True:
                     try:
+                        lock_fh.seek(0)
                         msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
                         locked_mode = "nt"
                         break
                     except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out after {eff_timeout:.2f}s waiting for brain write lock: {lock_path}"
+                            )
                         time.sleep(0.05)
             else:
                 import fcntl
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-                locked_mode = "posix"
+                while True:
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked_mode = "posix"
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out after {eff_timeout:.2f}s waiting for brain write lock: {lock_path}"
+                            )
+                        time.sleep(0.02)
         except Exception:
-            if lock_fh is not None:
-                try:
-                    lock_fh.close()
-                except OSError:
-                    pass
-                lock_fh = None
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+            raise
         try:
             yield
         finally:
-            if lock_fh is not None:
-                try:
-                    if locked_mode == "nt":
-                        import msvcrt
-                        lock_fh.seek(0)
-                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    elif locked_mode == "posix":
-                        import fcntl
-                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-                except Exception:
-                    pass
-                try:
-                    lock_fh.close()
-                except OSError:
-                    pass
+            try:
+                if locked_mode == "nt":
+                    import msvcrt
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                elif locked_mode == "posix":
+                    import fcntl
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
 
 
 def _atomic_write_text(target_real, content):
@@ -374,6 +410,8 @@ def _toggle_todo_in_brain_unlocked(brain, rel, line_no=None, what="", target_don
 
     had_trailing_nl = raw_content.endswith("\n")
     lines = raw_content.splitlines()
+    if _is_readonly_calendar_md(lines):
+        return {"ok": False, "error": f"{norm_rel} is a read-only calendar layer (`cal_mode: read-only`) and cannot be modified locally", "code": 403}
     want_norm = _norm_todo_compare(what) if what else ""
 
     checkboxes = list(find_checkbox_lines(lines))
@@ -472,6 +510,8 @@ def _reschedule_task_in_brain_unlocked(brain, rel, target_date_spec, line_no=Non
 
     had_trailing_nl = raw_content.endswith("\n")
     lines = raw_content.splitlines()
+    if _is_readonly_calendar_md(lines):
+        return {"ok": False, "error": f"{norm_rel} is a read-only calendar layer (`cal_mode: read-only`) and cannot be modified locally", "code": 403}
     want_norm = _norm_todo_compare(what) if what else ""
 
     checkboxes = list(find_checkbox_lines(lines))
@@ -531,11 +571,18 @@ def _reschedule_task_in_brain_unlocked(brain, rel, target_date_spec, line_no=Non
         cal_path, cal_lines, cal_nl = _ensure_calendar_readme_lines(brain)
         ref_suffix = "" if norm_rel in dated_tail else f" ({norm_rel})"
         cal_entry = f"- [ ] {target_iso} {dated_tail}{ref_suffix}"
-        if not any(_norm_todo_compare(clean_task) in _norm_todo_compare(ln) and target_iso in ln for ln in cal_lines):
+        clean_norm = _norm_todo_compare(clean_task)
+        existing_ln = next(
+            (i + 1 for i, ln in enumerate(cal_lines) if clean_norm in _norm_todo_compare(ln) and target_iso in ln),
+            None,
+        )
+        if existing_ln is None:
             cal_ln = _insert_into_timeline_lines(cal_lines, cal_entry, target_iso)
-            _atomic_write_text(cal_path, "\n".join(cal_lines) + ("\n" if cal_nl else "\n"))
+            w_err2 = _atomic_write_text(cal_path, "\n".join(cal_lines) + ("\n" if cal_nl else "\n"))
+            if w_err2:
+                return {"ok": False, "error": w_err2, "code": 500}
         else:
-            cal_ln = chosen_idx + 1
+            cal_ln = existing_ln
         return {"ok": True, "rel": "calendar/README.md", "line": cal_ln, "source_rel": norm_rel, "date": target_iso, "promoted": True}
 
     # Frontmatter `due:` fallback
@@ -592,6 +639,8 @@ def _unschedule_todo_in_brain_unlocked(brain, rel, line_no=None, what="", prio="
 
     had_trailing_nl = raw_content.endswith("\n")
     lines = raw_content.splitlines()
+    if _is_readonly_calendar_md(lines):
+        return {"ok": False, "error": f"{norm_rel} is a read-only calendar layer (`cal_mode: read-only`) and cannot be modified locally", "code": 403}
     want_norm = _norm_todo_compare(what) if what else ""
     checkboxes = list(find_checkbox_lines(lines))
     cb_candidates = [(idx, _norm_todo_compare(rest)) for idx, _b, rest in checkboxes]
@@ -617,7 +666,7 @@ def _unschedule_todo_in_brain_unlocked(brain, rel, line_no=None, what="", prio="
         clean_task = m_kind.group(2).strip()
     else:
         clean_task = tail
-    clean_task = _SYNC_MARKER_RX.sub("", clean_task).strip()
+    clean_task = _SYNC_MARKER_RX.sub(" ", clean_task).strip()
     clean_task = re.sub(r"(?:^|\s)#(?:local|sync)(?=\s|$)", " ", clean_task, flags=re.I).strip()
     clean_task = _ORIG_DATE_RX.sub("", clean_task).strip()
     clean_task = re.sub(r"\s+", " ", clean_task).strip()
@@ -679,19 +728,20 @@ def rollover_overdue_todos_in_brain(brain, today=None):
             if box != " ":
                 continue
             s = rest.strip()
-            m = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(?:\d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?\s+)?\[todo\]\s+(.+)$", s, re.I)
+            m = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(?:(\d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?)\s+)?\[todo\]\s+(.+)$", s, re.I)
             if not m:
                 continue
             orig_iso = m.group(1)
+            time_tok = f"{m.group(2)} " if m.group(2) else ""
             if orig_iso >= today_iso:
                 continue
-            body = m.group(2).strip()
+            body = m.group(3).strip()
             sync_m = _SYNC_MARKER_RX.search(body)
             sync_tail = f" {sync_m.group(0).strip()}" if sync_m else ""
-            body_clean = _SYNC_MARKER_RX.sub("", body).strip()
+            body_clean = re.sub(r"\s+", " ", _SYNC_MARKER_RX.sub(" ", body)).strip()
             if not _ORIG_DATE_RX.search(body_clean):
                 body_clean = f"{body_clean} (orig {orig_iso})"
-            new_line = f"- [ ] {today_iso} [todo] {body_clean}{sync_tail}"
+            new_line = f"- [ ] {today_iso} {time_tok}[todo] {body_clean}{sync_tail}"
             to_move.append((idx, orig_iso, body_clean, new_line))
         if not to_move:
             return {"ok": True, "moved": []}
@@ -798,9 +848,14 @@ def _add_todo_in_brain_unlocked(brain, text, target_date_spec=None, prio="med", 
         t_str = f" {ts}"
     target_rel = "calendar/README.md"
     if layer_file and str(layer_file).strip():
-        lf = os.path.basename(str(layer_file).strip())
+        raw_lf = str(layer_file).strip()
+        if "/" in raw_lf or "\\" in raw_lf or ".." in raw_lf or raw_lf in (".", ".."):
+            return {"ok": False, "error": f"invalid layer file: {layer_file!r}", "code": 400}
+        lf = os.path.basename(raw_lf)
         if not lf.lower().endswith(".md"):
             lf += ".md"
+        if lf.startswith("."):
+            return {"ok": False, "error": f"invalid layer file: {layer_file!r}", "code": 400}
         target_rel = f"calendar/{lf}"
     if target_rel == "calendar/README.md":
         cal_path, lines, had_nl = _ensure_calendar_readme_lines(brain)
@@ -811,11 +866,15 @@ def _add_todo_in_brain_unlocked(brain, text, target_date_spec=None, prio="med", 
         if not os.path.isfile(cal_path):
             lbl = os.path.splitext(os.path.basename(target_rel))[0]
             base = f"---\nsummary: Calendar layer {lbl}\ntags: [atlas, calendar]\ncal_layer: {lbl}\n---\n# Calendar: {lbl}\n\n## Timeline\n"
-            _atomic_write_text(cal_path, base)
+            w_err0 = _atomic_write_text(cal_path, base)
+            if w_err0:
+                return {"ok": False, "error": w_err0, "code": 500}
         with open(cal_path, encoding="utf-8", errors="replace") as fh:
             raw_c = fh.read()
         had_nl = raw_c.endswith("\n") or not raw_c
         lines = raw_c.splitlines()
+    if _is_readonly_calendar_md(lines):
+        return {"ok": False, "error": f"{target_rel} is a read-only calendar layer (`cal_mode: read-only`) and cannot be modified locally", "code": 403}
     if target_date_spec:
         try:
             target_iso = parse_target_date(target_date_spec, today=today)
@@ -823,7 +882,7 @@ def _add_todo_in_brain_unlocked(brain, text, target_date_spec=None, prio="med", 
             return {"ok": False, "error": str(exc), "code": 400}
         entry = f"- [ ] {target_iso}{t_str} [{eff_kind}] {clean}"
         ln = _insert_into_timeline_lines(lines, entry, target_iso)
-        w_err = _atomic_write_text(cal_path, "\n".join(lines) + ("\n" if had_nl else "\n"))
+        w_err = _atomic_write_text(cal_path, "\n".join(lines) + "\n")
         if w_err:
             return {"ok": False, "error": w_err, "code": 500}
         return {"ok": True, "rel": target_rel, "line": ln, "date": target_iso, "entry": entry}
@@ -831,10 +890,87 @@ def _add_todo_in_brain_unlocked(brain, text, target_date_spec=None, prio="med", 
     eff_prio = prio.lower() if str(prio or "").lower() in ("high", "med", "low") else "med"
     entry = f"- [ ] [{eff_prio}] {clean}"
     ln = _insert_into_open_todos_lines(lines, entry)
-    w_err = _atomic_write_text(cal_path, "\n".join(lines) + ("\n" if had_nl else "\n"))
+    w_err = _atomic_write_text(cal_path, "\n".join(lines) + "\n")
     if w_err:
         return {"ok": False, "error": w_err, "code": 500}
-    return {"ok": True, "rel": "calendar/README.md", "line": ln, "prio": eff_prio, "entry": entry}
+    return {"ok": True, "rel": target_rel, "line": ln, "prio": eff_prio, "entry": entry}
+
+
+def _strava_oauth_state_path(brain):
+    return os.path.join(brain, "_atlas", "cache", "strava_oauth_states.json")
+
+
+def mint_strava_oauth_state(brain, port=8765, ttl_seconds=600):
+    """Mint single-use CSRF `state` token for Strava loopback OAuth (10 min TTL, `chmod 600`)."""
+    eff_port = int(port) if 1024 <= int(port) <= 65535 else 8765
+    state = f"atlas-strava:{eff_port}:{secrets.token_urlsafe(20)}"
+    p = _strava_oauth_state_path(brain)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    now_ts = int(time.time())
+    store = {}
+    if os.path.isfile(p):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                store = {
+                    str(k): v for k, v in raw.items()
+                    if isinstance(v, dict) and now_ts - int(v.get("ts") or 0) < ttl_seconds
+                }
+        except Exception:
+            store = {}
+    store[state] = {"ts": now_ts, "port": eff_port}
+    if len(store) > 16:
+        store = dict(sorted(store.items(), key=lambda kv: int(kv[1].get("ts") or 0))[-16:])
+    tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(store).encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, p)
+    return state
+
+
+def consume_strava_oauth_state(brain, state, ttl_seconds=600):
+    """Verify & atomically consume a minted Strava OAuth CSRF `state` token."""
+    cand = str(state or "").strip()
+    if not cand:
+        return False
+    p = _strava_oauth_state_path(brain)
+    if not os.path.isfile(p):
+        return False
+    now_ts = int(time.time())
+    try:
+        with open(p, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            return False
+    except Exception:
+        return False
+    matched = False
+    remaining = {}
+    for k, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        if now_ts - int(entry.get("ts") or 0) >= ttl_seconds:
+            continue
+        if secrets.compare_digest(str(k), cand):
+            matched = True
+        else:
+            remaining[str(k)] = entry
+    if matched:
+        try:
+            tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, json.dumps(remaining).encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp, p)
+        except OSError:
+            pass
+    return matched
 
 
 # ---------------------------------------------------------------------------
@@ -865,13 +1001,14 @@ def _get_strava_cid():
         try:
             with open(p, encoding="utf-8") as fh:
                 for line in fh:
-                    if line.strip().startswith("STRAVA_CLIENT_ID="):
-                        v = line.split("=", 1)[1].strip()
+                    s = line.strip()
+                    if s.startswith("STRAVA_CLIENT_ID="):
+                        v = s.split("=", 1)[1].strip().strip("\\"'")
                         if v:
                             return v
         except OSError:
             pass
-    return "91804"
+    return (os.environ.get("ATLAS_STRAVA_CLIENT_ID") or "").strip()
 
 def _result_page(title, heading, detail, ok=True):
     col = "#34d399" if ok else "#f43f5e"
@@ -914,17 +1051,30 @@ class _OAuthHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path == "/strava-connect":
             cid = _get_strava_cid()
+            if not cid:
+                detail = (
+                    "Configure your Strava API application once via CLI:<br>"
+                    "<code style='color:#38bdf8'>atlas.py coach auth-strava --client-id &lt;ID&gt; --client-secret &lt;SECRET&gt;</code>"
+                )
+                self._send_bytes(200, _result_page("Atlas · Strava Setup", "Strava API Setup", detail, ok=True))
+                return
+            from atlas_lib import cal_engine as _ce
+            state = _ce.mint_strava_oauth_state(BRAIN_DIR, port=srv_port)
             redir = urllib.parse.quote(f"http://127.0.0.1:{srv_port}/strava-callback", safe="")
-            url = (f"https://www.strava.com/oauth/authorize?client_id={cid}&response_type=code"
-                   f"&redirect_uri={redir}&approval_prompt=force&scope=read,activity:read,activity:read_all,profile:read_all")
+            st_q = urllib.parse.quote(state, safe="")
+            url = (f"https://www.strava.com/oauth/authorize?client_id={urllib.parse.quote(cid, safe='')}&response_type=code"
+                   f"&redirect_uri={redir}&approval_prompt=force&scope=read,activity:read,activity:read_all,profile:read_all&state={st_q}")
             self._redirect(url)
             return
 
         if parsed.path in ("/strava-callback", "/callback"):
             qs = urllib.parse.parse_qs(parsed.query)
             code = (qs.get("code") or [None])[0]
+            state = (qs.get("state") or [None])[0]
+            from atlas_lib import cal_engine as _ce
+            state_ok = _ce.consume_strava_oauth_state(BRAIN_DIR, state)
             ok = False
-            if code and os.path.isfile(ATLAS_PY):
+            if code and state_ok and os.path.isfile(ATLAS_PY):
                 res = subprocess.run([sys.executable, "-I", "-B", ATLAS_PY, "--root", os.path.dirname(BRAIN_DIR),
                                       "coach", "auth-strava", "--code", code, "--execute"],
                                      capture_output=True, text=True, timeout=90)
@@ -935,13 +1085,6 @@ class _OAuthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/hammerhead-connect":
-            qs = urllib.parse.parse_qs(parsed.query)
-            cid_in = (qs.get("client_id") or [""])[0].strip()
-            csec_in = (qs.get("client_secret") or [""])[0].strip()
-            if cid_in and csec_in and os.path.isfile(ATLAS_PY):
-                subprocess.run([sys.executable, "-I", "-B", ATLAS_PY, "--root", os.path.dirname(BRAIN_DIR),
-                                "coach", "auth-hammerhead", "--client-id", cid_in, "--client-secret", csec_in],
-                               capture_output=True, text=True, timeout=15)
             from atlas_lib import coach_connectors
             local_cb = f"http://127.0.0.1:{srv_port}/hammerhead-callback"
             cfg = coach_connectors.hammerhead_oauth_config(BRAIN_DIR, local_redirect_uri=local_cb)
@@ -1055,9 +1198,15 @@ class _OAuthHandler(http.server.BaseHTTPRequestHandler):
 
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), _OAuthHandler)
 port_file = os.path.join(CACHE_DIR, "cal_port.txt")
+pid_file = os.path.join(CACHE_DIR, "oauth_server.pid")
 try:
     with open(port_file, "w", encoding="utf-8") as _pf:
         _pf.write(str(srv.server_address[1]))
+except OSError:
+    pass
+try:
+    with open(pid_file, "w", encoding="utf-8") as _pidf:
+        _pidf.write(str(os.getpid()))
 except OSError:
     pass
 srv.serve_forever()
@@ -1065,6 +1214,54 @@ srv.serve_forever()
 
 # Backward-compatible name alias
 CAL_SERVER_SCRIPT = OAUTH_SERVER_SCRIPT
+
+
+def _stop_instance_oauth_server(cache_dir):
+    """Stop only this Atlas instance's previous OAuth loopback server using its PID file."""
+    pid_file = os.path.join(cache_dir, "oauth_server.pid")
+    if not os.path.isfile(pid_file):
+        return
+    try:
+        with open(pid_file, encoding="utf-8") as fh:
+            old_pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        old_pid = 0
+    if old_pid > 0 and old_pid != os.getpid():
+        try:
+            if os.name == "nt":
+                kill_ps = (
+                    f"Get-CimInstance Win32_Process -Filter \"ProcessId = {old_pid} AND "
+                    "(CommandLine LIKE '%_cal_server.py%' OR CommandLine LIKE '%_oauth_server.py%')\" "
+                    "| Invoke-CimMethod -MethodName Terminate | Out-Null"
+                )
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", kill_ps],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=4,
+                    creationflags=0x08000000,
+                )
+                time.sleep(0.1)
+            else:
+                is_ours = True
+                cmdline_p = f"/proc/{old_pid}/cmdline"
+                if os.path.isfile(cmdline_p):
+                    try:
+                        with open(cmdline_p, "rb") as cfh:
+                            raw_cmd = cfh.read().decode("utf-8", errors="ignore")
+                        is_ours = ("_oauth_server.py" in raw_cmd or "_cal_server.py" in raw_cmd)
+                    except OSError:
+                        is_ours = False
+                if is_ours:
+                    os.kill(old_pid, signal.SIGTERM)
+                    time.sleep(0.1)
+        except Exception:
+            pass
+    try:
+        os.remove(pid_file)
+    except OSError:
+        pass
 
 
 def oauth_http_ok(port):
@@ -1104,37 +1301,7 @@ def ensure_oauth_server(cache_dir, start_server=False, probe=False, tools_dir=No
         return f"http://127.0.0.1:{port}"
     if oauth_http_ok(port):
         return f"http://127.0.0.1:{port}"
-    if os.name == "nt":
-        try:
-            kill_ps = (
-                "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%' AND "
-                "(CommandLine LIKE '%_cal_server.py%' OR CommandLine LIKE '%_oauth_server.py%')\" "
-                "| Invoke-CimMethod -MethodName Terminate | Out-Null"
-            )
-            subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", kill_ps],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=4,
-                creationflags=0x08000000,
-            )
-            time.sleep(0.15)
-        except Exception:
-            pass
-    else:
-        for pat in ("[_]cal_server.py", "[_]oauth_server.py"):
-            try:
-                subprocess.run(
-                    ["pkill", "-f", pat],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                )
-            except Exception:
-                pass
-        time.sleep(0.1)
+    _stop_instance_oauth_server(cache_dir)
     for cand in range(8765, 8795):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

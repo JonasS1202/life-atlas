@@ -93,9 +93,9 @@ def _expand_parsed_blocks_to_fit_steps(
     """Flatten `parse_workout_spec` blocks (including repeats) into executable FIT steps."""
     steps: list[dict[str, Any]] = []
     raw_items = (parsed_spec or {}).get("segments") or (parsed_spec or {}).get("blocks") or []
-    sp_low = str(sport or "cycling").lower()
-    is_cycling = sp_low == "cycling"
-    is_running = sp_low == "running"
+    sp_low = str(sport or "cycling").strip().lower()
+    is_cycling = sp_low in ("cycling", "ride", "virtualride", "gravel")
+    is_running = sp_low in ("running", "run", "trailrun")
     eff_ftp = max(80, int(ftp_watts or 275))
     eff_cs = float(cs_mps) if (cs_mps and cs_mps > 1.5) else None
 
@@ -120,7 +120,7 @@ def _expand_parsed_blocks_to_fit_steps(
         if kind == "intervals":
             reps = max(1, int(blk.get("repeat") or blk.get("repeats") or 1))
             on_s = max(5, int(blk.get("on_sec") or 60))
-            off_s = max(5, int(blk.get("off_sec") or 60))
+            off_s = max(0, int(blk.get("off_sec") or 0))
             on_p = float(blk.get("on_p") or blk.get("on_power") or 1.0)
             off_p = float(blk.get("off_p") or blk.get("off_power") or 0.55)
             on_cl, on_ch = blk.get("on_cad_low"), blk.get("on_cad_high")
@@ -138,18 +138,19 @@ def _expand_parsed_blocks_to_fit_steps(
                 if on_cl is not None:
                     st_on["cad_low"], st_on["cad_high"] = int(on_cl), int(on_ch if on_ch is not None else on_cl)
                 steps.append(st_on)
-                r_type, r_lo, r_hi = _power_bounds(off_p, off_p) if is_cycling else _run_bounds(off_p)
-                st_off = {
-                    "name": "Recovery",
-                    "duration_ms": off_s * 1000,
-                    "intensity": FIT_INTENSITY_RECOVERY,
-                    "target_type": r_type,
-                    "custom_low": r_lo,
-                    "custom_high": r_hi,
-                }
-                if off_cl is not None:
-                    st_off["cad_low"], st_off["cad_high"] = int(off_cl), int(off_ch if off_ch is not None else off_cl)
-                steps.append(st_off)
+                if off_s > 0 and (r_idx < reps or reps == 1):
+                    r_type, r_lo, r_hi = _power_bounds(off_p, off_p) if is_cycling else _run_bounds(off_p)
+                    st_off = {
+                        "name": "Recovery",
+                        "duration_ms": off_s * 1000,
+                        "intensity": FIT_INTENSITY_RECOVERY,
+                        "target_type": r_type,
+                        "custom_low": r_lo,
+                        "custom_high": r_hi,
+                    }
+                    if off_cl is not None:
+                        st_off["cad_low"], st_off["cad_high"] = int(off_cl), int(off_ch if off_ch is not None else off_cl)
+                    steps.append(st_off)
         elif kind == "compound_intervals":
             reps = max(1, int(blk.get("repeat") or 1))
             stages = blk.get("stages") or []
@@ -341,7 +342,8 @@ def compile_fit_workout_bytes(
         records.extend(row)
 
     rec_bytes = bytes(records)
-    header_no_crc = struct.pack("<BBHI4s", 14, 0x10, 2132, len(rec_bytes), b".FIT")
+    proto_ver = 0x20 if has_cadence else 0x10
+    header_no_crc = struct.pack("<BBHI4s", 14, proto_ver, 2132, len(rec_bytes), b".FIT")
     header_bytes = header_no_crc + struct.pack("<H", fit_crc16(header_no_crc))
     full_no_file_crc = header_bytes + rec_bytes
     file_crc = struct.pack("<H", fit_crc16(full_no_file_crc))

@@ -18,6 +18,7 @@ from typing import Any
 from . import health_engine
 from . import pillars_engine
 from .pillars_engine import (  # noqa: F401
+    SPIKE_FILTER_VERSION,
     chorley_recovery_taus,
     compute_chorley_w_bal,
     compute_effective_cp_w_prime,
@@ -138,17 +139,64 @@ def is_valid_cycling_power_activity(a: dict[str, Any] | None) -> bool:
 # 1. Profile Parsing & Adaptive Depth Tiering (`auto | simple | standard | pro`)
 # ---------------------------------------------------------------------------
 
+_SKELETON_ANCHOR_KEYS = (
+    "height & weight",
+    "biometrie",
+    "ftp (cycling)",
+    "cp & w'",
+    "vo2max",
+    "max hr",
+    "herzfrequenz",
+    "running threshold",
+    "laufschwelle",
+)
+_FRONTMATTER_BIO_RX = re.compile(
+    r"(?im)^(?:weight_kg|weight|gewicht|kfa_pct|kfa|body_fat_pct|body_fat|age|alter|sex|gender|geschlecht|tau_w_mult)\s*:\s*\S"
+)
+
+
 def is_untouched_skeleton_profile(text: str) -> bool:
-    """Return True only if profile.md still matches the unedited default template."""
+    """Return True if profile.md still matches an unedited template with no personal anchors.
+
+    Detects:
+      1. Empty/whitespace profiles or raw `{{DATE}}` templates
+      2. Unharvested `COACH_DEFAULT_PROFILE` fallback (`— cm · — kg` + default `275 W`)
+      3. Neutralized `skeleton/coach/profile.md` table where >= 2 canonical anchor rows exist
+         and NONE contain numeric measurements (all still `—` placeholders) and no frontmatter
+         biometrics (`weight_kg`, `age`, `sex`, `kfa_pct`, `tau_w_mult`) are filled in.
+
+    A partial edit (e.g., filling in only Weight or FTP) immediately returns `False`, and because
+    all remaining skeleton rows use `—` placeholders instead of synthetic defaults, untouched rows
+    never leak fake biometrics into telemetry.
+    """
     if not text or not text.strip():
         return True
-    # Skeleton from skeleton/coach/profile.md
-    if "186 cm" in text and "75.0 kg" in text and "300 W" in text and "Hammerhead Karoo 3" in text:
+    if "Stand: {{DATE}}" in text:
         return True
     # Unharvested COACH_DEFAULT_PROFILE fallback
     if "| **Biometrie** | — cm · — kg |" in text and "| **FTP (Cycling)** | 275 W |" in text:
         return True
-    return False
+
+    # If user filled any personal biometric key in YAML frontmatter / key-value lines, it's edited
+    if _FRONTMATTER_BIO_RX.search(text):
+        return False
+
+    anchor_rows = 0
+    populated_anchors = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if "|" not in line:
+            continue
+        cells = [c.strip().strip("`*") for c in line.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        k_low = cells[0].lower()
+        if any(ak in k_low for ak in _SKELETON_ANCHOR_KEYS):
+            anchor_rows += 1
+            if re.search(r"(?<![A-Za-z])\d", cells[1]):
+                populated_anchors += 1
+
+    return anchor_rows >= 2 and populated_anchors == 0
 
 
 def parse_athlete_profile(profile_text: str, fallback_ftp: int | None = None, fallback_weight: float | None = None) -> dict[str, Any]:
@@ -1395,7 +1443,11 @@ def compute_stream_metrics(
     out: dict[str, Any] = {}
 
     if watts and valid_cycling_watts:
-        watts, spike_meta = pillars_engine.filter_power_spikes(watts)
+        watts, spike_meta = pillars_engine.filter_power_spikes(
+            watts,
+            cadence=cad if len(cad) == len(watts) else None,
+        )
+        out["spike_filter_version"] = int(spike_meta.get("spike_filter_version") or pillars_engine.SPIKE_FILTER_VERSION)
         if spike_meta.get("spike_count"):
             out["spike_count"] = spike_meta["spike_count"]
         if spike_meta.get("locked_for_records"):
@@ -2085,14 +2137,38 @@ def evaluate_readiness_and_guardrails(
         elif kind == "workout" and it.get("status", "open") == "open" and 0 <= delta <= 7:
             planned_workouts.append(it)
 
-    if blocked_today:
-        red_reasons.append(f"Calendar [blocked] today ({blocked_today[0]})")
-    elif blocked_soon:
-        amber_reasons.append(f"Upcoming [blocked]: {blocked_soon[0]}")
+    _illness_blocked_rx = re.compile(
+        r"(?i)\b(?:krank|sick|fieber|fever|infekt|grippe|flu|covid|verletz\w*|injury|illness|seuche|erk[aä]lt\w*|magen-?darm|operation|op)\b"
+    )
+    illness_blocked_today = [b for b in blocked_today if _illness_blocked_rx.search(b)]
+    if illness_blocked_today:
+        red_reasons.append(f"Calendar [blocked] illness/injury today ({illness_blocked_today[0]})")
 
-    if red_reasons or len(amber_reasons) >= 3:
+    phys_red_reasons = list(red_reasons)
+    phys_amber_reasons = list(amber_reasons)
+    if phys_red_reasons or len(phys_amber_reasons) >= 3:
+        phys_status = "RED"
+    elif phys_amber_reasons:
+        phys_status = "AMBER"
+    else:
+        phys_status = "GREEN"
+
+    cal_reasons: list[str] = []
+    if blocked_today:
+        availability = "BLOCKED"
+        if not illness_blocked_today:
+            cal_reasons.append(f"Calendar [blocked] today — logistical ({blocked_today[0]})")
+    elif blocked_soon:
+        availability = "LIMITED"
+        cal_reasons.append(f"Upcoming [blocked]: {blocked_soon[0]}")
+    else:
+        availability = "OPEN"
+
+    if phys_status == "RED":
         status = "RED"
-    elif amber_reasons:
+    elif blocked_today:
+        status = "BLOCKED"
+    elif phys_status == "AMBER" or blocked_soon:
         status = "AMBER"
     else:
         status = "GREEN"
@@ -2182,9 +2258,15 @@ def evaluate_readiness_and_guardrails(
                 f"Taper starts in {d_rem - 14}d -> [goal:A] {goal_a_Nearest['what']} ({goal_a_Nearest['date']})"
             )
 
-    reasons = red_reasons + amber_reasons
+    phys_reasons = phys_red_reasons + phys_amber_reasons
+    reasons = phys_reasons + cal_reasons
     return {
         "status": status,
+        "physiological_status": phys_status,
+        "physiological_reasons": phys_reasons,
+        "availability": availability,
+        "blocked_today": blocked_today,
+        "blocked_soon": blocked_soon,
         "reasons": reasons,
         "baseline_rhr": round(base_rhr, 1) if base_rhr is not None else None,
         "latest": recent_row,
@@ -2645,7 +2727,12 @@ def build_coach_telemetry(
         t_alac_s=t_alac_best,
         creatine_flag=prof.get("creatine_flag"),
     )
-    p3 = pillars_engine.compute_cp_see_and_omnipd(mmp_90d, cp_model)
+    p3 = pillars_engine.compute_cp_see_and_omnipd(
+        mmp_90d,
+        cp_model,
+        fallback_cp_w=float(eff_cp) if eff_cp else None,
+        fallback_w_prime_j=eff_wp_j,
+    )
     tau_res = pillars_engine.resolve_individual_tau_w_mult(
         profile=prof,
         activities=sorted_acts,
@@ -2683,7 +2770,13 @@ def build_coach_telemetry(
     )
     # Re-evaluate OmniPD decay fallback with Myotype Z-score when no 60m empirical anchor exists
     if p3.get("omni_decay_source") != "empirical_60m" and p4.get("myotype_z_score") is not None:
-        p3 = pillars_engine.compute_cp_see_and_omnipd(mmp_90d, cp_model, myotype_z=p4.get("myotype_z_score"))
+        p3 = pillars_engine.compute_cp_see_and_omnipd(
+            mmp_90d,
+            cp_model,
+            myotype_z=p4.get("myotype_z_score"),
+            fallback_cp_w=float(eff_cp) if eff_cp else None,
+            fallback_w_prime_j=eff_wp_j,
+        )
         _attach_tau_fields(p3)
     p3_rx = pillars_engine.solve_individual_interval_prescriptions(
         cp_watts=float(eff_cp) if eff_cp else None,
@@ -2743,11 +2836,13 @@ def build_coach_telemetry(
         biometric_signals=bio_signals,
     )
     readiness["flag_4stage"] = p7["readiness_flag_4stage"]
+    readiness["physiological_flag_4stage"] = p7.get("physiological_flag_4stage", p7["readiness_flag_4stage"])
     readiness["today_logged"] = p7["today_logged"]
     readiness["coaching_directive"] = p7["coaching_directive"]
     readiness["illness_alert"] = p7.get("illness_alert", False)
     if p7.get("illness_alert"):
         readiness["status"] = "RED"
+        readiness["physiological_status"] = "RED"
         for im in (p7.get("illness_markers") or []):
             if im not in readiness["reasons"]:
                 readiness["reasons"].append(f"Illness marker: {im}")
@@ -2829,7 +2924,10 @@ def format_pro_telemetry_block(telemetry: dict[str, Any]) -> str:
     ]
 
     rdy_detail = ", ".join(rdy["reasons"]) if rdy["reasons"] else "all recovery & calendar markers clear"
-    lines.append(f"Readiness: {rdy['status']} ({rdy_detail})")
+    if rdy.get("status") == "BLOCKED" and rdy.get("physiological_status"):
+        lines.append(f"Readiness: BLOCKED (Physiology: {rdy['physiological_status']} | {rdy_detail})")
+    else:
+        lines.append(f"Readiness: {rdy['status']} ({rdy_detail})")
 
     # Model line (CP/W', CS/D', Typology)
     model_parts: list[str] = []

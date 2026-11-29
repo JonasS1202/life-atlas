@@ -142,7 +142,7 @@ For each agent the user uses:
    files in `ROOT` that change. Apply with `--execute`.
 2. Claude Code, projects outside `ROOT`: ask whether Atlas may work in those folders without permission prompts
    (`--grant`: additional directories plus Edit/Read allow rules). A permission change: its own yes.
-3. `atlas.py probe --agent <agent>`: all three hooks must report OK.
+3. `atlas.py probe --agent <agent>`: all three hooks (`session`, `prompt`, `stop` dry-run) must report OK with zero runtime exceptions or `stderr` output.
 4. Optional user scope (Atlas also in chats outside ROOT): `wire --agent <agent> --scope user`, only after a yes.
 5. Ask the user to open `ROOT` as the project (Claude Code: start in `ROOT`, Desktop app: choose `ROOT` as folder;
    Antigravity: open `ROOT` as workspace) and to start a new chat with "What is Atlas?". If Antigravity does not know

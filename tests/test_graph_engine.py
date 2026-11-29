@@ -169,6 +169,92 @@ class GraphEngineUnit(unittest.TestCase):
         self.assertNotIn(":---", masked)
         self.assertNotIn("key_name", masked)
 
+    def test_bm25_column_weights_title_outranks_body(self):
+        self.write_page(
+            "areas/tech/title-hit.md",
+            "---\nsummary: Hardware overview\ntags: [tech]\n---\n# Photovoltaik\n\nKurze Notiz.\n",
+        )
+        self.write_page(
+            "areas/tech/body-spam.md",
+            "---\nsummary: Allgemeines Tagebuch\ntags: [tech]\n---\n# Notizen\n\n"
+            + ("Photovoltaik im Text erwähnt. " * 12) + "\n",
+        )
+        graph_engine.sync_index(self.brain)
+        ranked, _ = graph_engine.search_pages(self.brain, ["Photovoltaik"])
+        self.assertEqual(ranked[0], "areas/tech/title-hit.md", ranked)
+
+    def test_sqlite_lock_contention_does_not_delete_db(self):
+        import sqlite3
+        from unittest import mock
+
+        self.write_page(
+            "areas/notes/lock-test.md",
+            "---\nsummary: Lock resilience\ntags: [work]\n---\n# Lock Test\n\nContent.\n",
+        )
+        graph_engine.sync_index(self.brain)
+        db_file = graph_engine.default_db_path(self.brain)
+        self.assertTrue(os.path.isfile(db_file))
+        orig_ino = os.stat(db_file).st_ino
+
+        # Simulate lock contention via OperationalError("database is locked"): DB file MUST NOT be deleted
+        with mock.patch.object(graph_engine.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                graph_engine.open_graph_db(self.brain, db_path=db_file)
+        self.assertTrue(os.path.isfile(db_file))
+        self.assertEqual(os.stat(db_file).st_ino, orig_ino)
+
+        # sync_index fails open to live disk scan on lock error without deleting index.sqlite
+        with mock.patch.object(graph_engine, "open_graph_db", side_effect=sqlite3.OperationalError("database is locked")):
+            idx = graph_engine.sync_index(self.brain, db_path=db_file)
+        self.assertIn("areas/notes/lock-test.md", idx)
+        self.assertTrue(os.path.isfile(db_file))
+        self.assertEqual(os.stat(db_file).st_ino, orig_ino)
+
+    def test_frontmatter_hash_in_quotes_and_scoped_tag_normalization(self):
+        doc = (
+            "---\n"
+            'summary: "Issue #42 in C# parser"\n'
+            "title: 'Notes #7 #tag'\n"
+            "status: active # trailing comment should strip\n"
+            "tags: [auto, kfz, Mobilität]\n"
+            "aliases:\n"
+            "  - kfz\n"
+            "  - Mein Wagen\n"
+            "due:\n"
+            "  - 2027-01-15 kfz steuer prüfen\n"
+            "---\n"
+            "# Auto\n\n- kfz im Body bleibt unverändert.\n"
+        )
+        fm = graph_engine.parse_frontmatter(doc)
+        self.assertEqual(fm["summary"], "Issue #42 in C# parser")
+        self.assertEqual(fm["title"], "Notes #7 #tag")
+        self.assertEqual(fm["status"], "active")
+
+        new_doc, changed = graph_engine.normalize_frontmatter_tags(doc, {"kfz": "auto"})
+        self.assertEqual(changed, [("kfz", "auto")])
+        fm_after = graph_engine.parse_frontmatter(new_doc)
+        self.assertEqual(fm_after["tags"], ["auto", "Mobilität"])
+        # Aliases, due:, and body MUST remain completely untouched
+        self.assertIn("  - kfz\n", new_doc)
+        self.assertIn("2027-01-15 kfz steuer prüfen", new_doc)
+        self.assertIn("- kfz im Body bleibt unverändert.", new_doc)
+
+        # Block-list tags normalization + dedupe
+        block_doc = (
+            "---\n"
+            "summary: Block tags\n"
+            "tags:\n"
+            "  - auto\n"
+            "  - kfz\n"
+            "aliases:\n"
+            "  - kfz\n"
+            "---\n# Test\n"
+        )
+        new_block, changed_b = graph_engine.normalize_frontmatter_tags(block_doc, {"kfz": "auto"})
+        self.assertEqual(changed_b, [("kfz", "auto")])
+        self.assertEqual(graph_engine.parse_frontmatter(new_block)["tags"], ["auto"])
+        self.assertIn("aliases:\n  - kfz\n", new_block)
+
 
 if __name__ == "__main__":
     unittest.main()

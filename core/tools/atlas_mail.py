@@ -475,30 +475,124 @@ def resolve_brain_dir(explicit_root: str | None = None, secrets_path: Path | Non
     return default_root / "brain"
 
 
+def _split_ics_prop_line(line: str) -> tuple[str, str] | None:
+    """Split an iCalendar content line into `(prop_name, value)` respecting quoted parameter colons."""
+    if not line or ":" not in line:
+        return None
+    in_q = False
+    colon_idx = -1
+    for i, ch in enumerate(line):
+        if ch == '"':
+            in_q = not in_q
+        elif ch == ":" and not in_q:
+            colon_idx = i
+            break
+    if colon_idx <= 0:
+        return None
+    lhs = line[:colon_idx]
+    val = line[colon_idx + 1 :]
+    # Property name is before the first unquoted `;`
+    semi_idx = -1
+    in_q = False
+    for i, ch in enumerate(lhs):
+        if ch == '"':
+            in_q = not in_q
+        elif ch == ";" and not in_q:
+            semi_idx = i
+            break
+    prop = (lhs[:semi_idx] if semi_idx != -1 else lhs).upper().strip()
+    return (prop, val) if prop else None
+
+
+def _unescape_ics_val(val: str) -> str:
+    """Unescape RFC 5545 TEXT escapes (`\\n`, `\\N`, `\\,`, `\\;`, `\\\\`) in a single pass."""
+    s = str(val or "")
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt in ("n", "N"):
+                out.append(" ")
+            elif nxt in (",", ";", "\\"):
+                out.append(nxt)
+            else:
+                out.append(nxt)
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out).strip()
+
+
+def sanitize_attachment_filename(
+    raw_name: str,
+    fallback: str = "attachment",
+    allow_spaces: bool = True,
+) -> str:
+    """Sanitize an untrusted email attachment filename against traversal, dotfiles, and empty/reserved names."""
+    base = str(raw_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    allowed_rx = r"[^A-Za-z0-9._ -]" if allow_spaces else r"[^A-Za-z0-9._-]"
+    safe = re.sub(allowed_rx, "_", base).strip()
+    safe = safe.lstrip(". ").rstrip(". ")
+    while ".." in safe:
+        safe = safe.replace("..", "_")
+    safe = safe.strip("_ .")
+    if not safe or safe in (".", ".."):
+        return fallback
+    return safe
+
+
+def _unique_attachment_path(save_dir: Path, safe_name: str, reserved: set[str] | None = None) -> Path:
+    """Return a non-colliding path strictly inside `save_dir`, appending `_2`, `_3`, ... when needed."""
+    cand_name = safe_name
+    stem = Path(safe_name).stem
+    suffix = Path(safe_name).suffix
+    idx = 2
+    while (save_dir / cand_name).exists() or (reserved is not None and cand_name in reserved):
+        cand_name = f"{stem}_{idx}{suffix}"
+        idx += 1
+    if reserved is not None:
+        reserved.add(cand_name)
+    return save_dir / cand_name
+
+
 def parse_ics_events(ics_bytes: bytes) -> list[dict[str, str]]:
-    """Parse RFC 5545 VEVENT summaries (SUMMARY, DTSTART, DTEND, LOCATION, UID) in 0 tokens."""
+    """Parse top-level RFC 5545 VEVENT summaries (ignoring nested VALARM props) in 0 tokens."""
     text = ics_bytes.decode("utf-8", errors="replace")
     unfolded = re.sub(r"\r?\n[ \t]", "", text)
     events: list[dict[str, str]] = []
+    stack: list[str] = []
     cur: dict[str, str] | None = None
     for raw_line in unfolded.splitlines():
         line = raw_line.strip()
+        if not line:
+            continue
         up = line.upper()
-        if up == "BEGIN:VEVENT":
-            cur = {}
+        if up.startswith("BEGIN:"):
+            comp = up.split(":", 1)[1].strip()
+            stack.append(comp)
+            if comp == "VEVENT" and cur is None:
+                cur = {}
             continue
-        if up == "END:VEVENT":
-            if cur:
-                events.append(cur)
-            cur = None
+        if up.startswith("END:"):
+            comp = up.split(":", 1)[1].strip()
+            if comp == "VEVENT" and cur is not None and stack and stack[-1] == "VEVENT":
+                if cur:
+                    events.append(cur)
+                cur = None
+            if stack and stack[-1] == comp:
+                stack.pop()
             continue
-        if cur is None or ":" not in line:
+        if cur is None or not stack or stack[-1] != "VEVENT":
             continue
-        key_part, val = line.split(":", 1)
-        prop = key_part.split(";", 1)[0].upper().strip()
+        parsed = _split_ics_prop_line(line)
+        if not parsed:
+            continue
+        prop, val = parsed
         if prop in ("SUMMARY", "DTSTART", "DTEND", "LOCATION", "UID"):
-            clean_v = val.replace("\\n", " ").replace("\\,", ",").replace("\\;", ";").strip()
-            cur[prop.lower()] = clean_v
+            cur[prop.lower()] = _unescape_ics_val(val)
     return events
 
 
@@ -531,8 +625,11 @@ def extract_body_and_attachments(
                 }
                 if save_dir and payload:
                     save_dir.mkdir(parents=True, exist_ok=True)
-                    safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", eff_name)
-                    target = save_dir / safe_name
+                    fb_name = "invite.ics" if is_inline_cal else "unnamed_attachment"
+                    safe_name = sanitize_attachment_filename(eff_name, fallback=fb_name, allow_spaces=True)
+                    target = _unique_attachment_path(save_dir, safe_name)
+                    if target.resolve().parent != save_dir.resolve():
+                        raise RuntimeError(f"Unsafe attachment path rejected: {eff_name!r}")
                     target.write_bytes(payload)
                     att_info["saved_to"] = str(target)
                 if is_inline_cal or eff_name.lower().endswith((".ics", ".vcs")):
@@ -570,8 +667,10 @@ def extract_body_and_attachments(
                 }
                 if save_dir and payload:
                     save_dir.mkdir(parents=True, exist_ok=True)
-                    safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", eff_name)
-                    target = save_dir / safe_name
+                    safe_name = sanitize_attachment_filename(eff_name, fallback="invite.ics", allow_spaces=True)
+                    target = _unique_attachment_path(save_dir, safe_name)
+                    if target.resolve().parent != save_dir.resolve():
+                        raise RuntimeError(f"Unsafe attachment path rejected: {eff_name!r}")
                     target.write_bytes(payload)
                     att_info["saved_to"] = str(target)
                 attachments.append(att_info)
@@ -1611,14 +1710,21 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 if execute:
                     inbox_dir.mkdir(parents=True, exist_ok=True)
 
+                used_att_names: set[str] = set()
                 for idx_a, att in enumerate(atts):
-                    safe_fn = re.sub(r"[^A-Za-z0-9._-]", "_", att["filename"]).strip("_") or f"att_{idx_a + 1}"
-                    out_fn = f"{msg_date_iso}_{acc['id']}_{uid_str}_{safe_fn}"
+                    safe_fn = sanitize_attachment_filename(
+                        att["filename"], fallback=f"att_{idx_a + 1}", allow_spaces=False
+                    )
+                    base_out_fn = f"{msg_date_iso}_{acc['id']}_{uid_str}_{safe_fn}"
+                    out_target = _unique_attachment_path(inbox_dir, base_out_fn, reserved=used_att_names)
+                    out_fn = out_target.name
                     out_rel = f"inbox/{out_fn}"
                     saved_files_rel.append(out_rel)
                     saved_att_Links.append(f"- [{out_fn}]({out_fn}) (`{att['content_type']}`, {att['size_bytes']} bytes)")
                     if execute:
-                        (inbox_dir / out_fn).write_bytes(att["bytes"])
+                        if out_target.resolve().parent != inbox_dir.resolve():
+                            raise RuntimeError(f"Unsafe attachment path rejected: {att['filename']!r}")
+                        out_target.write_bytes(att["bytes"])
                     for ev in att.get("ics_events") or []:
                         ev_sum = ev.get("summary") or "Calendar Event"
                         ev_dt = ev.get("dtstart") or ""

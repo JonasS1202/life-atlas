@@ -2,6 +2,27 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [1.8.2] - 2026-11-29
+
+- **Security, Public-Repo Privacy & Backup Hygiene (`atlas.py`, `cal_engine.py`, `atlas_hook.py`, `skeleton/`):**
+  - **Zero Hardcoded Strava OAuth Secrets:** Removed legacy hardcoded Strava default OAuth credentials from the public repository. Strava authentication now uses user-provided `STRAVA_CLIENT_ID` / `STRAVA_CLIENT_SECRET` in `brain/_secrets/strava.env` (or environment variables) or an optional external `STRAVA_BROKER_URL` token broker, and adds CSRF `state` verification on `/strava-connect` → `/strava-callback`.
+  - **Loopback OAuth Hardening:** Removed unsafe HTTP-`GET` credential writes on `/hammerhead-connect` and replaced global process killing with an instance-scoped PID file in `brain/_atlas/cache/oauth_server.pid`.
+  - **Neutral Coach Skeleton & Repo Ignores:** Replaced personal example biometrics and hardware defaults in `skeleton/coach/profile.md` (and hardcoded personal strings in `atlas_hook.py`) with neutral `—` placeholders and hardened `is_untouched_skeleton_profile()` against partial edits. Added `_atlas/migrations/*/core-backup/` to `skeleton/.gitignore` (preventing multi-megabyte Git bloat on upgrades) and `_atlas/cache/` + `_atlas/.base/` to `skeleton/.ignore`; expanded `atlas.py check` secret scanning across all tracked text files with modern token prefixes.
+- **Fail-Fast Probe Rollback Safety Net & Hook Observability (`atlas.py`, `atlas_hook.py`):**
+  - **Fail-Fast `ATLAS_PROBE=1`:** `atlas.py probe` now catches runtime exceptions inside `main()` and inner hook blocks (`stderr` + non-zero exit without polluting live logs), verifies `"Atlas · ok"` on session/startup hooks, exercises a strictly read-only dry-run path in `stop()`, and guarantees zero `state.json` mutations during probes — ensuring `core-apply` reliably rolls back broken updates.
+  - **Aggregated Hook Error Reporting:** `_log_hook_error()` writes atomically; `_recent_hook_error()` aggregates all unnotified `(where, ExcType)` groups within 24h (prioritizing code errors over transient timeouts and eliminating last-entry shadowing) with a concise actionable `Hook warning`; `atlas.py check` inspects the last 7 days of `hook_errors.log`.
+  - **Hook Locking, Safety Guard & Read-Only Shell Parser:** Added cross-platform locked `update_state()` for `state.json`; fixed naive quote-splitting in `_is_readonly_shell_cmd()` so quoted `grep -E "a|b"` lookups no longer trigger false Stop-hook nudges; moved the Stop-hook calendar deletion guard *before* external push and autocommit across all bidirectional `calendar/*.md` layers; switched Antigravity Turn-2+ hook context from deprecated `ephemeralMessage` to `systemMessage`; added `sys.stdin.buffer` fallback and logged previously silent `except Exception` blocks.
+- **Core, Graph, Routing & Update Reliability (`graph_engine.py`, `atlas.py`, `atlas_hook.py`):**
+  - **SQLite WAL Lock Safety & FTS5 `bm25()` Fix:** Transient `OperationalError` (`database is locked`/`busy`) retries or falls back read-only instead of deleting active `index.sqlite` WAL files; fixed FTS5 `bm25()` column weight alignment for `UNINDEXED rel`.
+  - **Routing, CLI & Update Integrity:** Skipped `status: done|archived` projects in automatic routing and generated path rules; added `"cal"` to `BUILTIN_COMMANDS`; fixed YAML frontmatter `#`-comment stripping and scoped tag-synonym normalization strictly to `tags:`; hardened `core-apply`/`_restore` (`grant`/`router_mode` preservation, rollback path validation), `cmd_move` (`realpath()` & duplicate-destination guards), and Windows hook command quoting.
+- **Coach Engine Rescue (`pillars_engine.py`, `coach_engine.py`, `fit_writer.py`, `coach_connectors.py`, `atlas.py`):**
+  - **Physiological Spike Filter (`SPIKE_FILTER_VERSION = 2`):** Recalibrated `filter_power_spikes()` to isolate genuine powermeter glitches without locking normal outdoor power variance out of power and durability curves, with automatic cache-stream recomputation on sync.
+  - **Strict `cp_model["valid"]` Gate & Readiness Separation:** Enforced `cp_model["valid"]` across 7-pillar blocks and telemetry so invalid fits never pollute kinetics/metabolic readouts; separated logistical `[blocked]` days from physiological `ROT` readiness.
+  - **Sync, Note & `.FIT` Fixes:** Fixed `--days 14` warmup sync override (eliminating recurring 8s hook timeouts), prevented `_coach_note()` from creating phantom 60m workouts on rest days, persisted Strava `indoor`/`workout_type` flags, and fixed `.FIT` sport aliases, trailing interval recovery steps, and `0x20` secondary cadence target encoding + Garmin cadence payloads.
+- **Calendar, CalDAV, To-Do & Mail P0 Fixes (`cal_sync.py`, `cal_engine.py`, `caldav_provider.py`, `atlas_mail.py`, `atlas_hook.py`):**
+  - **Sync Markers, `due:` Identity & Briefing Task Order:** Recognized `<!-- g:uid -->` anywhere on a line and always placed `[feedback: ...]` before sync markers; stabilized decentralized `due:` sync UIDs with Pass-C orphan reconciliation and cross-dedup; ordered `actionable_tasks()` consistently (`[overdue+today] -> [undated] -> [upcoming]`) so briefing task numbers never shift.
+  - **Provider & Mail Robustness:** Fixed CalDAV `RECURRENCE-ID` override seeding, Google `PATCH` All-Day↔Timed transitions and birthday instance updates, `resolve_conflict("link")` line-drift matching, `cal create --rrule` instance materialization, `Jahrestag` birthday detection, multi-day & CalDAV All-Day `freebusy`, birthday age rollover on synced rows, and `atlas_mail.py` `.ics` component-stack parsing (`VALARM` isolation) + attachment filename traversal/collision guards.
+
 ## [1.8.1] - 2026-11-25
 
 - **Unmistakable Task Visual Clarity in External Calendars (`cal_sync.py`, `atlas.py`, `calendar.md`):**
@@ -100,7 +121,7 @@ Written for users: `/atlas-update` shows the sections between the installed and 
   - **Running Equivalence Bridge, Deterministic RED-S Guard & Readiness Overrides:** Adds `solve_running_cs_d_prime()` (`CS/D'` OLS), `compute_running_effectiveness()` (`RE`), and live stream/CLI wiring (`--run-splits`, `--grade`, `--morin`, `--re`) for Minetti `C_r(g)` and Morin `k_leg` (with automatic `run_k_leg_kn_m` & drop propagation into Pillars 4 & 7). Hardens `reds_warning_flag` to strict 3-factor detection (`>3%` 28d weight loss + suppressed `ln RMSSD_7d` + performance stagnation), fixes a float-rounding false-positive in `hrv_below_swc`, and adds `HRmax` ceiling blunting (`ROT`) and eccentric `k_leg` drop (`GELB-B`) overrides over green morning RHR/HRV.
   - **Unified Mader `FatMax`:** Standardizes `p_fatmax_w` and `fatmax_band_w` strictly to the recalibrated Mader `F_Ox(P)` `>=95%-MFO` plateau (removing the parallel `% CP` heuristic).
 - **Comprehensive Physics Verification Suite (`tests/test_coach_physics.py`):**
-  - Adds a 5-block deterministic unit & Golden-Master suite (`unittest` + `pytest`-compatible, auto-run by `tests/run.py`) verifying Kumpel A–E PDF archetypes, 64-kg Diesel vs. Fast-Myotype solver invariants (`-2%` form survival, `1:4` Shuttle, Compiler-Guard), Chorley conservation & `tau_FC=22.3s`/`tau_SC=503.5s`, Townsend/heat/indoor/drivetrain/spike/Mateo-March durability, and the Running Bridge + RED-S + `HRmax`/`k_leg` readiness overrides.
+  - Adds a 5-block deterministic unit & Golden-Master suite (`unittest` + `pytest`-compatible, auto-run by `tests/run.py`) verifying Archetype A–E reference profiles, 64-kg Diesel vs. Fast-Myotype solver invariants (`-2%` form survival, `1:4` Shuttle, Compiler-Guard), Chorley conservation & `tau_FC=22.3s`/`tau_SC=503.5s`, Townsend/heat/indoor/drivetrain/spike/Mateo-March durability, and the Running Bridge + RED-S + `HRmax`/`k_leg` readiness overrides.
 
 ## [1.4.6] - 2026-11-19
 
@@ -278,8 +299,8 @@ Written for users: `/atlas-update` shows the sections between the installed and 
 
 ## [0.7.2] - 2026-11-10
 
-- **Zero-Friction 1-Click Strava Connect (`/strava-connect` & Shared App `91804`):**
-  - **No API Keys or Developer Setup Required:** Atlas now ships pre-configured with the shared Vulpiq / Atlas Strava application (`client_id=91804`), so users never need to visit `strava.com/settings/api` or enter a `Client ID` / `Client Secret`.
+- **Zero-Friction 1-Click Strava Connect (`/strava-connect`):**
+  - **No API Keys or Developer Setup Required:** Atlas shipped pre-configured with a shared default Strava OAuth application (superseded in `v1.8.2` by user-provided credentials in `brain/_secrets/strava.env` or an external `STRAVA_BROKER_URL`).
   - **Always-On Background OAuth Callback (`127.0.0.1:8765`):** Upgraded the background calendar server (`_cal_server.py`) with `/strava-connect`, `/strava-callback`, `/strava-sync`, and `/healthz` (`atlas-cal-v2`). Clicking `[🧡 Jetzt mit Strava verbinden (1-Klick)](http://127.0.0.1:8765/strava-connect)` in chat or in the Coach Dashboard (`calendar.html?view=coach`) redirects directly to Strava consent, exchanges the OAuth token in the background (`brain/_secrets/strava.env`), automatically syncs the last 90 days of rides + 1Hz streams + 3-epoch power curve, and lands back in the Coach Dashboard.
 
 ## [0.7.1] - 2026-11-09

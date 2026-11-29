@@ -56,45 +56,108 @@ DISCOVERY_DIMENSIONS: tuple[tuple[str, str, str], ...] = (
 
 
 # ---------------------------------------------------------------------------
-# 0. 1Hz Spike Filter (Mateo-March 2025) & Body Composition (`FFM`, `Vol_rel`)
+# 0. 1Hz Spike Filter (v2 Sensor-Glitch Guard) & Body Composition (`FFM`, `Vol_rel`)
 # ---------------------------------------------------------------------------
 
-def filter_power_spikes(watts: list[float]) -> tuple[list[float], dict[str, Any]]:
-    """Clean 1-2s non-progressive powermeter glitches (Mateo-March et al. 2025).
+SPIKE_FILTER_VERSION = 2
 
-    Preserves legitimate sharp interval step changes and sprint accelerations (where neighbors
-    sustain or progress the load) while clamping isolated 1-2s telemetry spikes (`>2500 W`, `<0 W`,
-    or non-progressive `>10%` jumps >=35 W above both immediate neighbors). Sessions with `>50`
-    artifacts are hard-locked out of record curves (`locked_for_records=True`).
+
+def filter_power_spikes(
+    watts: list[float],
+    cadence: list[float] | None = None,
+) -> tuple[list[float], dict[str, Any]]:
+    """Clean genuine 1-2s powermeter sensor glitches while preserving real outdoor variance.
+
+    Hard sensor glitches (always flagged & smoothed):
+      - `w < 0 W` or `w > 2500 W`
+      - Biomechanically impossible crank torque `tau = (30 * w) / (pi * cad) > 350 Nm` at `cad >= 30 rpm`
+      - Stuck ghost power: `cad == 0 rpm` AND `w > 200 W` sustained for `>= 2` consecutive seconds
+
+    Isolated 1-2s non-progressive spikes (only flagged when ALL three criteria hold):
+      - `w > max(prev, next) * 1.45`
+      - `(w - max(prev, next)) >= 180.0 W`
+      - `w > local_15s_median * 1.50`
+
+    Sessions are quarantined from record curves (`locked_for_records=True`) only when
+    `spike_count > 50` OR (`len(watts) >= 60` and `spike_count / len(watts) > 0.02`).
     """
     n = len(watts or [])
     if n == 0:
-        return [], {"spike_count": 0, "locked_for_records": False}
-    cleaned = [float(x or 0.0) for x in watts]
+        return [], {
+            "spike_count": 0,
+            "locked_for_records": False,
+            "spike_filter_version": SPIKE_FILTER_VERSION,
+        }
+    raw_w = [float(x or 0.0) for x in watts]
+    cleaned = list(raw_w)
+    cads = [float(x or 0.0) for x in cadence] if (cadence is not None and len(cadence) == n) else None
     spikes = 0
+
+    def _safe_nbr_avg(idx: int) -> float:
+        p_w = cleaned[idx - 1] if idx > 0 else (cleaned[1] if n > 1 else 0.0)
+        n_w = cleaned[idx + 1] if idx + 1 < n else p_w
+        if p_w < 0.0 or p_w > 2500.0:
+            p_w = 0.0
+        if n_w < 0.0 or n_w > 2500.0:
+            n_w = p_w
+        return round(max(0.0, min(2000.0, 0.5 * (p_w + n_w))), 1)
+
     for i in range(n):
         w = cleaned[i]
-        prev_w = cleaned[i - 1] if i > 0 else (cleaned[1] if n > 1 else 0.0)
-        next_w = cleaned[i + 1] if i + 1 < n else prev_w
+        # 1. Hard bounds glitch
         if w < 0.0 or w > 2500.0:
             spikes += 1
-            cleaned[i] = max(0.0, min(2000.0, 0.5 * (max(0.0, prev_w) + max(0.0, next_w))))
+            cleaned[i] = _safe_nbr_avg(i)
             continue
-        if i > 0 and i + 1 < n:
-            nbr_max = max(prev_w, next_w)
-            # Isolated 1s spike: non-progressive >10% jump AND >=35 W above BOTH immediate neighbors
-            if nbr_max >= 80.0 and w > nbr_max * 1.10 and (w - nbr_max) >= 35.0:
-                spikes += 1
-                cleaned[i] = round(0.5 * (prev_w + next_w), 1)
-                continue
-            # Isolated 2s spike: i and i+1 both jump >10% & >=35 W above prev_w, then i+2 drops back
-            if i + 2 < n and prev_w >= 80.0 and w > prev_w * 1.10 and (w - prev_w) >= 35.0:
-                next2_w = cleaned[i + 2]
-                if next_w > prev_w * 1.10 and next2_w <= prev_w * 1.10 and abs(next2_w - prev_w) <= max(35.0, 0.15 * prev_w):
+
+        # 2. Cadence-coupled physical glitches (torque > 350 Nm or stuck zero-cadence power >= 2s)
+        if cads is not None:
+            c = cads[i]
+            if c >= 30.0 and w > 0.0:
+                tau_nm = (30.0 * w) / (math.pi * c)
+                if tau_nm > 350.0:
                     spikes += 1
-                    cleaned[i] = round(0.5 * (prev_w + next2_w), 1)
+                    cleaned[i] = _safe_nbr_avg(i)
                     continue
-    return cleaned, {"spike_count": spikes, "locked_for_records": spikes > 50}
+            if c == 0.0 and w > 200.0:
+                prev_ghost = i > 0 and cads[i - 1] == 0.0 and raw_w[i - 1] > 200.0
+                next_ghost = i + 1 < n and cads[i + 1] == 0.0 and raw_w[i + 1] > 200.0
+                if prev_ghost or next_ghost:
+                    spikes += 1
+                    cleaned[i] = 0.0
+                    continue
+
+        # 3. Isolated 1-2s non-progressive spikes (>45% AND >=180 W above neighbors AND >1.50x 15s median)
+        if i > 0 and i + 1 < n:
+            prev_w = cleaned[i - 1]
+            next_w = cleaned[i + 1]
+            nbr_max = max(prev_w, next_w)
+            if nbr_max >= 80.0 and w > nbr_max * 1.45 and (w - nbr_max) >= 180.0:
+                med15 = statistics.median(cleaned[max(0, i - 7) : min(n, i + 8)])
+                if w > med15 * 1.50:
+                    spikes += 1
+                    cleaned[i] = round(0.5 * (prev_w + next_w), 1)
+                    continue
+            if i + 2 < n and prev_w >= 80.0 and w > prev_w * 1.45 and (w - prev_w) >= 180.0:
+                next2_w = cleaned[i + 2]
+                if (
+                    next_w > prev_w * 1.45
+                    and (next_w - prev_w) >= 180.0
+                    and next2_w <= prev_w * 1.25
+                    and abs(next2_w - prev_w) <= max(60.0, 0.25 * prev_w)
+                ):
+                    med15 = statistics.median(cleaned[max(0, i - 7) : min(n, i + 8)])
+                    if w > med15 * 1.50 and next_w > med15 * 1.50:
+                        spikes += 1
+                        cleaned[i] = round(0.5 * (prev_w + next2_w), 1)
+                        continue
+
+    locked = bool(spikes > 50 or (n >= 60 and (spikes / n) > 0.02))
+    return cleaned, {
+        "spike_count": spikes,
+        "locked_for_records": locked,
+        "spike_filter_version": SPIKE_FILTER_VERSION,
+    }
 
 
 def compute_body_composition(
@@ -453,16 +516,28 @@ def compute_cp_see_and_omnipd(
     mmp_dict: dict[str, int | float],
     cp_model: dict[str, Any],
     myotype_z: float | None = None,
+    fallback_cp_w: float | None = None,
+    fallback_w_prime_j: float | None = None,
 ) -> dict[str, Any]:
     """Compute OLS Standard Error (`SEE_CP %`, `SEE_W' %`), `MPR`, `APR`, and OmniPD decay `A`.
 
+    Strictly gates on `cp_model.get("valid", True)`: when the 90d OLS fit is invalid (`valid=False`),
+    invalid OLS `cp_w`/`w_prime_j` values are NEVER used; instead `fallback_cp_w`/`fallback_w_prime_j`
+    (profile/anchor values) drive `MPR`/`OmniPD_A` while `see_cp_pct`/`see_wp_pct` stay `None`.
     When no true `>30 min` all-out anchor (`60m`) is present, derives a deterministic Myotype/`W'`-coupled
     fallback for `omni_decay_a_w` (`omni_decay_source='myotype_wp_fallback'`).
     """
-    cp_w = cp_model.get("cp_w")
-    wp_j = cp_model.get("w_prime_j")
-    if not cp_w or not wp_j or cp_w <= 0 or wp_j <= 0:
+    cp_valid = bool((cp_model or {}).get("valid", True))
+    if cp_valid:
+        cp_w = (cp_model or {}).get("cp_w")
+        wp_j = (cp_model or {}).get("w_prime_j")
+    else:
+        cp_w = float(fallback_cp_w) if (fallback_cp_w and float(fallback_cp_w) > 0) else None
+        wp_j = float(fallback_w_prime_j) if (fallback_w_prime_j and float(fallback_w_prime_j) > 0) else None
+
+    if not cp_w or float(cp_w) <= 0:
         return {
+            "cp_model_valid": cp_valid,
             "see_cp_pct": None,
             "see_wp_pct": None,
             "mpr_w": None,
@@ -471,21 +546,22 @@ def compute_cp_see_and_omnipd(
             "omni_decay_source": None,
         }
 
+    cp_w = float(cp_w)
     dur_map = {"3m": 180, "5m": 300, "8m": 480, "10m": 600, "12m": 720, "20m": 1200}
     pts = [(float(sec), float(mmp_dict[k]) * sec) for k, sec in dur_map.items() if mmp_dict.get(k)]
     see_cp_pct = None
     see_wp_pct = None
-    if len(pts) >= 3:
+    if cp_valid and wp_j and float(wp_j) > 0 and len(pts) >= 3:
         n = len(pts)
         mx = sum(p[0] for p in pts) / n
         sxx = sum((p[0] - mx) ** 2 for p in pts)
-        sse = sum((p[1] - (cp_w * p[0] + wp_j)) ** 2 for p in pts)
+        sse = sum((p[1] - (cp_w * p[0] + float(wp_j))) ** 2 for p in pts)
         s2 = sse / max(1, n - 2)
         if sxx > 0:
             se_slope = math.sqrt(s2 / sxx)
             se_inter = math.sqrt(s2 * (1.0 / n + (mx ** 2) / sxx))
             see_cp_pct = round((se_slope / cp_w) * 100.0, 2)
-            see_wp_pct = round((se_inter / wp_j) * 100.0, 2)
+            see_wp_pct = round((se_inter / float(wp_j)) * 100.0, 2)
 
     p5s = float(mmp_dict.get("5s") or 0.0)
     p5m = float(mmp_dict.get("5m") or 0.0)
@@ -495,22 +571,24 @@ def compute_cp_see_and_omnipd(
     # OmniPD decay term A (W) for t > TCP_max (1800s): empirical 60m anchor when valid, else Myotype/W' fallback
     omni_a = None
     omni_src = None
-    p60 = float(mmp_dict.get("60m") or 0.0)
-    pred_3600 = float(cp_w) + (float(wp_j) / 3600.0)
-    # Require realistic maximal 60m effort (>= 75% CP) to avoid passive Z2 60m inflating A
-    if (0.75 * float(cp_w)) <= p60 < pred_3600:
-        ln_term = math.log(3600.0 / 1800.0)
-        if ln_term > 0:
-            omni_a = round(max(0.0, (pred_3600 - p60) / ln_term), 1)
-            omni_src = "empirical_60m"
-    if omni_a is None:
-        wp_s = float(wp_j) / float(cp_w)
-        z_term = 0.012 * max(-1.5, min(3.0, float(myotype_z))) if myotype_z is not None else 0.0
-        a_frac = max(0.032, min(0.15, 0.042 + 0.00085 * (wp_s - 45.0) + z_term))
-        omni_a = round(float(cp_w) * a_frac, 1)
-        omni_src = "myotype_wp_fallback"
+    if wp_j and float(wp_j) > 0:
+        p60 = float(mmp_dict.get("60m") or 0.0)
+        pred_3600 = float(cp_w) + (float(wp_j) / 3600.0)
+        # Require realistic maximal 60m effort (>= 75% CP) to avoid passive Z2 60m inflating A
+        if (0.75 * float(cp_w)) <= p60 < pred_3600:
+            ln_term = math.log(3600.0 / 1800.0)
+            if ln_term > 0:
+                omni_a = round(max(0.0, (pred_3600 - p60) / ln_term), 1)
+                omni_src = "empirical_60m"
+        if omni_a is None:
+            wp_s = float(wp_j) / float(cp_w)
+            z_term = 0.012 * max(-1.5, min(3.0, float(myotype_z))) if myotype_z is not None else 0.0
+            a_frac = max(0.032, min(0.15, 0.042 + 0.00085 * (wp_s - 45.0) + z_term))
+            omni_a = round(float(cp_w) * a_frac, 1)
+            omni_src = "myotype_wp_fallback"
 
     return {
+        "cp_model_valid": cp_valid,
         "see_cp_pct": see_cp_pct,
         "see_wp_pct": see_wp_pct,
         "mpr_w": mpr,
@@ -2399,39 +2477,57 @@ def compute_pillar7_and_stage2_readiness(
     severe_sleep_debt = bool(sleep_debt_3d is not None and float(sleep_debt_3d) >= 5.0)
     mod_sleep_stress = bool((sleep_debt_3d is not None and float(sleep_debt_3d) >= 3.0) or len(sleep_flags) >= 2)
 
-    base_st = base_readiness.get("status", "GREEN")
-    if illness_alert or base_st == "RED" or (fatigue_7d is not None and fatigue_7d >= 5) or hrmax_blunted or severe_sleep_debt:
-        flag_4 = "ROT"
+    phys_st = str(base_readiness.get("physiological_status") or base_readiness.get("status") or "GREEN").upper()
+    availability = str(
+        base_readiness.get("availability")
+        or ("BLOCKED" if str(base_readiness.get("status") or "").upper() == "BLOCKED" else "OPEN")
+    ).upper()
+    blocked_today = list(base_readiness.get("blocked_today") or [])
+
+    if illness_alert or phys_st == "RED" or (fatigue_7d is not None and fatigue_7d >= 5) or hrmax_blunted or severe_sleep_debt:
+        phys_flag = "ROT"
         if illness_alert:
-            directive = (
+            phys_directive = (
                 f"Illness / Systemic Stress Early Warning ({len(illness_markers)} objective markers: "
                 f"{', '.join(illness_markers)}): Immediate rest/deload + hydration/CHO; cancel all HIIT."
             )
         elif hrmax_blunted:
-            directive = "Overreaching / HRmax Ceiling Blunted (overrides green RHR): Immediate 3–5d deload + high CHO availability; cancel all HIIT."
+            phys_directive = "Overreaching / HRmax Ceiling Blunted (overrides green RHR): Immediate 3–5d deload + high CHO availability; cancel all HIIT."
         elif severe_sleep_debt:
-            directive = f"Severe 3-Day Sleep Debt ({float(sleep_debt_3d):.1f}h): Prioritize sleep recovery today; cancel HIIT."
+            phys_directive = f"Severe 3-Day Sleep Debt ({float(sleep_debt_3d):.1f}h): Prioritize sleep recovery today; cancel HIIT."
         else:
-            directive = "Overreaching / Red Guardrail: Immediate recovery or 3–5d deload + high CHO availability; cancel all HIIT."
+            phys_directive = "Overreaching / Red Guardrail: Immediate recovery or 3–5d deload + high CHO availability; cancel all HIIT."
     elif k_leg_collapsed or (leg_pain is not None and leg_pain >= 4) or heavy_legs_text or (latest_q_strain is not None and latest_q_strain >= 8.5):
-        flag_4 = "GELB-B"
+        phys_flag = "GELB-B"
         myo_note = " (Fast-Myotype Type-II / intramyofibrillar glycogen lag)" if (myotype_z and myotype_z > 0.5) else ""
         if k_leg_collapsed:
-            directive = (
+            phys_directive = (
                 f"Peripheral Conflict — Eccentric Running Leg-Stiffness Drop (k_leg -{detected_k_leg_drop:.0f}%) "
                 f"Overrides Green RHR/HRV{myo_note}: postpone HIIT 48h; spin easy Z1."
             )
         else:
-            directive = f"Peripheral Conflict — Subjective Legs Override Autonomic HRV{myo_note}: postpone HIIT 24–48h; spin easy Z1."
-    elif base_st == "AMBER" or hrv_below_swc or mod_sleep_stress:
-        flag_4 = "GELB-A"
-        if mod_sleep_stress and not (base_st == "AMBER" or hrv_below_swc):
-            directive = f"Sleep Architecture / Debt Caution ({'; '.join(sleep_flags[:2])}): swap today's HIIT for relaxed Zone 1/2 endurance."
+            phys_directive = f"Peripheral Conflict — Subjective Legs Override Autonomic HRV{myo_note}: postpone HIIT 24–48h; spin easy Z1."
+    elif phys_st == "AMBER" or hrv_below_swc or mod_sleep_stress:
+        phys_flag = "GELB-A"
+        if mod_sleep_stress and not (phys_st == "AMBER" or hrv_below_swc):
+            phys_directive = f"Sleep Architecture / Debt Caution ({'; '.join(sleep_flags[:2])}): swap today's HIIT for relaxed Zone 1/2 endurance."
         else:
-            directive = "Acute Stimulus Stress: swap today's HIIT for relaxed Zone 1/2 endurance; keep macro block intact."
+            phys_directive = "Acute Stimulus Stress: swap today's HIIT for relaxed Zone 1/2 endurance; keep macro block intact."
     else:
-        flag_4 = "GRÜN"
-        directive = "All Systems Clear: execute planned key intervals or progression at full target."
+        phys_flag = "GRÜN"
+        phys_directive = "All Systems Clear: execute planned key intervals or progression at full target."
+
+    # Separate logistical calendar unavailability (`BLOCKED`) from physiological overreaching (`ROT`)
+    if availability == "BLOCKED" and phys_flag != "ROT":
+        flag_4 = "BLOCKED"
+        blk_lbl = blocked_today[0] if blocked_today else "calendar unavailable"
+        directive = (
+            f"Calendar Blocked ({blk_lbl}): Logistical unavailability today (Physiological state: {phys_flag}) "
+            "— NOT overreaching; do NOT prescribe a deload, adapt schedule or optional short mobility/run if feasible."
+        )
+    else:
+        flag_4 = phys_flag
+        directive = phys_directive
 
     # Karvonen HRR anchor
     rhr = (today_row or {}).get("rhr") or base_readiness.get("baseline_rhr") or profile.get("rhr")
@@ -2439,6 +2535,9 @@ def compute_pillar7_and_stage2_readiness(
 
     return {
         "readiness_flag_4stage": flag_4,
+        "physiological_flag_4stage": phys_flag,
+        "availability": availability,
+        "blocked_today": blocked_today,
         "coaching_directive": directive,
         "today_logged": today_row is not None,
         "ln_rmssd_7d": ln_mean_7d,
@@ -2717,7 +2816,7 @@ def audit_missing_inputs_and_questions(
     p3_k = pillar3 or {}
     p4_m = pillar4 or {}
     z_myo = p4_m.get("myotype_z_score")
-    wp_kj = effective_w_prime_kj if effective_w_prime_kj is not None else cp_model.get("w_prime_kj")
+    wp_kj = effective_w_prime_kj if effective_w_prime_kj is not None else (cp_model.get("w_prime_kj") if cp_model.get("valid") else None)
     is_fast_myo = bool(
         (z_myo is not None and float(z_myo) > 0.5)
         or (wp_kj is not None and float(wp_kj) >= 24.0)
@@ -3061,7 +3160,10 @@ def format_seven_pillar_blocks(telemetry: dict[str, Any], include_actions: bool 
                 f"Mader FatMax={fm_str} ({p2.get('mfo_g_min') or '—'}g/min), LT1={p2.get('p_lt1_w') or '—'}W, MLSS={p2.get('p_mlss_w') or '—'}W | "
                 f"CarbMax@90g/h={p2.get('p_carbmax_90_w') or '—'}W"
             )
-        if cp_m.get("cp_w") or telemetry.get("effective_cp_w"):
+        cp_valid = bool(cp_m.get("valid"))
+        disp_cp = cp_m.get("cp_w") if (cp_valid and cp_m.get("cp_w")) else telemetry.get("effective_cp_w")
+        disp_wp = cp_m.get("w_prime_kj") if (cp_valid and cp_m.get("w_prime_kj")) else telemetry.get("effective_w_prime_kj")
+        if disp_cp:
             omni_tag = f" ({p3.get('omni_decay_source')})" if p3.get("omni_decay_source") else ""
             tw_m = p3.get("tau_w_mult")
             tw_src = str(p3.get("tau_w_source") or "population_default")
@@ -3073,9 +3175,13 @@ def format_seven_pillar_blocks(telemetry: dict[str, Any], include_actions: bool 
                 tw_tag = f" [tau_mult={tw_m}x, profile{(' ' + str(tw_d)) if tw_d else ''}{tw_stale}]"
             else:
                 tw_tag = f" [tau_mult={tw_m or 1.0}x, default]"
+            if cp_valid:
+                cp_qual = f"(SEE={p3.get('see_cp_pct') or '—'}%)"
+            else:
+                cp_qual = f"(anchor; 90d fit invalid: {cp_m.get('quality_flag') or 'R²/SEE'})"
             lines.append(
-                f"  [3_kinetics S3] CP={cp_m.get('cp_w') or telemetry.get('effective_cp_w')}W (SEE={p3.get('see_cp_pct') or '—'}%) | "
-                f"W'={cp_m.get('w_prime_kj') or telemetry.get('effective_w_prime_kj') or '—'}kJ | "
+                f"  [3_kinetics S3] CP={disp_cp}W {cp_qual} | "
+                f"W'={disp_wp if disp_wp is not None else '—'}kJ | "
                 f"MPR={p3.get('mpr_w') or '—'}W | OmniPD_A={p3.get('omni_decay_a_w') or '—'}W{omni_tag} | "
                 f"Chorley tau_FC(50%CP)={p3.get('tau_fc_50pct_s') or 22.3}s, tau_SC={p3.get('tau_sc_50pct_s') or 503.5}s{tw_tag}"
             )
@@ -3146,8 +3252,13 @@ def format_seven_pillar_blocks(telemetry: dict[str, Any], include_actions: bool 
             )
         if p6.get("reds_warning"):
             lines.append(f"  [!] RED-S WARNING: {p6['reds_warning']}")
+        s7_flag = p7.get("readiness_flag_4stage")
+        if s7_flag == "BLOCKED" and p7.get("physiological_flag_4stage"):
+            s7_hdr = f"4-Stage=BLOCKED (Physiology={p7.get('physiological_flag_4stage')}, today_logged={p7.get('today_logged')})"
+        else:
+            s7_hdr = f"4-Stage={s7_flag} (today_logged={p7.get('today_logged')})"
         lines.append(
-            f"  [7_readiness_feelings S7] 4-Stage={p7.get('readiness_flag_4stage')} (today_logged={p7.get('today_logged')}) | "
+            f"  [7_readiness_feelings S7] {s7_hdr} | "
             f"lnRMSSD_7d={p7.get('ln_rmssd_7d') or '—'} (CV={p7.get('cv_ln_rmssd_pct') or '—'}%) | "
             f"Q_Strain(sRPE/TSS)={p7.get('q_strain_srpe_tss') or '—'} | Q_RPE:PO={p7.get('q_rpe_po') or '—'} | "
             f"Directive: {p7.get('coaching_directive')}"

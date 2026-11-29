@@ -743,6 +743,17 @@ def build_garmin_workout_payload(
             dto["targetValueTwo"] = round(st["custom_high"] / 1000.0, 3)
         else:
             dto["targetType"] = {"workoutTargetTypeId": 1, "workoutTargetTypeKey": "no.target", "displayOrder": 1}
+        if st.get("cad_low") is not None:
+            c_lo = float(st["cad_low"])
+            c_hi = float(st.get("cad_high") if st.get("cad_high") is not None else c_lo)
+            dto["secondaryTargetType"] = {
+                "workoutTargetTypeId": 3,
+                "workoutTargetTypeKey": "cadence",
+                "displayOrder": 3,
+            }
+            dto["secondaryTargetValueOne"] = c_lo
+            dto["secondaryTargetValueTwo"] = c_hi
+            dto["secondaryTargetValueUnit"] = None
         w_steps.append(dto)
 
     return {

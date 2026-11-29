@@ -696,7 +696,7 @@ class CoachMailUnit(unittest.TestCase):
     def test_durability_censoring_gate_submax_long_rides_vs_verified_all_out(self):
         """Passive Z2 rides >25 kJ/kg must NEVER produce a false 30% durability drop when no all-out effort occurred."""
         today = dt.date(2026, 11, 18)
-        prof = "---\ndepth: pro\nsex: male\nage: 25\n---\n| Metric | Value |\n|---|---|\n| **Biometrie** | 186 cm · 75 kg · 11.5% KFA |\n| **Max HR / Rest HR** | 200 bpm / 48 bpm |\n"
+        prof = "---\ndepth: pro\nsex: male\nage: 25\n---\n| Metric | Value |\n|---|---|\n| **Biometrie** | 180 cm · 75 kg · 11.5% KFA |\n| **Max HR / Rest HR** | 200 bpm / 48 bpm |\n"
         acts = [
             {
                 "id": "fresh-vo2",
@@ -859,6 +859,71 @@ class CoachMailUnit(unittest.TestCase):
             self.assertEqual(len(hh2), 2)
             self.assertIn("DELETE", hh2[0])
             self.assertIn("POST", hh2[1])
+
+    def test_v182_p0_mail_ics_valarm_stack_and_attachment_guard(self):
+        """P0-11: `.ics` parser isolates nested `VALARM`, handles quoted TZID colons & escapes; attachments block traversal/dotfiles/collisions."""
+        import tempfile
+        from email.message import EmailMessage
+
+        ics_tricky = (
+            b"BEGIN:VCALENDAR\r\n"
+            b"VERSION:2.0\r\n"
+            b"BEGIN:VEVENT\r\n"
+            b"UID:ev-valarm-1@example.com\r\n"
+            b'DTSTART;TZID="UTC+01:00":20261126T090000\r\n'
+            b'DTEND;TZID="UTC+01:00":20261126T103000\r\n'
+            b"SUMMARY:Budget\\, Q4\\; Sync\\nLine 2 \\\\ Path\r\n"
+            b"LOCATION:Room A\\, Floor 2\r\n"
+            b"BEGIN:VALARM\r\n"
+            b"ACTION:DISPLAY\r\n"
+            b"SUMMARY:Alarm Reminder Should Not Overwrite\r\n"
+            b"DESCRIPTION:Alarm Noise\r\n"
+            b"TRIGGER:-PT15M\r\n"
+            b"END:VALARM\r\n"
+            b"END:VEVENT\r\n"
+            b"END:VCALENDAR\r\n"
+        )
+        evs = am.parse_ics_events(ics_tricky)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["uid"], "ev-valarm-1@example.com")
+        self.assertEqual(evs[0]["summary"], "Budget, Q4; Sync Line 2 \\ Path")
+        self.assertEqual(evs[0]["dtstart"], "20261126T090000")
+        self.assertEqual(evs[0]["dtend"], "20261126T103000")
+        self.assertEqual(evs[0]["location"], "Room A, Floor 2")
+
+        # Filename sanitizer edge cases
+        self.assertEqual(am.sanitize_attachment_filename("../../etc/passwd"), "passwd")
+        self.assertEqual(am.sanitize_attachment_filename(".."), "attachment")
+        self.assertEqual(am.sanitize_attachment_filename("."), "attachment")
+        self.assertEqual(am.sanitize_attachment_filename(".bashrc"), "bashrc")
+        self.assertEqual(am.sanitize_attachment_filename("   ...   "), "attachment")
+        self.assertEqual(am.sanitize_attachment_filename("Rechnung 2026.pdf"), "Rechnung 2026.pdf")
+
+        # Multipart attachment extraction: traversal, dotfile, and duplicate filename collision
+        msg = EmailMessage()
+        msg["Subject"] = "Invoices"
+        msg["From"] = "billing@example.com"
+        msg.set_content("See attached files.")
+        msg.add_attachment(b"PDF-TRAVERSAL", maintype="application", subtype="pdf", filename="../../evil.pdf")
+        msg.add_attachment(b"DOTFILE-DATA", maintype="application", subtype="octet-stream", filename=".hidden")
+        msg.add_attachment(b"INVOICE-FIRST", maintype="application", subtype="pdf", filename="invoice.pdf")
+        msg.add_attachment(b"INVOICE-SECOND", maintype="application", subtype="pdf", filename="invoice.pdf")
+
+        with tempfile.TemporaryDirectory() as td:
+            from pathlib import Path
+            save_dir = Path(td) / "saved"
+            save_dir.mkdir(parents=True, exist_ok=True)
+            _body, atts = am.extract_body_and_attachments(msg, save_dir=save_dir)
+            self.assertEqual(len(atts), 4)
+            saved_paths = [a["saved_to"] for a in atts]
+            for sp in saved_paths:
+                self.assertEqual(os.path.dirname(os.path.realpath(sp)), os.path.realpath(str(save_dir)))
+            self.assertFalse(os.path.exists(os.path.join(td, "evil.pdf")))
+            saved_names = sorted(os.path.basename(p) for p in saved_paths)
+            self.assertEqual(saved_names, ["evil.pdf", "hidden", "invoice.pdf", "invoice_2.pdf"])
+            with open(save_dir / "invoice.pdf", "rb") as fh1, open(save_dir / "invoice_2.pdf", "rb") as fh2:
+                self.assertEqual(fh1.read(), b"INVOICE-FIRST")
+                self.assertEqual(fh2.read(), b"INVOICE-SECOND")
 
 
 if __name__ == "__main__":

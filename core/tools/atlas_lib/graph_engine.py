@@ -131,6 +131,29 @@ def expand_umlaut_tokens(text):
     return " ".join(extras)
 
 
+def strip_yaml_comment(val):
+    """Strip an unquoted YAML `# ...` comment (only at start or after whitespace outside quotes)."""
+    s = str(val or "")
+    in_quote = None
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_quote:
+            if ch == "\\" and in_quote == '"' and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "#" and (i == 0 or s[i - 1].isspace()):
+                return s[:i].rstrip()
+        i += 1
+    return s.strip()
+
+
 def parse_frontmatter(text):
     """Small YAML subset compatible with atlas_hook.frontmatter()."""
     if not text.startswith("---"):
@@ -144,7 +167,7 @@ def parse_frontmatter(text):
             continue
         m = re.match(r"^([A-Za-z_][\w-]*)\s*:\s*(.*)$", line)
         if m and not line.startswith((" ", "\t", "-")):
-            key, val = m.group(1).lower(), re.sub(r"\s+#.*$", "", m.group(2)).strip()
+            key, val = m.group(1).lower(), strip_yaml_comment(m.group(2)).strip()
             if val.startswith("[") and val.endswith("]"):
                 out[key] = [v.strip().strip("\"'") for v in val[1:-1].split(",") if v.strip()]
             else:
@@ -154,7 +177,7 @@ def parse_frontmatter(text):
         if m and key is not None:
             if not isinstance(out.get(key), list):
                 out[key] = [out[key]] if out.get(key) else []
-            out[key].append(m.group(1).strip().strip("\"'"))
+            out[key].append(strip_yaml_comment(m.group(1)).strip().strip("\"'"))
     return out
 
 
@@ -717,19 +740,45 @@ def _init_schema(conn):
     conn.execute("INSERT OR REPLACE INTO meta(key, val) VALUES ('has_trigram', ?)", ("1" if has_trigram else "0",))
 
 
+def _is_sqlite_lock_error(exc):
+    msg = str(exc or "").lower()
+    return isinstance(exc, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
+
+
+def _is_sqlite_corrupt_error(exc):
+    if _is_sqlite_lock_error(exc):
+        return False
+    msg = str(exc or "").lower()
+    return isinstance(exc, sqlite3.DatabaseError) and any(
+        tok in msg
+        for tok in (
+            "malformed",
+            "not a database",
+            "corrupt",
+            "disk image",
+            "file is encrypted",
+            "no such table",
+            "no such column",
+        )
+    )
+
+
 def open_graph_db(brain, db_path=None):
-    """Open `index.sqlite`, automatically recreating it if corrupt or schema version changed."""
+    """Open `index.sqlite`, recreating it ONLY on genuine corruption/schema mismatch — never on lock contention."""
     path = db_path or default_db_path(brain)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    for attempt in range(2):
+    recreated = False
+    for attempt in range(4):
         conn = None
         try:
             conn = sqlite3.connect(path, timeout=5.0)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000")
             try:
                 conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.DatabaseError:
-                pass
+            except sqlite3.DatabaseError as wal_exc:
+                if not _is_sqlite_lock_error(wal_exc):
+                    raise
             conn.execute("PRAGMA synchronous=NORMAL")
             row = conn.execute(
                 "SELECT val FROM meta WHERE key='schema_version'"
@@ -742,20 +791,27 @@ def open_graph_db(brain, db_path=None):
             elif row["val"] != SCHEMA_VERSION:
                 conn.close()
                 _remove_db_files(path)
+                recreated = True
                 continue
             else:
                 # Lightweight sanity check on pages & pages_fts
                 conn.execute("SELECT count(*) FROM pages").fetchone()
                 conn.execute("SELECT count(*) FROM pages_fts").fetchone()
             return conn
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
-            if attempt == 0:
+            if _is_sqlite_lock_error(exc):
+                if attempt < 3:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise
+            if not recreated and _is_sqlite_corrupt_error(exc):
                 _remove_db_files(path)
+                recreated = True
                 continue
             raise
     conn = sqlite3.connect(":memory:")
@@ -810,7 +866,8 @@ def sync_index(brain, budget=None, db_path=None):
                     continue
                 disk[rel] = (full, round(st.st_mtime, 6), st.st_size)
 
-    for attempt in range(2):
+    recreated = False
+    for attempt in range(4):
         conn = None
         try:
             conn = open_graph_db(brain, path)
@@ -921,14 +978,20 @@ def sync_index(brain, budget=None, db_path=None):
                 e.pop("_all_aliases", None)
             conn.close()
             return files
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
-            if attempt == 0:
+            if _is_sqlite_lock_error(exc):
+                if attempt < 3:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                break
+            if not recreated and _is_sqlite_corrupt_error(exc):
                 _remove_db_files(path)
+                recreated = True
                 continue
             break
 
@@ -980,7 +1043,7 @@ def query_term_matches(conn, term, has_trigram=True, exact_word=False):
             continue
         try:
             rows = conn.execute(
-                "SELECT rel, bm25(pages_fts, 10.0, 6.0, 8.0, 5.0, 1.0) AS rank FROM pages_fts WHERE pages_fts MATCH ? LIMIT 60",
+                "SELECT rel, bm25(pages_fts, 0.0, 10.0, 6.0, 8.0, 5.0, 1.0) AS rank FROM pages_fts WHERE pages_fts MATCH ? LIMIT 60",
                 (q,),
             ).fetchall()
             for r in rows:
@@ -999,7 +1062,7 @@ def query_term_matches(conn, term, has_trigram=True, exact_word=False):
                 tri_q = '"' + v.replace('"', '""') + '"'
                 try:
                     rows = conn.execute(
-                        "SELECT rel, bm25(pages_trigram, 8.0, 5.0, 1.0) AS rank FROM pages_trigram WHERE pages_trigram MATCH ? LIMIT 40",
+                        "SELECT rel, bm25(pages_trigram, 0.0, 8.0, 5.0, 1.0) AS rank FROM pages_trigram WHERE pages_trigram MATCH ? LIMIT 40",
                         (tri_q,),
                     ).fetchall()
                     for r in rows:
@@ -1770,6 +1833,98 @@ def compile_wikilinks_in_text(brain, src_rel, text, known_md, rel_lower, by_stem
     return new_text, compiled, list(reversed(unresolved)), list(reversed(ambiguous))
 
 
+def normalize_frontmatter_tags(text, syn_to_tag):
+    """Normalize YAML frontmatter `tags:` synonyms strictly inside the `tags:` field and deduplicate."""
+    if not syn_to_tag or not text or not text.startswith("---"):
+        return text, []
+    end_fm = text.find("\n---", 3)
+    if end_fm <= 0:
+        return text, []
+    head, body = text[:end_fm], text[end_fm:]
+    lines = head.splitlines(keepends=True)
+    out_lines = []
+    changes = []
+    in_tags = False
+    seen_block = set()
+
+    for ln in lines:
+        nl = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "")
+        core = ln[:-len(nl)] if nl else ln
+        m_key = re.match(r"^([A-Za-z_][\w-]*)(\s*:\s*)(.*)$", core)
+        if m_key and not core.startswith((" ", "\t", "-")):
+            k_name, k_sep, raw_rhs = m_key.group(1), m_key.group(2), m_key.group(3)
+            if k_name.lower() == "tags":
+                val_part = strip_yaml_comment(raw_rhs).strip()
+                comment_suffix = ""
+                if len(val_part) < len(raw_rhs.strip()):
+                    idx_c = raw_rhs.find("#", len(val_part))
+                    if idx_c >= 0:
+                        comment_suffix = " " + raw_rhs[idx_c:].strip()
+                if val_part.startswith("[") and val_part.endswith("]"):
+                    raw_items = [v.strip() for v in val_part[1:-1].split(",") if v.strip()]
+                    new_items = []
+                    seen_in = set()
+                    changed_line = False
+                    for item in raw_items:
+                        clean_it = item.strip("\"'")
+                        canon = syn_to_tag.get(clean_it.lower())
+                        eff = canon if canon else clean_it
+                        if canon and canon != clean_it:
+                            changes.append((clean_it, canon))
+                            changed_line = True
+                        if eff.lower() in seen_in:
+                            changed_line = True
+                            continue
+                        seen_in.add(eff.lower())
+                        new_items.append(eff)
+                    if changed_line:
+                        out_lines.append(f"{k_name}{k_sep}[{', '.join(new_items)}]{comment_suffix}{nl}")
+                    else:
+                        out_lines.append(ln)
+                    in_tags = False
+                elif not val_part:
+                    in_tags = True
+                    seen_block = set()
+                    out_lines.append(ln)
+                else:
+                    clean_it = val_part.strip("\"'")
+                    canon = syn_to_tag.get(clean_it.lower())
+                    if canon and canon != clean_it:
+                        changes.append((clean_it, canon))
+                        out_lines.append(f"{k_name}{k_sep}{canon}{comment_suffix}{nl}")
+                    else:
+                        out_lines.append(ln)
+                    in_tags = False
+                continue
+            in_tags = False
+            out_lines.append(ln)
+            continue
+
+        if in_tags:
+            m_item = re.match(r"^(\s*-\s+)(.+)$", core)
+            if m_item:
+                prefix, item_raw = m_item.group(1), m_item.group(2)
+                val_part = strip_yaml_comment(item_raw).strip()
+                clean_it = val_part.strip("\"'")
+                canon = syn_to_tag.get(clean_it.lower())
+                eff = canon if canon else clean_it
+                if canon and canon != clean_it:
+                    changes.append((clean_it, canon))
+                if eff.lower() in seen_block:
+                    continue
+                seen_block.add(eff.lower())
+                if canon and canon != clean_it:
+                    out_lines.append(f"{prefix}{eff}{nl}")
+                else:
+                    out_lines.append(ln)
+                continue
+            if core.strip() and not core.lstrip().startswith("#"):
+                in_tags = False
+        out_lines.append(ln)
+
+    return "".join(out_lines) + body, changes
+
+
 def auto_heal_pages(brain, dirty_rels, tag_vocab_map=None, db_path=None):
     """Zero-token background integrity pass for newly created/modified `.md` pages (`Stop` hook).
 
@@ -1831,25 +1986,7 @@ def auto_heal_pages(brain, dirty_rels, tag_vocab_map=None, db_path=None):
             )
 
         if syn_to_tag and new_text.startswith("---"):
-            end_fm = new_text.find("\n---", 3)
-            if end_fm > 0:
-                head, body = new_text[:end_fm], new_text[end_fm:]
-                fm = parse_frontmatter(new_text)
-                for raw_t in as_list(fm.get("tags")):
-                    tl = str(raw_t).strip().lower()
-                    canon_t = syn_to_tag.get(tl)
-                    if canon_t:
-                        head = re.sub(
-                            r"(?m)^(tags:.*?)(?<![\w-])" + re.escape(str(raw_t).strip()) + r"(?![\w-])",
-                            lambda m, ct=canon_t: m.group(1) + ct,
-                            head,
-                        )
-                        head = re.sub(
-                            r"(?m)^(\s*-\s+)" + re.escape(str(raw_t).strip()) + r"\s*$",
-                            lambda m, ct=canon_t: m.group(1) + ct,
-                            head,
-                        )
-                new_text = head + body
+            new_text, _tag_changes = normalize_frontmatter_tags(new_text, syn_to_tag)
 
         if lex_rx and new_text.startswith("---") and not is_folder_hub(rel) and rel not in ("ROUTER.md", "INDEX.md", "settings.md", "tags.md", "glossary.md"):
             masked_p = mask_prose_for_mentions(new_text, mask_inline_code=True)

@@ -110,7 +110,7 @@ to file what was learned (always after a learning signal, otherwise throttled).
 | `/atlas-update` | agent changes, core updates, self-healing |
 | `/atlas-adopt-repo` | (developer module) bring a repository under Atlas |
 
-The engine: `python -I brain/_atlas/tools/atlas.py <init|wire|unwire|routes|projects|index|find|where|graph|context|link|conflicts|probe|check|deadlines|calendar|cal|todo|coach|mail|inventory|move|verify|undo|mark|adopt|code-sync|core-diff|core-apply|state>`.
+The engine: `python -I brain/_atlas/tools/atlas.py <init|wire|unwire|routes|projects|index|find|where|graph|context|link|conflicts|probe|check|deadlines|calendar|cal|todo|coach|mail|ext|run|inventory|move|verify|undo|mark|adopt|code-sync|core-diff|core-apply|core-accept|state>`.
 
 ## Updates and development
 
@@ -135,7 +135,7 @@ test suite (`python -I tests/run.py`) and a separate test Atlas (`python -I dev/
 
 ## Status
 
-Version 1.8.1. Built from a setup in daily professional use, generalised for every part of life. Chat-first by design
+Version 1.8.2. Built from a setup in daily professional use, generalised for every part of life. Chat-first by design
 (native Markdown calendar & to-do hub with optional Google Calendar + Apple iCloud / CalDAV sync; zero local HTML
-dashboards). The Antigravity and Claude Code wiring follows the official docs as of 2026-11-25; open checks are listed
+dashboards). The Antigravity and Claude Code wiring follows the official docs as of 2026-11-29; open checks are listed
 in [`core/adapters.md`](core/adapters.md).

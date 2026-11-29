@@ -36,7 +36,7 @@ from . import gcal_provider
 SYNC_CONFIG_REL = "calendar/sync.yaml"
 SYNC_DB_FILENAME = "cal_sync.sqlite"
 
-SYNC_ID_RX = re.compile(r"\s*<!--\s*g:([A-Za-z0-9_-]{4,24})\s*-->\s*$")
+SYNC_ID_RX = re.compile(r"\s*<!--\s*g:([A-Za-z0-9_-]{4,24})\s*-->\s*")
 LOCAL_FLAG_RX = re.compile(r"(?:^|\s)#local(?=\s|$)", re.I)
 FORCE_SYNC_FLAG_RX = re.compile(r"(?:^|\s)#sync(?=\s|$)", re.I)
 LAYER_TAG_RX = re.compile(r"(?:^|\s)@([a-zA-Z0-9_-]{2,24})(?=\s|$)")
@@ -747,12 +747,17 @@ def get_sync_ui_summary(brain: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def strip_sync_comment(text: str) -> tuple[str, str]:
-    """Strip trailing `<!-- g:<uid> -->` comment; returns `(clean_text, uid_or_empty)`."""
+    """Strip all `<!-- g:<uid> -->` comments anywhere in line; returns `(clean_text, first_uid_or_empty)`."""
     s = str(text or "")
-    m = SYNC_ID_RX.search(s)
-    if not m:
+    matches = list(SYNC_ID_RX.finditer(s))
+    if not matches:
         return s, ""
-    return s[:m.start()].rstrip(), m.group(1)
+    uid = matches[0].group(1)
+    lead_len = len(s) - len(s.lstrip(" \t"))
+    lead = s[:lead_len]
+    body = SYNC_ID_RX.sub(" ", s[lead_len:])
+    body = re.sub(r"[ \t]{2,}", " ", body).strip()
+    return (f"{lead}{body}" if body else lead.rstrip()), uid
 
 
 def _new_atlas_uid() -> str:
@@ -760,7 +765,12 @@ def _new_atlas_uid() -> str:
 
 
 def _due_uid(rel: str, raw_line: str) -> str:
-    norm = re.sub(r"\s+", " ", raw_line.strip().lower())
+    """Stable UID for decentralized `due:` items, invariant across `[ ]`/`[x]`/`[-]` and `#local`/`#sync`."""
+    s = strip_sync_comment(raw_line)[0].strip()
+    s = re.sub(r"^\[[ xX-]\]\s*", "", s)
+    s = LOCAL_FLAG_RX.sub(" ", s)
+    s = FORCE_SYNC_FLAG_RX.sub(" ", s)
+    norm = re.sub(r"\s+", " ", s.strip().lower())
     h = hashlib.sha1(f"{rel}|{norm}".encode("utf-8")).hexdigest()[:7]
     return f"d{h}"
 
@@ -801,6 +811,8 @@ def parse_atlas_timeline_line(raw: str, rel: str, line_no: int = 0, today: dt.da
         rest = km.group(3).strip()
     elif re.search(r"\b(geburtstag|birthday)\b", rest, re.I):
         kind = "birthday"
+    elif re.search(r"\b(jahrestag|anniversary|hochzeitstag)\b", rest, re.I):
+        kind, subkind = "birthday", "anniversary"
     elif d2_str and re.search(r"\b(urlaub|dienstreise|trainingslager|reise|blocked|vacation)\b", rest, re.I):
         kind = "blocked"
 
@@ -924,6 +936,8 @@ def format_atlas_for_gcal(
     timezone: str = "UTC",
     existing_description: str = "",
     existing_color_id: str = "",
+    is_update: bool = False,
+    is_instance: bool = False,
 ) -> dict[str, Any]:
     """Smart-Formatter: convert an Atlas item into a clean Google Calendar Event resource."""
     what = str(item.get("what") or "").strip()
@@ -1042,16 +1056,28 @@ def format_atlas_for_gcal(
         sh, sm = map(int, t_start.split(":"))
         start_dt = dt.datetime(sd.year, sd.month, sd.day, sh, sm).astimezone()
         end_dt = start_dt + dt.timedelta(minutes=dur_min)
-        body["start"] = {"dateTime": gcal_provider.to_rfc3339(start_dt), "timeZone": timezone}
-        body["end"] = {"dateTime": gcal_provider.to_rfc3339(end_dt), "timeZone": timezone}
+        s_obj: dict[str, Any] = {"dateTime": gcal_provider.to_rfc3339(start_dt), "timeZone": timezone}
+        e_obj: dict[str, Any] = {"dateTime": gcal_provider.to_rfc3339(end_dt), "timeZone": timezone}
+        if is_update:
+            s_obj["date"] = None
+            e_obj["date"] = None
+        body["start"] = s_obj
+        body["end"] = e_obj
         body["transparency"] = "opaque"
     else:
         ed_excl = dt.date.fromisoformat(end_iso) + dt.timedelta(days=1)
-        body["start"] = {"date": start_iso}
-        body["end"] = {"date": ed_excl.isoformat()}
+        s_obj = {"date": start_iso}
+        e_obj = {"date": ed_excl.isoformat()}
+        if is_update:
+            s_obj["dateTime"] = None
+            s_obj["timeZone"] = None
+            e_obj["dateTime"] = None
+            e_obj["timeZone"] = None
+        body["start"] = s_obj
+        body["end"] = e_obj
         # Only `[blocked]` all-day events block FreeBusy; tasks/deadlines/goals stay transparent
         body["transparency"] = "opaque" if kind == "blocked" else "transparent"
-        if kind == "birthday":
+        if kind == "birthday" and not is_instance and not is_update:
             body["recurrence"] = ["RRULE:FREQ=YEARLY"]
 
     return body
@@ -2380,6 +2406,8 @@ def run_sync(
                             l_item, uid, timezone=tz,
                             existing_description=str(prev_meta.get("description") or ""),
                             existing_color_id=str(prev_meta.get("color_id") or ""),
+                            is_update=True,
+                            is_instance=bool(link.get("recurring_event_id")),
                         )
                         cur_raw_sum = str(prev_meta.get("raw_summary") or "")
                         cur_col = str(prev_meta.get("color_id") or "")
@@ -2392,6 +2420,8 @@ def run_sync(
                             l_item, uid, timezone=tz,
                             existing_description=str(prev_meta.get("description") or ""),
                             existing_color_id=str(prev_meta.get("color_id") or ""),
+                            is_update=True,
+                            is_instance=bool(link.get("recurring_event_id")),
                         )
                         report["pushed_updated"] += 1
                         tag_p = "[reformat~]" if (needs_reformat and not atlas_changed) else "[push~]"
@@ -2506,6 +2536,8 @@ def run_sync(
                                     merged_item, uid, timezone=tz,
                                     existing_description=str((r_ev.get("meta") or {}).get("description") or ""),
                                     existing_color_id=str((r_ev.get("meta") or {}).get("color_id") or ""),
+                                    is_update=True,
+                                    is_instance=bool(link.get("recurring_event_id")),
                                 )
                                 try:
                                     updated_ev = prov.upsert_event(
@@ -2645,7 +2677,8 @@ def run_sync(
                         uid = ev["atlas_uid"] or _new_atlas_uid()
                         consumed_remote_keys.add(rkey)
                         matched_local_lines.add(l_item["line"])
-                        new_ln = f"{l_item['raw'].rstrip()} <!-- g:{uid} -->"
+                        base_raw_ln, _ = strip_sync_comment(l_item["raw"])
+                        new_ln = f"{base_raw_ln.rstrip()} <!-- g:{uid} -->"
                         md_replacements[l_item["line"]] = new_ln
                         report["auto_linked"] += 1
                         report["actions"].append(f"[dedup-link {sim:.2f}] {rel}: '{l_item['what']}' <-> Google '{ev['title']}'")
@@ -2780,7 +2813,8 @@ def run_sync(
                             try:
                                 created = prov.upsert_event(target_aid, target_cid, ev_body)
                                 pe = parse_gcal_event(created)
-                                new_ln = f"{l_item['raw'].rstrip()} <!-- g:{uid} -->"
+                                base_raw_ln, _ = strip_sync_comment(l_item["raw"])
+                                new_ln = f"{base_raw_ln.rstrip()} <!-- g:{uid} -->"
                                 md_replacements[l_item["line"]] = new_ln
                                 a_snap = _canonical_atlas_snapshot(l_item)
                                 g_snap = _canonical_gcal_snapshot(pe)
@@ -2822,18 +2856,86 @@ def run_sync(
                 and default_ly
                 and (cfg.get("routing") or {}).get("sync_decentralized_due", True)
             ):
+                # Collect active local items across brain/calendar/*.md for cross-deduplication against `due:`
+                all_local_cal_items: list[dict[str, Any]] = []
+                cal_dir_c = os.path.join(brain, "calendar")
+                if os.path.isdir(cal_dir_c):
+                    for fn_c in sorted(os.listdir(cal_dir_c)):
+                        if not fn_c.lower().endswith(".md"):
+                            continue
+                        _c_lines, c_items = parse_calendar_md_items(brain, f"calendar/{fn_c}", today=today)
+                        all_local_cal_items.extend(it for it in c_items if it["status"] != "skipped")
+
+                existing_due_rows = [
+                    dict(r) for r in conn.execute(
+                        "SELECT * FROM event_links WHERE layer_file NOT LIKE 'calendar/%' AND status='active'"
+                    ).fetchall()
+                ]
+                due_links_by_uid = {str(r["atlas_uid"]): r for r in existing_due_rows}
+                claimed_due_uids: set[str] = set()
+                queued_delete_uids: set[str] = set()
+
                 due_items = _collect_decentralized_due_items(brain, today)
                 for di in due_items:
-                    if not _should_sync_item(di, cfg):
-                        continue
                     if not _in_window(di["start"], di["end"], today, past_days, single_days):
                         continue
+
                     uid = di["sync_id"]
-                    row = conn.execute("SELECT * FROM event_links WHERE atlas_uid=?", (uid,)).fetchone()
+                    row: Any = due_links_by_uid.get(uid)
+                    if row is None:
+                        # Fallback match: same file + high title similarity (handles legacy UIDs, status edits, date moves)
+                        best_fb: tuple[float, int, dict[str, Any]] | None = None
+                        for cand_r in existing_due_rows:
+                            c_uid = str(cand_r["atlas_uid"])
+                            if c_uid in claimed_due_uids or c_uid in queued_delete_uids:
+                                continue
+                            if str(cand_r["layer_file"]) != di["rel"]:
+                                continue
+                            c_snap = json.loads(cand_r["last_atlas_snapshot"] or "{}")
+                            sim_fb = title_similarity(di["what"], str(c_snap.get("title") or ""))
+                            if sim_fb >= 0.85:
+                                same_date = 1 if str(cand_r["date_start"]) == di["start"] else 0
+                                if best_fb is None or (sim_fb, same_date) > (best_fb[0], best_fb[1]):
+                                    best_fb = (sim_fb, same_date, cand_r)
+                        if best_fb is not None:
+                            row = best_fb[2]
+                            uid = str(row["atlas_uid"])
+                    if row is None:
+                        row = conn.execute("SELECT * FROM event_links WHERE atlas_uid=?", (uid,)).fetchone()
+
+                    # Cross-dedup: skip pushing `due:` if an active `brain/calendar/*.md` entry already covers it
+                    cal_dup = any(
+                        loc["start"] == di["start"]
+                        and loc["end"] == di["end"]
+                        and title_similarity(di["what"], loc["what"]) >= 0.65
+                        for loc in all_local_cal_items
+                    )
+                    if cal_dup:
+                        report["actions"].append(f"[skip due-dup] {di['rel']}: {di['start']} {di['what']} (already in calendar/)")
+                        continue
+
+                    if not _should_sync_item(di, cfg):
+                        if di["is_local"] and row and row["status"] == "active" and uid not in queued_delete_uids:
+                            claimed_due_uids.add(uid)
+                            queued_delete_uids.add(uid)
+                            pending_remote_deletes.append({
+                                "atlas_uid": uid,
+                                "layer_file": di["rel"],
+                                "account_id": row["account_id"],
+                                "calendar_id": row["calendar_id"],
+                                "gcal_event_id": row["gcal_event_id"],
+                                "date": di["start"],
+                                "title": _canonical_atlas_snapshot(di)["title"],
+                                "organizer_self": True,
+                                "reason": "marked_local",
+                            })
+                        continue
+
+                    claimed_due_uids.add(uid)
                     a_snap = _canonical_atlas_snapshot(di)
                     a_hash = _hash_snapshot(a_snap)
                     target_aid, target_cid = _resolve_target_calendar(di, default_ly, layers)
-                    if row is None:
+                    if row is None or row["status"] != "active":
                         if di["status"] == "skipped":
                             continue
                         ev_body = format_atlas_for_gcal(di, uid, timezone=tz)
@@ -2861,8 +2963,9 @@ def run_sync(
                                 )
                             except gcal_provider.CalendarProviderError as exc:
                                 report["warnings"].append(f"push due {di['rel']}: {exc}")
-                    elif row["status"] == "active" and row["last_atlas_hash"] != a_hash:
-                        if di["status"] == "skipped":
+                    elif di["status"] == "skipped":
+                        if uid not in queued_delete_uids:
+                            queued_delete_uids.add(uid)
                             pending_remote_deletes.append({
                                 "atlas_uid": uid,
                                 "layer_file": di["rel"],
@@ -2874,27 +2977,54 @@ def run_sync(
                                 "organizer_self": True,
                                 "reason": "due_skipped",
                             })
-                        else:
-                            ev_body = format_atlas_for_gcal(di, uid, timezone=tz)
-                            report["pushed_updated"] += 1
-                            report["actions"].append(f"[push~ due:] {di['rel']}: {di['start']} {ev_body['summary']}")
-                            if execute:
-                                try:
-                                    updated = prov.upsert_event(
-                                        row["account_id"], row["calendar_id"], ev_body, event_id=row["gcal_event_id"]
-                                    )
-                                    pe = parse_gcal_event(updated)
-                                    g_snap = _canonical_gcal_snapshot(pe)
-                                    conn.execute(
-                                        "UPDATE event_links SET etag=?, date_start=?, date_end=?, last_atlas_hash=?, last_gcal_hash=?, last_atlas_snapshot=?, last_gcal_snapshot=?, updated_at=? WHERE atlas_uid=?",
-                                        (
-                                            pe["etag"], di["start"], di["end"], a_hash, _hash_snapshot(g_snap),
-                                            json.dumps(a_snap, ensure_ascii=False), json.dumps(g_snap, ensure_ascii=False),
-                                            time.time(), uid,
-                                        ),
-                                    )
-                                except gcal_provider.CalendarProviderError as exc:
-                                    report["warnings"].append(f"push update due {di['rel']}: {exc}")
+                    elif row["last_atlas_hash"] != a_hash:
+                        prev_due_meta = json.loads(row["meta_json"] or "{}")
+                        ev_body = format_atlas_for_gcal(
+                            di, uid, timezone=tz,
+                            existing_description=str(prev_due_meta.get("description") or ""),
+                            existing_color_id=str(prev_due_meta.get("color_id") or ""),
+                            is_update=True,
+                        )
+                        report["pushed_updated"] += 1
+                        report["actions"].append(f"[push~ due:] {di['rel']}: {di['start']} {ev_body['summary']}")
+                        if execute:
+                            try:
+                                updated = prov.upsert_event(
+                                    row["account_id"], row["calendar_id"], ev_body, event_id=row["gcal_event_id"]
+                                )
+                                pe = parse_gcal_event(updated)
+                                g_snap = _canonical_gcal_snapshot(pe)
+                                conn.execute(
+                                    "UPDATE event_links SET etag=?, date_start=?, date_end=?, last_atlas_hash=?, last_gcal_hash=?, last_atlas_snapshot=?, last_gcal_snapshot=?, meta_json=?, updated_at=? WHERE atlas_uid=?",
+                                    (
+                                        pe["etag"], di["start"], di["end"], a_hash, _hash_snapshot(g_snap),
+                                        json.dumps(a_snap, ensure_ascii=False), json.dumps(g_snap, ensure_ascii=False),
+                                        json.dumps(pe["meta"], ensure_ascii=False), time.time(), uid,
+                                    ),
+                                )
+                            except gcal_provider.CalendarProviderError as exc:
+                                report["warnings"].append(f"push update due {di['rel']}: {exc}")
+
+                # Orphan reconciliation: remote delete any active decentralized `due:` link removed from Markdown
+                for r in existing_due_rows:
+                    r_uid = str(r["atlas_uid"])
+                    if r_uid in claimed_due_uids or r_uid in queued_delete_uids:
+                        continue
+                    if not _in_window(r["date_start"], r["date_end"], today, past_days, single_days):
+                        continue
+                    queued_delete_uids.add(r_uid)
+                    snap_old = json.loads(r["last_atlas_snapshot"] or "{}")
+                    pending_remote_deletes.append({
+                        "atlas_uid": r_uid,
+                        "layer_file": str(r["layer_file"]),
+                        "account_id": str(r["account_id"]),
+                        "calendar_id": str(r["calendar_id"]),
+                        "gcal_event_id": str(r["gcal_event_id"]),
+                        "date": str(r["date_start"]),
+                        "title": str(snap_old.get("title") or r_uid),
+                        "organizer_self": True,
+                        "reason": "due_removed",
+                    })
 
             # ---------------------------------------------------------------
             # PASS D: Bulk-Delete Circuit Breaker & Remote Deletions
@@ -3022,8 +3152,66 @@ def resolve_conflict(
                 uid = c["atlas_uid"] or _new_atlas_uid()
                 line_no = int(a_obj.get("line") or 0)
                 raw_ln = str(a_obj.get("raw") or "")
-                if line_no and raw_ln:
-                    _apply_markdown_edits(brain, rel, {line_no: f"{raw_ln.rstrip()} <!-- g:{uid} -->"}, [])
+                full_md = os.path.join(brain, *rel.split("/"))
+                if not os.path.isfile(full_md):
+                    return {"ok": False, "error": f"Calendar file '{rel}' not found."}
+                with open(full_md, encoding="utf-8", errors="replace") as fh:
+                    cur_lines = fh.read().splitlines()
+
+                target_idx: int | None = None
+                if raw_ln:
+                    raw_norm = strip_sync_comment(raw_ln)[0].rstrip()
+                    exact_hits = [
+                        idx for idx, ln in enumerate(cur_lines)
+                        if ln.rstrip() == raw_ln.rstrip() or strip_sync_comment(ln)[0].rstrip() == raw_norm
+                    ]
+                    if exact_hits:
+                        if line_no > 0:
+                            target_idx = min(exact_hits, key=lambda idx: abs((idx + 1) - line_no))
+                        else:
+                            target_idx = exact_hits[0]
+
+                if target_idx is None:
+                    title_q = str(a_obj.get("title") or "").strip()
+                    date_q = str(c.get("date_iso") or a_obj.get("start") or "").strip()
+                    cand_indices: list[int] = []
+                    for idx, ln in enumerate(cur_lines):
+                        p = parse_atlas_timeline_line(ln, rel, line_no=idx + 1)
+                        if not p:
+                            continue
+                        if date_q and p["start"] != date_q:
+                            continue
+                        if title_q and title_similarity(p["what"], title_q) >= 0.75:
+                            cand_indices.append(idx)
+                    if cand_indices:
+                        if line_no > 0:
+                            target_idx = min(cand_indices, key=lambda idx: abs((idx + 1) - line_no))
+                        else:
+                            target_idx = cand_indices[0]
+                    elif title_q:
+                        date_cands = [
+                            (idx, cal_engine._norm_todo_compare(rest_txt))
+                            for idx, _box, rest_txt in cal_engine.find_checkbox_lines(cur_lines)
+                            if (not date_q or date_q in cur_lines[idx])
+                        ]
+                        m_idx = cal_engine._match_line_index(
+                            date_cands,
+                            line_no=line_no or None,
+                            want_norm=cal_engine._norm_todo_compare(title_q),
+                        )
+                        if m_idx is not None:
+                            target_idx = m_idx
+
+                if target_idx is None:
+                    return {
+                        "ok": False,
+                        "error": f"Conflict target line not found in {rel}; file changed since conflict was recorded.",
+                    }
+
+                base_ln, existing_uid = strip_sync_comment(cur_lines[target_idx])
+                if existing_uid and not c["atlas_uid"]:
+                    uid = existing_uid
+                _apply_markdown_edits(brain, rel, {target_idx + 1: f"{base_ln.rstrip()} <!-- g:{uid} -->"}, [])
                 a_snap = {k: v for k, v in a_obj.items() if k not in ("line", "raw")}
                 g_snap = {k: v for k, v in g_obj.items() if k != "gcal_event_id"}
                 conn.execute(
@@ -3052,7 +3240,18 @@ def resolve_conflict(
                 _lines, items = parse_calendar_md_items(brain, rel)
                 l_item = next((i for i in items if i["sync_id"] == uid), None)
                 if eff_act == "use-atlas" and l_item:
-                    ev_body = format_atlas_for_gcal(l_item, uid, timezone=tz)
+                    link_row = conn.execute(
+                        "SELECT recurring_event_id, meta_json FROM event_links WHERE atlas_uid=?",
+                        (uid,),
+                    ).fetchone()
+                    link_meta = json.loads((link_row["meta_json"] if link_row else "") or "{}")
+                    ev_body = format_atlas_for_gcal(
+                        l_item, uid, timezone=tz,
+                        existing_description=str(link_meta.get("description") or ""),
+                        existing_color_id=str(link_meta.get("color_id") or ""),
+                        is_update=True,
+                        is_instance=bool(link_row and link_row["recurring_event_id"]),
+                    )
                     updated = prov.upsert_event(c["account_id"], c["calendar_id"], ev_body, event_id=c["gcal_event_id"])
                     pe = parse_gcal_event(updated)
                     a_snap = _canonical_atlas_snapshot(l_item)
@@ -3222,16 +3421,32 @@ def compute_freebusy(
                     for sp in spans:
                         s_dt = gcal_provider.parse_rfc3339(sp["start"])
                         e_dt = gcal_provider.parse_rfc3339(sp["end"])
-                        if not s_dt or not e_dt:
+                        if not s_dt or not e_dt or e_dt <= s_dt:
                             continue
                         s_loc = s_dt.astimezone()
                         e_loc = e_dt.astimezone()
-                        d_iso = s_loc.date().isoformat()
-                        if d_iso in busy_by_day:
-                            sm = s_loc.hour * 60 + s_loc.minute
-                            em = (e_loc.hour * 60 + e_loc.minute) if e_loc.date() == s_loc.date() else 24 * 60
-                            if em > sm:
-                                busy_by_day[d_iso].append((sm, em, f"remote:{aid}"))
+                        if (
+                            e_loc.hour == 0
+                            and e_loc.minute == 0
+                            and e_loc.second == 0
+                            and e_loc.microsecond == 0
+                            and e_loc.date() > s_loc.date()
+                        ):
+                            last_day = e_loc.date() - dt.timedelta(days=1)
+                            last_end_min = 24 * 60
+                        else:
+                            last_day = e_loc.date()
+                            last_end_min = e_loc.hour * 60 + e_loc.minute
+                        cur_d = max(s_loc.date(), start_d)
+                        cap_d = min(last_day, end_d)
+                        while cur_d <= cap_d:
+                            d_iso = cur_d.isoformat()
+                            if d_iso in busy_by_day:
+                                sm = (s_loc.hour * 60 + s_loc.minute) if cur_d == s_loc.date() else 0
+                                em = last_end_min if cur_d == last_day else 24 * 60
+                                if em > sm:
+                                    busy_by_day[d_iso].append((sm, em, f"remote:{aid}"))
+                            cur_d += dt.timedelta(days=1)
             except Exception:
                 pass
 
@@ -3386,6 +3601,8 @@ def create_event_guarded(
         ev_body["attendees"] = [{"email": em} for em in clean_attendees]
     if norm_rrules:
         ev_body["recurrence"] = norm_rrules
+        # Do not pin a single instance's atlas_uid on a recurring master event
+        ((ev_body.get("extendedProperties") or {}).get("private") or {}).pop("atlas_uid", None)
 
     prov = provider or build_default_provider(brain)
     created = prov.upsert_event(
@@ -3396,6 +3613,85 @@ def create_event_guarded(
         conference_data=bool(add_meet),
     )
     pe = parse_gcal_event(created)
+
+    if norm_rrules:
+        master_id = pe["gcal_event_id"]
+        rec_days = int(cfg.get("window_recurring_days") or 90)
+        try:
+            ref_d = dt.date.fromisoformat(date_iso[:10])
+        except ValueError:
+            ref_d = dt.date.today()
+        inst_min = gcal_provider.to_rfc3339(dt.datetime.combine(ref_d - dt.timedelta(days=1), dt.time.min).astimezone())
+        inst_max = gcal_provider.to_rfc3339(dt.datetime.combine(ref_d + dt.timedelta(days=rec_days), dt.time.max).astimezone())
+        try:
+            raw_insts = prov.list_event_instances(
+                target_aid, target_cid, master_id, time_min=inst_min, time_max=inst_max
+            )
+        except gcal_provider.CalendarProviderError:
+            raw_insts = []
+
+        linked_insts: list[tuple[str, str, dict[str, Any]]] = []
+        for raw_i in raw_insts:
+            if str(raw_i.get("status") or "").lower() == "cancelled":
+                continue
+            ipe = parse_gcal_event(raw_i, default_kind=kind)
+            if not ipe["start"] or not _in_window(ipe["start"], ipe["end"], ref_d, 1, rec_days):
+                continue
+            i_uid = _new_atlas_uid()
+            i_ln = render_atlas_line(
+                ipe["start"],
+                ipe["end"],
+                ipe["time"] or time_spec,
+                kind, "", ipe["title"] or title.strip(), status=ipe["status"], atlas_uid=i_uid,
+            )
+            linked_insts.append((i_uid, i_ln, ipe))
+
+        with cal_engine.brain_write_lock(brain):
+            _ensure_layer_md_file(brain, chosen_layer)
+            if linked_insts:
+                _apply_markdown_edits(
+                    brain, rel, {}, [(ipe["start"], i_ln) for _u, i_ln, ipe in linked_insts]
+                )
+                conn = _open_db(brain)
+                try:
+                    for i_uid, i_ln, ipe in linked_insts:
+                        a_snap = _canonical_atlas_snapshot(parse_atlas_timeline_line(i_ln, rel) or item_stub)
+                        g_snap = _canonical_gcal_snapshot(ipe)
+                        meta = dict(ipe["meta"])
+                        meta["layer_label"] = str(chosen_layer.get("label") or chosen_layer.get("id") or "")
+                        meta["layer_color"] = str(chosen_layer.get("color") or "#38bdf8")
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO event_links
+                            (atlas_uid, layer_file, account_id, calendar_id, gcal_event_id, ical_uid, etag,
+                             recurring_event_id, date_start, date_end, last_atlas_hash, last_gcal_hash,
+                             last_atlas_snapshot, last_gcal_snapshot, meta_json, status, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                            """,
+                            (
+                                i_uid, rel, target_aid, target_cid, ipe["gcal_event_id"], ipe["ical_uid"], ipe["etag"],
+                                ipe["recurring_event_id"] or master_id, ipe["start"], ipe["end"],
+                                _hash_snapshot(a_snap), _hash_snapshot(g_snap),
+                                json.dumps(a_snap, ensure_ascii=False), json.dumps(g_snap, ensure_ascii=False),
+                                json.dumps(meta, ensure_ascii=False), time.time(),
+                            ),
+                        )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        return {
+            "ok": True,
+            "applied": True,
+            "atlas_uid": linked_insts[0][0] if linked_insts else "",
+            "gcal_event_id": master_id,
+            "instances_linked": len(linked_insts),
+            "meet_link": pe["meta"].get("meet_link", ""),
+            "html_link": pe["meta"].get("html_link", ""),
+            "layer_file": rel,
+            "line": linked_insts[0][1] if linked_insts else "",
+        }
+
     new_ln = render_atlas_line(
         pe["start"] or date_iso,
         pe["end"] or end_date_iso or date_iso,

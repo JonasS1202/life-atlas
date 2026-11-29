@@ -50,6 +50,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -63,7 +64,7 @@ DEFAULT_UPSTREAM = "https://github.com/JonasS1202/life-atlas.git"
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
-from atlas_lib import cal_engine, cal_sync, caldav_provider, coach_connectors, coach_engine, fit_writer, gcal_provider, graph_engine, health_engine
+from atlas_lib import cal_engine, cal_sync, caldav_provider, coach_connectors, coach_engine, fit_writer, gcal_provider, graph_engine, health_engine, pillars_engine
 
 INSTALLED_BRAIN = os.path.normpath(os.path.join(TOOLS_DIR, "..", ".."))
 HOOK_FILE = os.path.normpath(os.path.join(TOOLS_DIR, "..", "hooks", "atlas_hook.py"))
@@ -74,9 +75,14 @@ RULE_PREFIX = "atlas-"
 LIMITS = {"router_warn": 6000, "router_max": 10000, "index_warn": 8000, "memory_lines": 60, "skills_desc": 2400}
 CLOUD = re.compile(r"(?i)(^|[\\/])(onedrive[^\\/]*|dropbox|icloud ?drive|iclouddrive|google ?drive|my drive|"
                    r"mobile documents|nextcloud|pcloud ?drive|box sync)([\\/]|$)")
-SECRET_RX = re.compile(r"(?i)(?:api[_-]?key|secret|token|passwor[dt]|passwd|pin)\s*[:=]\s*[\"']?[^\s\"'`<>]{8,}|"
-                       r"\bsk-[A-Za-z0-9_-]{20,}|\bghp_[A-Za-z0-9]{30,}|\bAKIA[0-9A-Z]{16}\b|"
-                       r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+SECRET_RX = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|passwor[dt]|passwd|pin)\s*[:=]\s*[\"']?[^\s\"'`<>]{8,}|"
+    r"\bsk-[A-Za-z0-9_-]{20,}|\bsk_live_[A-Za-z0-9]{16,}|"
+    r"\bghp_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{20,}|"
+    r"\bya29\.[A-Za-z0-9_-]{20,}|\bGOCSPX-[A-Za-z0-9_-]{15,}|"
+    r"\bxox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
 
 
 # ================================================================= helpers
@@ -148,14 +154,25 @@ def sha256_file(path, bufsize=1 << 20):
 
 
 def manifest(path):
-    """{relative path: sha256} for a file or a directory tree."""
+    """{relative path: sha256 or symlink target} for a file, symlink, or directory tree (does not follow symlinks)."""
+    if os.path.islink(path):
+        return {".": "symlink:" + os.readlink(path)}
     if os.path.isfile(path):
         return {".": sha256_file(path)}
     out = {}
-    for dp, _dns, fns in os.walk(path):
+    for dp, dns, fns in os.walk(path, followlinks=False):
+        keep_dns = []
+        for d in dns:
+            dfull = os.path.join(dp, d)
+            if os.path.islink(dfull):
+                out[fwd(os.path.relpath(dfull, path))] = "symlink:" + os.readlink(dfull)
+            else:
+                keep_dns.append(d)
+        dns[:] = keep_dns
         for fn in fns:
             full = os.path.join(dp, fn)
-            out[fwd(os.path.relpath(full, path))] = sha256_file(full)
+            rel = fwd(os.path.relpath(full, path))
+            out[rel] = ("symlink:" + os.readlink(full)) if os.path.islink(full) else sha256_file(full)
     return out
 
 
@@ -232,9 +249,14 @@ def short_path(path):
     return path
 
 
-def cmd_quote(path):
+def cmd_quote(path, shell="posix"):
+    if shell == "cmd":
+        p = os.path.normpath(short_path(path)).replace("/", "\\")
+        return f'"{p}"' if any(c in p for c in ' &()[]{}^=;!+\',`~') else p
     p = fwd(short_path(path))
-    return f'"{p}"' if " " in p else p
+    if os.name == "nt":
+        return f'"{p}"' if any(c in p for c in ' "$&()[]{}^=;!+\',`~') else p
+    return shlex.quote(p)
 
 
 def backup(brain, path, tag):
@@ -364,8 +386,23 @@ def _copy_plan(base, target):
 
 # ================================================================= wire / unwire / routes
 
-def _hook_cmd(brain, python, agent, event):
-    return f"{cmd_quote(python)} -I {cmd_quote(os.path.join(brain, HOOK_REL))} {agent} {event}"
+def _hook_cmd(brain, python, agent, event, platform_name=None):
+    is_win = (os.name == "nt") if platform_name is None else (platform_name == "nt")
+    hook_path = os.path.join(brain, HOOK_REL)
+    if is_win and agent == "antigravity":
+        # Antigravity executes hooks on Windows via `cmd /c`, where forward slashes in the binary path break execution.
+        py_p = os.path.normpath(short_path(python)).replace("/", "\\")
+        hk_p = os.path.normpath(short_path(hook_path)).replace("/", "\\")
+        py_q = f'"{py_p}"' if any(c in py_p for c in ' &()[]{}^=;!+\',`~') else py_p
+        hk_q = f'"{hk_p}"' if any(c in hk_p for c in ' &()[]{}^=;!+\',`~') else hk_p
+        return f"{py_q} -I {hk_q} {agent} {event}"
+    if is_win:
+        py_p = fwd(short_path(python))
+        hk_p = fwd(short_path(hook_path))
+        py_q = f'"{py_p}"' if any(c in py_p for c in ' "$&()[]{}^=;!+\',`~') else py_p
+        hk_q = f'"{hk_p}"' if any(c in hk_p for c in ' "$&()[]{}^=;!+\',`~') else hk_p
+        return f"{py_q} -I {hk_q} {agent} {event}"
+    return f"{shlex.quote(fwd(python))} -I {shlex.quote(fwd(hook_path))} {agent} {event}"
 
 
 def _skills(brain):
@@ -437,7 +474,12 @@ def cmd_wire(args, remove=False):
         granted.pop(key, None)
         set_state(brain, granted=granted)
     else:
-        wired[key] = {"hooks": fwd(t["hooks"]), "python": fwd(python), "router_mode": args.router_mode}
+        wired[key] = {
+            "hooks": fwd(t["hooks"]),
+            "python": fwd(python),
+            "router_mode": args.router_mode,
+            "grant": bool(getattr(args, "grant", False)),
+        }
         if os.path.isdir(os.path.join(brain, "coach")):
             os.makedirs(os.path.join(brain, "coach", "workouts"), exist_ok=True)
             _ensure_coach_index_link(brain, execute=True)
@@ -708,6 +750,8 @@ def _rule_changes(brain, root, agent, rules_dir, remove):
     out, keep = [], set()
     if not remove:
         for proj in registry(brain):
+            if str(proj.get("status") or "").strip().lower() in ("done", "archived"):
+                continue
             for full in proj["resolved"]:
                 if not inside(full, root) or inside(full, brain):
                     continue
@@ -1040,14 +1084,29 @@ def cmd_probe(args):
                 continue
             ms = int((time.monotonic() - t0) * 1000)
             out = res.stdout.strip()
-            try:
-                json.loads(out) if out else None
-                valid = res.returncode == 0
-            except ValueError:
-                valid = False
+            err = res.stderr.strip()
+            parsed = None
+            valid = (res.returncode == 0) and (not err)
+            fail_why = []
+            if res.returncode != 0:
+                fail_why.append(f"exit {res.returncode}")
+            if err:
+                fail_why.append(f"stderr: {err[:240]}")
+            if out:
+                try:
+                    parsed = json.loads(out)
+                except ValueError as exc:
+                    valid = False
+                    fail_why.append(f"invalid JSON: {exc}")
+            if (agent, ev) in (("claude", "session"), ("antigravity", "session"), ("antigravity", "prompt")):
+                decoded = json.dumps(parsed, ensure_ascii=False) if parsed is not None else out
+                if "Atlas · ok" not in decoded:
+                    valid = False
+                    fail_why.append("missing 'Atlas · ok' banner")
             ok &= valid
+            detail = "" if valid else " -> " + ("; ".join(fail_why) or (out or err)[:300])
             say(f"{'OK  ' if valid else 'FAIL'} {agent}:{scope} {ev}: exit {res.returncode}, {ms} ms, "
-                f"{len(out)} bytes{'' if valid else ' -> ' + (out or res.stderr)[:300]}")
+                f"{len(out)} bytes{detail}")
     sys.exit(0 if ok else 1)
 
 
@@ -1202,6 +1261,23 @@ def cmd_check(args):
         age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(st0["last_hook_run"])).days
         if age > 3:
             warns.append(f"session hook last ran {age} days ago: are the hooks still firing? (/atlas-update heals)")
+    try:
+        err_groups = hk._parse_hook_error_groups(max_age_days=7.0)
+    except Exception:
+        err_groups = []
+    if err_groups:
+        code_errs = [g for g in err_groups if not g["is_timeout"]]
+        timeout_errs = [g for g in err_groups if g["is_timeout"]]
+        if code_errs:
+            total_c = sum(g["count"] for g in code_errs)
+            top_c = ", ".join(f"{g['where']}: {g['exc_type']} ({g['count']}x)" for g in code_errs[:3])
+            warns.append(f"hook_errors.log: {total_c} hook error(s) in last 7d: {top_c}")
+        if timeout_errs:
+            total_t = sum(g["count"] for g in timeout_errs)
+            top_t = ", ".join(f"{g['where']}: {g['exc_type']} ({g['count']}x)" for g in timeout_errs[:3])
+            (warns if total_t >= 3 else infos).append(
+                f"hook_errors.log: {total_t} hook timeout(s) in last 7d: {top_t}"
+            )
     sset = hk.settings()
     allowed = {"briefing": {"daily", "weekly", "off"}, "questions": {"per-briefing", "evening-3", "weekly-session", "off"},
                "reminder": {"signals", "every-turn", "rare"}, "daily_log": {"on", "off"},
@@ -1233,10 +1309,23 @@ def cmd_check(args):
         if tracked:
             errors.append(f"_secrets/ is tracked by Git ({len(tracked)} files): run git rm --cached -r _secrets")
         leaks = []
-        for rel, p in rels.items():
-            if rel.startswith("_atlas/"):
+        for rel in _git(brain, "ls-files").stdout.splitlines():
+            rel = rel.strip()
+            if not rel or rel.startswith(("_atlas/", "_secrets/", "_archive/")):
                 continue
-            for i, line in enumerate(read(p).splitlines(), 1):
+            p = os.path.join(brain, rel)
+            if not os.path.isfile(p):
+                continue
+            try:
+                if os.path.getsize(p) > 2 * 1024 * 1024:
+                    continue
+                with open(p, "rb") as fh:
+                    if b"\x00" in fh.read(4096):
+                        continue
+                text_f = read(p)
+            except OSError:
+                continue
+            for i, line in enumerate(text_f.splitlines(), 1):
                 if SECRET_RX.search(line):
                     leaks.append(f"{rel}:{i}")
         if leaks:
@@ -1302,13 +1391,10 @@ def _check_fix(args, root, brain, link_fixes, synonyms, wikilink_files=None):
     for rel, pairs in synonyms.items():
         p = os.path.join(brain, rel)
         text = read(p)
-        end = text.find("\n---", 3)
-        head, body = text[:end], text[end:]
-        for syn, tag in pairs:
-            head = re.sub(r"(?m)^(tags:.*?)(?<![\w-])" + re.escape(syn) + r"(?![\w-])", lambda m: m.group(1) + tag, head)
-            head = re.sub(r"(?m)^(\s*-\s+)" + re.escape(syn) + r"\s*$", lambda m: m.group(1) + tag, head)
-        write(p, head + body)
-        done.append(f"tags in {rel}: " + ", ".join(f"{s}->{t}" for s, t in pairs))
+        new_text, changed_pairs = graph_engine.normalize_frontmatter_tags(text, dict(pairs))
+        if changed_pairs:
+            write(p, new_text)
+            done.append(f"tags in {rel}: " + ", ".join(f"{s}->{t}" for s, t in changed_pairs))
     hook_module(brain).load_index()
     st = get_state(brain)
     wired = st.get("wired", {}) if isinstance(st.get("wired"), dict) else {}
@@ -1501,7 +1587,7 @@ def _calendar_init(root, brain, hk, execute):
                         headline = re.sub(r"\s*:\s*$", "", headline).strip()
                         if re.search(r"\b(erledigt|abgeschlossen|done)\b", headline, re.I) or headline.lower() in existing_cal:
                             continue
-                        prio = "high" if re.search(r"\b(phase 5|nachziehen|nachtragen|frist)\b", headline, re.I) else "med"
+                        prio = "high" if re.search(r"\b(urgent|dringend|wichtig|nachziehen|nachtragen|frist)\b", headline, re.I) else "med"
                         harvest_todos.append(f"- [ ] [{prio}] {headline} ({rel})")
                         existing_cal += "\n" + headline.lower()
     if execute and (harvest_timeline or harvest_todos):
@@ -2377,13 +2463,13 @@ def _save_strava_env(brain, env_dict):
     p = _strava_env_path(brain)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     lines = ["# Strava API credentials & OAuth tokens (local only, git-ignored in _secrets/)"]
-    for k in ("STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET", "STRAVA_ACCESS_TOKEN",
-              "STRAVA_REFRESH_TOKEN", "STRAVA_EXPIRES_AT", "STRAVA_ATHLETE_ID"):
+    pref_keys = ("STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET", "STRAVA_BROKER_URL",
+                 "STRAVA_ACCESS_TOKEN", "STRAVA_REFRESH_TOKEN", "STRAVA_EXPIRES_AT", "STRAVA_ATHLETE_ID")
+    for k in pref_keys:
         if env_dict.get(k):
             lines.append(f"{k}={env_dict[k]}")
     for k, v in sorted(env_dict.items()):
-        if k not in ("STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET", "STRAVA_ACCESS_TOKEN",
-                     "STRAVA_REFRESH_TOKEN", "STRAVA_EXPIRES_AT", "STRAVA_ATHLETE_ID") and v:
+        if k not in pref_keys and v:
             lines.append(f"{k}={v}")
     write(p, "\n".join(lines) + "\n")
     if os.name != "nt":
@@ -2459,7 +2545,7 @@ def _coach_init(root, brain, hk, execute=True, quiet=False, preserve_existing_pr
         vo2max=m_map.get("VO₂max", "— ml/kg/min"),
         volumen=m_map.get("Volumen", "8–10 h/week"),
         kraft=m_map.get("Athletik & Kraft", "1–3x/week"),
-        schedule=ctx.get("schedule", "17:00 – 20:00 Uhr"),
+        schedule=ctx.get("schedule") or "—",
     )
     macro_filled = render(COACH_DEFAULT_MACRO, values).format(goals_hash=ghash)
     files = [
@@ -2620,7 +2706,7 @@ def _rebuild_coach_markdown_files(brain, activities, ftp_watts=275, weight_kg=67
         pc_lines.append(
             f"- **Muscle Fiber Typology Proxy:** **{typ['typology']}** "
             f"(`P5s/CP = {typ.get('p5s_cp') or '—'}`, `P15s/CP = {typ.get('p15s_cp') or '—'}`, "
-            f"PDC decay `b = {typ.get('pdc_b') if typ.get('pdc_b') is not None else '—'}`) — {typ.get('coaching_hint', '')}"
+            f"PDC decay `b = {typ.get('pdc_b') if typ.get('pdc_b') is not None else '—'}`) — {typ.get('hint') or typ.get('coaching_hint') or ''}"
         )
     if cp_m.get("valid") or (typ.get("typology") and typ["typology"] != "Unknown"):
         pc_lines.append("")
@@ -2772,7 +2858,21 @@ def _rebuild_coach_markdown_files(brain, activities, ftp_watts=275, weight_kg=67
     if not tier1:
         act_lines.append("*(No activities in the last 21 days.)*")
     for a in tier1:
-        sp_ico = "🏃" if a.get("sport") == "running" else ("🏋️" if a.get("sport") == "strength" else "🚴")
+        sp_low = str(a.get("sport") or "").lower()
+        if sp_low == "running":
+            sp_ico = "🏃"
+        elif sp_low == "strength":
+            sp_ico = "🏋️"
+        elif any(w in sp_low for w in ("walk", "hike")):
+            sp_ico = "🚶"
+        elif "swim" in sp_low:
+            sp_ico = "🏊"
+        elif any(w in sp_low for w in ("yoga", "mobility", "stretch")):
+            sp_ico = "🧘"
+        elif sp_low == "cycling" or not sp_low:
+            sp_ico = "🚴"
+        else:
+            sp_ico = "🏅"
         valid_pwr = coach_engine.is_valid_cycling_power_activity(a)
         dur_m = a.get("duration_min", 0)
         dist_km = a.get("distance_km", 0)
@@ -2887,51 +2987,65 @@ def _match_activities_to_calendar(brain, activities):
             changed = False
             if m.group(2) == " ":
                 changed = True
+            clean_rest, sync_uid = cal_sync.strip_sync_comment(rest)
+            sync_suffix = f" <!-- g:{sync_uid} -->" if sync_uid else ""
             fb = act.get("feedback") or ""
-            if fb and "[feedback:" not in rest.lower():
-                rest = rest.rstrip() + f" [feedback: {fb}]"
+            if fb and "[feedback:" not in clean_rest.lower():
+                clean_rest = clean_rest.rstrip() + f" [feedback: {fb}]"
                 changed = True
-            elif fb and fb != "pending" and "[feedback: pending]" in rest.lower():
-                rest = re.sub(r"\[feedback:\s*pending\]", f"[feedback: {fb}]", rest, flags=re.I)
+            elif fb and fb != "pending" and "[feedback: pending]" in clean_rest.lower():
+                clean_rest = re.sub(r"\[feedback:\s*pending\]", f"[feedback: {fb}]", clean_rest, flags=re.I)
                 changed = True
             if changed:
-                lines[idx_l] = f"{m.group(1)}[x]{m.group(3)}{d_str}{rest}"
+                lines[idx_l] = f"{m.group(1)}[x]{m.group(3)}{d_str}{clean_rest}{sync_suffix}"
                 matched += 1
         if matched:
             write(cal_path, "\n".join(lines) + ("\n" if text.endswith("\n") else ""))
         return matched
 
 
-DEFAULT_STRAVA_CLIENT_ID = "91804"
-_STRAVA_DEFAULT_KEY = (
-    110, 109, 110, 106, 59, 56, 108, 111, 63, 56, 106, 104, 107, 105, 111, 105, 57, 111, 104, 110,
-    60, 104, 107, 57, 99, 62, 57, 107, 110, 111, 106, 108, 63, 59, 63, 104, 111, 56, 60, 110,
-)
-
-
-def _default_strava_secret():
-    return "".join(chr(b ^ 0x5A) for b in _STRAVA_DEFAULT_KEY)
+def _strava_oauth_config(brain, env_dict=None):
+    """Resolve BYO Strava OAuth credentials or optional Token Broker URL (never embedded secrets)."""
+    env = env_dict if env_dict is not None else _load_strava_env(brain)
+    cid = (env.get("STRAVA_CLIENT_ID") or os.environ.get("ATLAS_STRAVA_CLIENT_ID") or "").strip()
+    csec = (env.get("STRAVA_CLIENT_SECRET") or os.environ.get("ATLAS_STRAVA_CLIENT_SECRET") or "").strip()
+    broker = (env.get("STRAVA_BROKER_URL") or os.environ.get("ATLAS_STRAVA_BROKER_URL") or "").strip()
+    mode = "byo" if (cid and csec) else ("broker" if broker else "unconfigured")
+    return {"client_id": cid, "client_secret": csec, "broker_url": broker, "mode": mode}
 
 
 def _strava_refresh_if_needed(brain, env_dict):
-    """Refresh Strava OAuth access token if expired or expiring within 120 seconds."""
+    """Refresh Strava OAuth access token via BYO credentials or configured Token Broker."""
     import urllib.parse
     import urllib.request
     exp = int(env_dict.get("STRAVA_EXPIRES_AT") or 0)
     if env_dict.get("STRAVA_ACCESS_TOKEN") and exp > time.time() + 120:
         return env_dict["STRAVA_ACCESS_TOKEN"]
-    cid = env_dict.get("STRAVA_CLIENT_ID") or DEFAULT_STRAVA_CLIENT_ID
-    csec = env_dict.get("STRAVA_CLIENT_SECRET") or _default_strava_secret()
+    cfg = _strava_oauth_config(brain, env_dict)
+    cid, csec, broker = cfg["client_id"], cfg["client_secret"], cfg["broker_url"]
     rtok = env_dict.get("STRAVA_REFRESH_TOKEN")
-    if not (cid and csec and rtok):
+    if not rtok:
         return env_dict.get("STRAVA_ACCESS_TOKEN", "")
-    data = urllib.parse.urlencode({
-        "client_id": cid,
-        "client_secret": csec,
-        "grant_type": "refresh_token",
-        "refresh_token": rtok,
-    }).encode("utf-8")
-    req = urllib.request.Request("https://www.strava.com/oauth/token", data=data, method="POST")
+    if cid and csec:
+        data = urllib.parse.urlencode({
+            "client_id": cid,
+            "client_secret": csec,
+            "grant_type": "refresh_token",
+            "refresh_token": rtok,
+        }).encode("utf-8")
+        req = urllib.request.Request("https://www.strava.com/oauth/token", data=data, method="POST")
+    elif broker:
+        payload = {"grant_type": "refresh_token", "refresh_token": rtok}
+        if cid:
+            payload["client_id"] = cid
+        req = urllib.request.Request(
+            broker,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+    else:
+        return env_dict.get("STRAVA_ACCESS_TOKEN", "")
     with urllib.request.urlopen(req, timeout=15) as resp:
         res = json.loads(resp.read().decode("utf-8", errors="replace"))
     env_dict["STRAVA_ACCESS_TOKEN"] = res.get("access_token", "")
@@ -3084,6 +3198,16 @@ def _coach_sync(
             "distance_km": dist_km,
             "elevation_m": elev_m,
         })
+        if "trainer" in raw and raw.get("trainer") is not None:
+            entry["indoor"] = bool(raw.get("trainer"))
+        elif "indoor" in raw and raw.get("indoor") is not None:
+            entry["indoor"] = bool(raw.get("indoor"))
+        elif "indoor" in prev:
+            entry["indoor"] = bool(prev.get("indoor"))
+        if "workout_type" in raw and raw.get("workout_type") is not None:
+            entry["workout_type"] = raw.get("workout_type")
+        elif "workout_type" in prev:
+            entry["workout_type"] = prev.get("workout_type")
         if raw_start_utc:
             entry["start_time_utc"] = raw_start_utc
         if raw_start_local and len(raw_start_local) >= 16:
@@ -3165,6 +3289,7 @@ def _coach_sync(
             except Exception:
                 streams = None
 
+        target_sf_v = int(getattr(pillars_engine, "SPIKE_FILTER_VERSION", 2))
         if isinstance(streams, dict):
             synced_streams_mem[aid] = streams
             m_calc = _compute_stream_metrics(
@@ -3175,6 +3300,7 @@ def _coach_sync(
                 tau_w_mult=float(prof_info.get("tau_w_mult") or 1.0),
             )
             entry.update(m_calc)
+            entry["spike_filter_v"] = target_sf_v
 
         # Preserve or import athlete feedback note
         existing_fb = prev.get("feedback", "")
@@ -3195,6 +3321,31 @@ def _coach_sync(
 
         by_id[aid] = entry
         synced_count += 1
+
+    # Recompute cached 1Hz streams whenever the spike-filter physics version bumps (e.g. v1 -> v2)
+    target_sf_v = int(getattr(pillars_engine, "SPIKE_FILTER_VERSION", 2))
+    for aid_old, a_old in by_id.items():
+        if aid_old in synced_streams_mem:
+            continue
+        if int(a_old.get("spike_filter_version") or a_old.get("spike_filter_v") or 0) >= target_sf_v:
+            continue
+        s_old_file = os.path.join(stream_cache_dir, f"{aid_old}.json")
+        if not os.path.isfile(s_old_file):
+            continue
+        st_old = load_json(s_old_file, None)
+        if isinstance(st_old, dict):
+            synced_streams_mem[aid_old] = st_old
+            m_old = _compute_stream_metrics(
+                st_old, ftp_watts=ftp_w, weight_kg=weight_kg,
+                sport=str(a_old.get("sport") or "cycling"),
+                cp_watts=init_cp, w_prime_j=init_wp_j,
+                device_watts=a_old.get("device_watts"),
+                title=str(a_old.get("name") or ""),
+                creatine_flag=prof_info.get("creatine_flag"),
+                tau_w_mult=float(prof_info.get("tau_w_mult") or 1.0),
+            )
+            a_old.update(m_old)
+            a_old["spike_filter_v"] = target_sf_v
 
     all_acts = sorted(by_id.values(), key=lambda x: (x.get("date", ""), str(x.get("id", ""))), reverse=True)
 
@@ -3374,6 +3525,10 @@ def _coach_note(
     weight_kg_in=None,
     leg_pain=None,
     fatigue_7d=None,
+    activity_id=None,
+    log_workout=False,
+    sport=None,
+    duration_min=None,
 ):
     """Save subjective ride feedback (RPE, feel) and/or daily readiness check-in (RHR, HRV, sleep, soreness, leg_pain, weight)."""
     _coach_init(root, brain, hk, execute=True, quiet=True)
@@ -3400,46 +3555,74 @@ def _coach_note(
         acts = []
 
     has_readiness_args = any(v is not None for v in (rhr, sleep_h, clean_sq, soreness, hrv_rmssd, weight_kg_in, leg_pain, fatigue_7d))
+    explicit_manual = bool(log_workout or sport or duration_min)
     # Update activity log when workout feedback (`text` or `rpe` without pure morning check-in) is provided
     updated_act = False
-    if note_str or (rpe is not None and not has_readiness_args):
-        for a in acts:
-            if isinstance(a, dict) and str(a.get("date", ""))[:10] == eff_date:
-                if note_str:
-                    a["feedback"] = note_str
-                if rpe is not None:
-                    a["rpe"] = rpe
-                updated_act = True
-        if not updated_act and not has_readiness_args:
+    matched_sport = (sport or "").strip().lower()
+    if note_str or (rpe is not None and not has_readiness_args) or explicit_manual:
+        targets = []
+        if activity_id:
+            targets = [a for a in acts if isinstance(a, dict) and str(a.get("id", "")) == str(activity_id)]
+        else:
+            day_acts = [a for a in acts if isinstance(a, dict) and str(a.get("date", ""))[:10] == eff_date]
+            if matched_sport:
+                day_acts = [a for a in day_acts if str(a.get("sport", "")).lower() == matched_sport]
+            if day_acts:
+                # Prefer the single longest session of the day so multi-session days do not overwrite sibling activities
+                best = max(day_acts, key=lambda x: int(x.get("duration_min") or 0))
+                targets = [best]
+        for a in targets:
+            if note_str:
+                a["feedback"] = note_str
+            if rpe is not None:
+                a["rpe"] = rpe
+            if not matched_sport and a.get("sport"):
+                matched_sport = str(a["sport"]).lower()
+            updated_act = True
+        if not updated_act and explicit_manual and not has_readiness_args:
             new_act = {
                 "id": f"manual-{eff_date}",
                 "date": eff_date,
                 "name": "Logged Workout",
-                "sport": "cycling",
-                "duration_min": 60,
+                "sport": matched_sport or "cycling",
+                "duration_min": int(duration_min or 60),
                 "feedback": note_str,
             }
             if rpe is not None:
                 new_act["rpe"] = rpe
             acts.insert(0, new_act)
-        dump_json(act_json_path, acts)
+            updated_act = True
+        if updated_act:
+            dump_json(act_json_path, acts)
 
         # Only mark calendar workouts `[x]` when annotating an actual workout (NOT on pure morning readiness check-ins!)
         cal_path = os.path.join(brain, "calendar", "README.md")
         is_pure_readiness = has_readiness_args and rpe is None and not updated_act
         if os.path.isfile(cal_path) and note_str and not is_pure_readiness:
-            cal_txt = read(cal_path)
-            lines = cal_txt.splitlines()
-            for i, line in enumerate(lines):
-                m = re.match(r"^(\s*-\s*)\[([ xX\-])\](\s+)(\d{4}-\d{2}-\d{2})\b(.*)$", line)
-                if m and m.group(4) == eff_date and "[workout" in m.group(5).lower():
-                    rest = m.group(5)
-                    if re.search(r"\[feedback:[^\]]*\]", rest, re.I):
-                        rest = re.sub(r"\[feedback:[^\]]*\]", f"[feedback: {note_str}]", rest, flags=re.I)
+            with cal_engine.brain_write_lock(brain):
+                cal_txt = read(cal_path)
+                lines = cal_txt.splitlines()
+                cand_idxs = []
+                for i, line in enumerate(lines):
+                    m = re.match(r"^(\s*-\s*)\[([ xX\-])\](\s+)(\d{4}-\d{2}-\d{2})\b(.*)$", line)
+                    if m and m.group(4) == eff_date and "[workout" in m.group(5).lower():
+                        cand_idxs.append((i, m))
+                if matched_sport and len(cand_idxs) > 1:
+                    sp_cands = [(i, m) for i, m in cand_idxs if f"[workout:{matched_sport}]" in m.group(5).lower()]
+                    if sp_cands:
+                        cand_idxs = sp_cands
+                changed_cal = False
+                for i, m in cand_idxs:
+                    clean_rest, sync_uid = cal_sync.strip_sync_comment(m.group(5))
+                    sync_suffix = f" <!-- g:{sync_uid} -->" if sync_uid else ""
+                    if re.search(r"\[feedback:[^\]]*\]", clean_rest, re.I):
+                        clean_rest = re.sub(r"\[feedback:[^\]]*\]", f"[feedback: {note_str}]", clean_rest, flags=re.I)
                     else:
-                        rest = rest.rstrip() + f" [feedback: {note_str}]"
-                    lines[i] = f"{m.group(1)}[x]{m.group(3)}{eff_date}{rest}"
-            write(cal_path, "\n".join(lines) + ("\n" if cal_txt.endswith("\n") else ""))
+                        clean_rest = clean_rest.rstrip() + f" [feedback: {note_str}]"
+                    lines[i] = f"{m.group(1)}[x]{m.group(3)}{eff_date}{clean_rest}{sync_suffix}"
+                    changed_cal = True
+                if changed_cal:
+                    write(cal_path, "\n".join(lines) + ("\n" if cal_txt.endswith("\n") else ""))
 
     # Update brain/coach/readiness.md for morning readiness metrics (or today's RPE, NOT historical Strava ride annotations!)
     rdy_status_msg = ""
@@ -3556,7 +3739,7 @@ def _coach_zwo(root, brain, hk, date_str=None, days=14):
 
 
 def _coach_auth_strava(root, brain, args):
-    """Zero-friction 1-Click OAuth flow (via background calendar server on 127.0.0.1:8765 or --code exchange) for Strava API v3."""
+    """BYO Strava API App or Token-Broker OAuth flow (via loopback server or --code exchange) for Strava API v3."""
     import urllib.parse
     import urllib.request
     hk = hook_module(brain)
@@ -3565,6 +3748,8 @@ def _coach_auth_strava(root, brain, args):
         env_dict["STRAVA_CLIENT_ID"] = args.client_id.strip()
     if getattr(args, "client_secret", None):
         env_dict["STRAVA_CLIENT_SECRET"] = args.client_secret.strip()
+    if getattr(args, "broker_url", None):
+        env_dict["STRAVA_BROKER_URL"] = args.broker_url.strip()
     if getattr(args, "access_token", None):
         env_dict["STRAVA_ACCESS_TOKEN"] = args.access_token.strip()
     if getattr(args, "refresh_token", None):
@@ -3574,8 +3759,8 @@ def _coach_auth_strava(root, brain, args):
     if env_dict:
         _save_strava_env(brain, env_dict)
 
-    cid = env_dict.get("STRAVA_CLIENT_ID") or DEFAULT_STRAVA_CLIENT_ID
-    csec = env_dict.get("STRAVA_CLIENT_SECRET") or _default_strava_secret()
+    cfg = _strava_oauth_config(brain, env_dict)
+    cid, csec, broker = cfg["client_id"], cfg["client_secret"], cfg["broker_url"]
 
     if getattr(args, "access_token", None) and not getattr(args, "code", None):
         say(f"strava auth: saved credentials and token to {fwd(_strava_env_path(brain))}.")
@@ -3583,11 +3768,19 @@ def _coach_auth_strava(root, brain, args):
 
     code = getattr(args, "code", None)
     if not code:
+        if not cid or not (csec or broker):
+            say("=== Strava Setup Required (BYO App or Token Broker) ===")
+            say("Life-Atlas ships without embedded Strava API secrets. Configure either:")
+            say("  1) Own Strava API App (https://www.strava.com/settings/api -> Callback Domain: 127.0.0.1):")
+            say("     atlas.py coach auth-strava --client-id <CLIENT_ID> --client-secret <CLIENT_SECRET>")
+            say("  2) Optional Token Broker:")
+            say("     atlas.py coach auth-strava --client-id <CLIENT_ID> --broker-url https://<your-broker>/strava/token")
+            return
         base_url = hk.ensure_oauth_server(start_server=True)
         redirect_uri = f"{base_url}/strava-callback"
         connect_url = f"{base_url}/strava-connect"
         auth_url = (
-            f"https://www.strava.com/oauth/authorize?client_id={cid}&response_type=code"
+            f"https://www.strava.com/oauth/authorize?client_id={urllib.parse.quote(cid, safe='')}&response_type=code"
             f"&redirect_uri={urllib.parse.quote(redirect_uri, safe='')}"
             f"&approval_prompt=force&scope=read,activity:read,activity:read_all,profile:read_all"
         )
@@ -3597,21 +3790,35 @@ def _coach_auth_strava(root, brain, args):
                 webbrowser.open(auth_url)
             except Exception:
                 pass
-        say("=== Strava 1-Click Connect (Ready) ===")
-        say(f"Click this link to connect Strava with 1 click (no API keys needed):\n  [🧡 Jetzt mit Strava verbinden (1-Klick)]({connect_url})")
+        say(f"=== Strava OAuth Connect Ready ({cfg['mode'].upper()}) ===")
+        say(f"Click this link to connect Strava:\n  [🧡 Jetzt mit Strava verbinden]({connect_url})")
         say(f"Direct Strava OAuth URL:\n  {auth_url}")
         return
 
-    data = urllib.parse.urlencode({
-        "client_id": cid,
-        "client_secret": csec,
-        "code": code,
-        "grant_type": "authorization_code",
-    }).encode("utf-8")
-    req = urllib.request.Request("https://www.strava.com/oauth/token", data=data, method="POST")
+    if cid and csec:
+        data = urllib.parse.urlencode({
+            "client_id": cid,
+            "client_secret": csec,
+            "code": code,
+            "grant_type": "authorization_code",
+        }).encode("utf-8")
+        req = urllib.request.Request("https://www.strava.com/oauth/token", data=data, method="POST")
+    elif broker:
+        payload = {"grant_type": "authorization_code", "code": code}
+        if cid:
+            payload["client_id"] = cid
+        req = urllib.request.Request(
+            broker,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+    else:
+        sys.exit("Strava OAuth not configured: pass --client-id and --client-secret (or --broker-url) first.")
     with urllib.request.urlopen(req, timeout=20) as resp:
         res = json.loads(resp.read().decode("utf-8", errors="replace"))
-    env_dict["STRAVA_CLIENT_ID"] = cid
+    if cid:
+        env_dict["STRAVA_CLIENT_ID"] = cid
     env_dict["STRAVA_ACCESS_TOKEN"] = res.get("access_token", "")
     env_dict["STRAVA_REFRESH_TOKEN"] = res.get("refresh_token", "")
     env_dict["STRAVA_EXPIRES_AT"] = str(res.get("expires_at", int(time.time()) + 21600))
@@ -3634,6 +3841,7 @@ def _coach_context(
     deep_dive=None,
     open_cal=False,
     no_sync=False,
+    sync_explicit=False,
     depth_override=None,
     query_text="",
 ):
@@ -3642,7 +3850,7 @@ def _coach_context(
     st = get_state(brain)
     c_state = hk.load_coach_state()
     conn_pre = coach_connectors.connector_status_summary(brain)
-    if (c_state["strava_connected"] or conn_pre.get("google_health_connected")) and not no_sync:
+    if (c_state["strava_connected"] or conn_pre.get("google_health_connected")) and sync_explicit and not no_sync:
         last_sync = st.get("last_strava_sync") or st.get("last_health_sync")
         age_min = ((dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(last_sync)).total_seconds() / 60.0) if last_sync else 9999
         if age_min >= 30:
@@ -3703,8 +3911,10 @@ def _coach_context(
     if macro["stale"] and eff_mode in ("plan-14d", "macro"):
         say("  [!] STALE MACRO PLAN DETECTED: You MUST update `brain/coach/macro-plan.md` (with current `updated:` and "
             f"`goals_hash: {macro['current_goals_hash']}`) BEFORE writing 14-day workouts in `brain/calendar/README.md`!")
+    s_cfg = _strava_oauth_config(brain)
+    strava_ready = bool(s_cfg["client_id"] and (s_cfg["client_secret"] or s_cfg["broker_url"]))
     needs_oauth_srv = (
-        not c_state["strava_connected"]
+        (not c_state["strava_connected"] and strava_ready)
         or not conn["hammerhead_connected"]
         or bool(conn.get("google_health_needs_renew"))
         or (bool(conn.get("google_health_configured")) and not bool(conn.get("google_health_connected")))
@@ -3712,15 +3922,20 @@ def _coach_context(
     base_url_ctx = hk.ensure_oauth_server(start_server=needs_oauth_srv)
     if c_state["strava_connected"]:
         say(f"  Strava: connected ({len(c_state['activities'])} cached activities)")
-    else:
+    elif strava_ready:
         import urllib.parse
         connect_url = f"{base_url_ctx}/strava-connect"
         redir = urllib.parse.quote(f"{base_url_ctx}/strava-callback", safe="")
-        auth_url = (f"https://www.strava.com/oauth/authorize?client_id={DEFAULT_STRAVA_CLIENT_ID}&response_type=code"
-                    f"&redirect_uri={redir}&approval_prompt=force&scope=read,activity:read,activity:read_all,profile:read_all")
-        say("  Strava: NOT CONNECTED. Give the user this direct 1-Click link in your reply (no API keys or setup needed — clicking connects & syncs automatically):")
-        say(f"    [🧡 Jetzt mit Strava verbinden (1-Klick)]({connect_url})")
+        auth_url = (
+            f"https://www.strava.com/oauth/authorize?client_id={urllib.parse.quote(s_cfg['client_id'], safe='')}"
+            f"&response_type=code&redirect_uri={redir}&approval_prompt=force"
+            "&scope=read,activity:read,activity:read_all,profile:read_all"
+        )
+        say("  Strava: NOT CONNECTED (OAuth configured). Connect link:")
+        say(f"    [🧡 Jetzt mit Strava verbinden]({connect_url})")
         say(f"    Direct OAuth URL: {auth_url}")
+    else:
+        say("  Strava: NOT CONNECTED (BYO app or broker required) — configure via `atlas.py coach auth-strava --client-id <ID> --client-secret <SECRET>` or `--broker-url <URL>`.")
     hh_status_str = (
         "connected"
         if conn["hammerhead_connected"]
@@ -4723,6 +4938,7 @@ def _coach_inspect(brain, hk, target, fetch_stream=True):
                         tau_w_mult=float(prof_info.get("tau_w_mult") or 1.0),
                     )
                     ma.update(m_calc)
+                    ma["spike_filter_v"] = int(getattr(pillars_engine, "SPIKE_FILTER_VERSION", 2))
                     hydrated = True
             except Exception:
                 pass
@@ -4732,7 +4948,7 @@ def _coach_inspect(brain, hk, target, fetch_stream=True):
     bio_store = health_engine.load_biometrics_store(brain)
     eff_date = str(matches[0]["date"])[:10] if (matches and not re.match(r"^\d{4}-\d{2}-\d{2}$", tgt[:10])) else tgt[:10]
     if bio_store.get("days"):
-        health_engine.align_activities_with_biometrics(matches, bio_store, brain=brain)
+        health_engine.align_activities_with_biometrics(acts, bio_store, brain=brain)
         say(health_engine.format_day_timeline_inspect(eff_date, matches, bio_store))
         say("")
     hyd_note = " (1Hz stream hydrated on-demand)" if hydrated else ""
@@ -4861,7 +5077,7 @@ def cmd_coach(args):
     elif action == "auth-intervals":
         _coach_auth_intervals(brain, args)
     elif action == "sync":
-        eff_days = args.days if getattr(args, "days", None) not in (None, 14) else 90
+        eff_days = args.days if getattr(args, "days", None) is not None else 90
         _coach_sync(
             root, brain, hk, days=eff_days, mock_file=args.mock_file,
             wellness_mock=getattr(args, "wellness_mock", None),
@@ -4873,9 +5089,10 @@ def cmd_coach(args):
         has_rdy = any(getattr(args, k, None) is not None for k in (
             "rhr", "sleep", "sleep_quality", "soreness", "rpe", "hrv", "weight", "leg_pain", "fatigue_7d"
         ))
-        if not args.text and not has_rdy:
+        has_manual = bool(getattr(args, "log_workout", False) or getattr(args, "sport", None) or getattr(args, "duration", None))
+        if not args.text and not has_rdy and not has_manual:
             sys.exit("coach note requires --text \"...\" and/or readiness flags (--rhr, --hrv, --sleep, --soreness, --leg-pain, --rpe)")
-        if args.text and not args.date and not has_rdy:
+        if args.text and not args.date and not has_rdy and not getattr(args, "activity_id", None):
             sys.exit("coach note requires --date YYYY-MM-DD when logging workout text without readiness flags")
         _coach_note(
             root,
@@ -4892,12 +5109,16 @@ def cmd_coach(args):
             weight_kg_in=getattr(args, "weight", None),
             leg_pain=getattr(args, "leg_pain", None),
             fatigue_7d=getattr(args, "fatigue_7d", None),
+            activity_id=getattr(args, "activity_id", None),
+            log_workout=bool(getattr(args, "log_workout", False)),
+            sport=getattr(args, "sport", None),
+            duration_min=getattr(args, "duration", None),
         )
     elif action == "zwo":
-        _coach_zwo(root, brain, hk, date_str=args.date, days=args.days)
+        _coach_zwo(root, brain, hk, date_str=args.date, days=args.days if args.days is not None else 14)
     elif action in ("push", "fit"):
         _coach_push(
-            root, brain, hk, days=args.days, execute=args.execute,
+            root, brain, hk, days=args.days if args.days is not None else 14, execute=args.execute,
             mock_dir=getattr(args, "mock_dir", None),
             force_recreate=bool(getattr(args, "recreate", False)),
         )
@@ -4994,6 +5215,7 @@ def cmd_coach(args):
             deep_dive=args.deep_dive,
             open_cal=getattr(args, "open", False),
             no_sync=getattr(args, "no_sync", False),
+            sync_explicit=bool(getattr(args, "sync", False) or getattr(args, "execute", False)),
             depth_override=getattr(args, "depth", None),
             query_text=getattr(args, "query", None) or "",
         )
@@ -5228,14 +5450,22 @@ def cmd_inventory(args):
 
 # ================================================================= move / verify / undo
 
-def _protected(path, brain, cloud_inbox=None):
-    p = os.path.abspath(path)
+def _protected_one(p, brain, cloud_inbox=None, allow_git_repo=False):
     low = fwd(p).lower()
     if CLOUD.search(p) and not (cloud_inbox and inside(p, cloud_inbox) and p != os.path.abspath(cloud_inbox)):
         return "inside a cloud-sync folder (only the cloud inbox named in settings.md may be emptied)"
-    brain_low = fwd(os.path.abspath(brain)).lower()
-    if low == brain_low or low.startswith(brain_low + "/_atlas") or "/.git/" in low + "/":
+    brain_abs = os.path.abspath(brain)
+    brain_real = os.path.realpath(brain)
+    for bpath in {fwd(brain_abs).lower(), fwd(brain_real).lower()}:
+        if low == bpath or low == bpath + "/_atlas" or low.startswith(bpath + "/_atlas/"):
+            return "Atlas core or Git internals"
+        if low == bpath + "/_secrets" or low.startswith(bpath + "/_secrets/"):
+            return "Atlas secrets folder"
+    if "/.git/" in low + "/":
         return "Atlas core or Git internals"
+    parts_low = [seg for seg in low.split("/") if seg]
+    if any(seg in CRED_NAMES for seg in parts_low):
+        return "credential store folder"
     if os.name == "nt":
         win = fwd(os.environ.get("WINDIR", "C:/Windows")).lower()
         bad = [win, "c:/program files", "c:/program files (x86)", "c:/programdata"]
@@ -5250,11 +5480,34 @@ def _protected(path, brain, cloud_inbox=None):
         for b in ("/library", "/.config", "/.local"):
             if low.startswith(uh + b):
                 return "application-data folder"
-    parent = os.path.dirname(p)
-    while parent and parent != os.path.dirname(parent):
-        if os.path.isdir(os.path.join(parent, ".git")) and fwd(parent).lower() != brain_low:
-            return f"inside Git repository {fwd(parent)} (a repo moves only as a whole)"
-        parent = os.path.dirname(parent)
+    if not allow_git_repo:
+        brain_lows = {fwd(brain_abs).lower(), fwd(brain_real).lower()}
+        parent = os.path.dirname(p)
+        while parent and parent != os.path.dirname(parent):
+            if os.path.isdir(os.path.join(parent, ".git")) and fwd(parent).lower() not in brain_lows:
+                return f"inside Git repository {fwd(parent)} (a repo moves only as a whole)"
+            parent = os.path.dirname(parent)
+    return None
+
+
+def _protected(path, brain, cloud_inbox=None, allow_git_repo=False):
+    for cand in (os.path.abspath(path), os.path.realpath(path)):
+        why = _protected_one(cand, brain, cloud_inbox=cloud_inbox, allow_git_repo=allow_git_repo)
+        if why:
+            return why
+    return None
+
+
+def _protected_symlink_in_tree(src, brain, cloud_inbox=None, allow_git_repo=False):
+    if not os.path.isdir(src) or os.path.islink(src):
+        return None
+    for dp, dns, fns in os.walk(src, followlinks=False):
+        for name in list(dns) + list(fns):
+            full = os.path.join(dp, name)
+            if os.path.islink(full):
+                why = _protected_one(os.path.realpath(full), brain, cloud_inbox=cloud_inbox, allow_git_repo=allow_git_repo)
+                if why:
+                    return f"symlink {fwd(full)} -> {why}"
     return None
 
 
@@ -5274,6 +5527,7 @@ def cmd_move(args):
         if not sections:
             sys.exit(f"No section named {args.section!r} in the plan.")
     ops, problems = [], []
+    seen_dsts = set()
     cloud_inbox = hook_module(brain).settings().get("inbox_cloud", "").strip()
     cloud_inbox = os.path.abspath(os.path.expanduser(cloud_inbox)) if cloud_inbox else None
     for s in sections:
@@ -5281,20 +5535,32 @@ def cmd_move(args):
             kind = op.get("op", "move")
             src = os.path.abspath(os.path.expanduser(op["src"]))
             dst = os.path.abspath(os.path.expanduser(op["dst"]))
-            why = _protected(src, brain, cloud_inbox) if kind == "move" else None
+            src_real = os.path.realpath(src)
+            dst_real = os.path.realpath(dst)
+            dst_key = fwd(dst_real).lower()
+            why_src = _protected(src, brain, cloud_inbox, allow_git_repo=(kind == "copy"))
+            why_tree = None if why_src else _protected_symlink_in_tree(src, brain, cloud_inbox, allow_git_repo=(kind == "copy"))
+            why_dst = _protected(dst, brain, cloud_inbox, allow_git_repo=False)
             if kind not in ("move", "copy"):
                 problems.append(f"{src}: unknown op {kind}")
-            elif not os.path.exists(src):
+            elif not (os.path.exists(src) or os.path.islink(src)):
                 problems.append(f"{src}: does not exist")
-            elif os.path.exists(dst):
+            elif os.path.exists(dst) or os.path.islink(dst):
                 problems.append(f"{dst}: already exists (Atlas never overwrites)")
-            elif why:
-                problems.append(f"{src}: protected source ({why})")
-            elif CLOUD.search(dst):
+            elif dst_key in seen_dsts or any(dst_key.startswith(d + "/") or d.startswith(dst_key + "/") for d in seen_dsts):
+                problems.append(f"{dst}: duplicate or overlapping destination in plan")
+            elif why_src:
+                problems.append(f"{src}: protected source ({why_src})")
+            elif why_tree:
+                problems.append(f"{src}: protected symlink target ({why_tree})")
+            elif why_dst:
+                problems.append(f"{dst}: protected destination ({why_dst})")
+            elif CLOUD.search(dst) or CLOUD.search(dst_real):
                 problems.append(f"{dst}: target inside a cloud-sync folder")
-            elif fwd(dst).lower().startswith(fwd(src).lower() + "/"):
+            elif fwd(dst_real).lower().startswith(fwd(src_real).lower() + "/") or fwd(dst).lower().startswith(fwd(src).lower() + "/"):
                 problems.append(f"{dst}: target inside its own source")
             else:
+                seen_dsts.add(dst_key)
                 ops.append((s.get("name", ""), kind, src, dst))
     say(f"move: {len(ops)} operation(s) valid, {len(problems)} problem(s)")
     for p in problems:
@@ -5312,6 +5578,8 @@ def cmd_move(args):
     journal = os.path.join(jdir, "journal.jsonl")
     done = 0
     for sec, kind, src, dst in ops:
+        if os.path.exists(dst) or os.path.islink(dst):
+            sys.exit(f"Refusing overwrite at runtime: {dst} already exists. Journal: {journal}")
         before = manifest(src)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         entry = {"time": now_iso(), "section": sec, "op": kind, "src": fwd(src), "dst": fwd(dst), "files": len(before)}
@@ -5319,10 +5587,12 @@ def cmd_move(args):
             os.rename(src, dst)
             entry["method"] = "rename"
         else:
-            if os.path.isdir(src):
-                shutil.copytree(src, dst, copy_function=shutil.copy2)
+            if os.path.islink(src):
+                os.symlink(os.readlink(src), dst)
+            elif os.path.isdir(src):
+                shutil.copytree(src, dst, symlinks=True, copy_function=shutil.copy2)
             else:
-                shutil.copy2(src, dst)
+                shutil.copy2(src, dst, follow_symlinks=False)
             entry["method"] = "copy"
         after = manifest(dst)
         if after != before:
@@ -5650,7 +5920,7 @@ def _resolve_source(brain, src_arg):
     if os.path.isdir(url):
         return os.path.abspath(url), None
     tmp = tempfile.mkdtemp(prefix="atlas-up-")
-    res = subprocess.run(["git", "clone", "--depth", "1", url, tmp], capture_output=True, text=True)
+    res = subprocess.run(["git", "clone", "--depth", "1", "--", url, tmp], capture_output=True, text=True)
     if res.returncode != 0:
         shutil.rmtree(tmp, ignore_errors=True)
         sys.exit(f"Could not clone upstream {url}: {(res.stderr or res.stdout).strip()}")
@@ -5735,10 +6005,13 @@ def _core_apply(args, root, brain, src, plan, ups, values):
             if os.path.exists(p):
                 os.makedirs(os.path.dirname(os.path.join(bdir, sub, rel)), exist_ok=True)
                 shutil.copy2(p, os.path.join(bdir, sub, rel))
-    for rel in ("ROUTER.md", "settings.md", "tags.md"):
+    for rel in ("ROUTER.md", "INDEX.md", "settings.md", "tags.md"):
         if os.path.exists(os.path.join(brain, rel)):
             os.makedirs(os.path.join(rdir, "grown-backup"), exist_ok=True)
             shutil.copy2(os.path.join(brain, rel), os.path.join(rdir, "grown-backup", rel))
+    if os.path.isfile(state_path(brain)):
+        os.makedirs(rdir, exist_ok=True)
+        shutil.copy2(state_path(brain), os.path.join(rdir, "state-backup.json"))
     result = {"updated": [], "added": [], "removed": [], "kept": [], "merged": [], "conflicts": []}
     for rel, what in plan["items"]:
         cur = os.path.join(atlas_dir, rel)
@@ -5805,8 +6078,8 @@ def _core_apply(args, root, brain, src, plan, ups, values):
                     os.remove(lp)
                 except OSError:
                     pass
-    except Exception:
-        pass
+    except Exception as exc:
+        say(f"WARN post-upgrade sync/cleanup: {type(exc).__name__}: {exc}")
     # The new base is the upstream we just considered; unresolved conflicts keep their old base until accepted.
     unresolved = set(result["conflicts"])
     base_dir = os.path.join(atlas_dir, BASE)
@@ -5849,16 +6122,22 @@ def _core_apply(args, root, brain, src, plan, ups, values):
             "router_mode": "include",
         }
     failed = []
+    wired_meta = {}
     for key, info in wired.items():
         agent, scope = key.split(":")
         rmode = (info or {}).get("router_mode") or "include"
         if agent == "antigravity" and scope == "project" and os.path.isfile(os.path.join(root, "GEMINI.md")):
             if "atlas:router:start" in read(os.path.join(root, "GEMINI.md")):
                 rmode = "copy"
+        grant_flag = bool((info or {}).get("grant"))
+        wired_meta[key] = (rmode, grant_flag)
         base_cmd = [sys.executable, "-I", "-B", tool, "--root", root]
-        r1 = subprocess.run(base_cmd + ["wire", "--agent", agent, "--scope", scope, "--router-mode", rmode, "--execute"] +
-                            (["--user-home", args.user_home] if getattr(args, "user_home", None) else []),
-                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        wire_cmd = base_cmd + ["wire", "--agent", agent, "--scope", scope, "--router-mode", rmode, "--execute"]
+        if grant_flag:
+            wire_cmd.append("--grant")
+        if getattr(args, "user_home", None):
+            wire_cmd += ["--user-home", args.user_home]
+        r1 = subprocess.run(wire_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         r2 = subprocess.run(base_cmd + ["probe", "--agent", agent, "--scope", scope] +
                             (["--user-home", args.user_home] if getattr(args, "user_home", None) else []),
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -5866,14 +6145,24 @@ def _core_apply(args, root, brain, src, plan, ups, values):
             failed.append(f"{key}: {(r1.stdout + r1.stderr + r2.stdout + r2.stderr).strip()[-400:]}")
     if failed:
         _restore(brain, rdir)
+        rollback_warns = []
         for key in wired:
             agent, scope = key.split(":")
-            subprocess.run([sys.executable, "-I", "-B", tool, "--root", root, "wire", "--agent", agent, "--scope", scope,
-                            "--execute"] + (["--user-home", args.user_home] if getattr(args, "user_home", None) else []),
-                           capture_output=True, text=True)
+            rmode, grant_flag = wired_meta.get(key, ("include", False))
+            rb_cmd = [sys.executable, "-I", "-B", tool, "--root", root, "wire", "--agent", agent, "--scope", scope,
+                      "--router-mode", rmode, "--execute"]
+            if grant_flag:
+                rb_cmd.append("--grant")
+            if getattr(args, "user_home", None):
+                rb_cmd += ["--user-home", args.user_home]
+            rb_res = subprocess.run(rb_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if rb_res.returncode:
+                rollback_warns.append(f"{key}: {(rb_res.stderr or rb_res.stdout).strip()[-200:]}")
         say("ROLLED BACK: the new core failed its probe; this Atlas runs on the previous version again.")
         for f in failed:
             say(f"  {f}")
+        for w in rollback_warns:
+            say(f"  WARN rollback re-wire {w}")
         sys.exit(1)
     _git(brain, "add", "-A")
     _git(brain, "commit", "-q", "-m", f"atlas: update-check core {plan['v_old']} -> {plan['v_new']}")
@@ -5896,6 +6185,19 @@ def _restore(brain, rdir):
         if os.path.exists(os.path.join(atlas_dir, rel)):
             os.remove(os.path.join(atlas_dir, rel))
     bdir = os.path.join(rdir, "core-backup")
+    # Remove any files newly added to `_atlas/.base/` that did not exist in the pre-apply `.base/` snapshot
+    cur_base = os.path.join(atlas_dir, BASE)
+    bak_base = os.path.join(bdir, BASE)
+    if os.path.isdir(cur_base) and os.path.isdir(bak_base):
+        for dp, _dns, fns in os.walk(cur_base):
+            for fn in fns:
+                full = os.path.join(dp, fn)
+                rel_b = os.path.relpath(full, cur_base)
+                if not os.path.exists(os.path.join(bak_base, rel_b)):
+                    try:
+                        os.remove(full)
+                    except OSError:
+                        pass
     for dp, _dns, fns in os.walk(bdir):
         for fn in fns:
             full = os.path.join(dp, fn)
@@ -5906,17 +6208,26 @@ def _restore(brain, rdir):
     if os.path.isdir(gdir):
         for fn in os.listdir(gdir):
             shutil.copy2(os.path.join(gdir, fn), os.path.join(brain, fn))
+    st_bak = os.path.join(rdir, "state-backup.json")
+    if os.path.isfile(st_bak):
+        shutil.copy2(st_bak, state_path(brain))
     if info.get("from"):
         set_state(brain, version=info["from"])
 
 
 def cmd_core_rollback(args):
     _root, brain = paths(args)
-    rdir = os.path.join(brain, "_atlas", "migrations", args.rollback)
+    mig_root = os.path.join(brain, "_atlas", "migrations")
+    rid_raw = str(args.rollback or "").strip()
+    if not rid_raw or os.path.basename(rid_raw) != rid_raw or rid_raw in (".", ".."):
+        sys.exit(f"Invalid rollback id: {args.rollback!r}")
+    rdir = os.path.join(mig_root, rid_raw)
+    if not inside(os.path.realpath(rdir), os.path.realpath(mig_root)):
+        sys.exit(f"Invalid rollback id: {args.rollback!r}")
     if not os.path.exists(os.path.join(rdir, "applied.json")):
         sys.exit(f"No applied.json in {rdir}")
     _restore(brain, rdir)
-    say(f"Rolled back {args.rollback}. Re-wire each agent (`atlas.py wire --agent … --execute`) and probe.")
+    say(f"Rolled back {rid_raw}. Re-wire each agent (`atlas.py wire --agent … --execute`) and probe.")
 
 
 def cmd_core_accept(args):
@@ -5961,7 +6272,7 @@ def can_push(url):
         subprocess.run(["git", "init", "-q", tmp], capture_output=True, env=env)
         subprocess.run(["git", "-C", tmp, "-c", "user.name=atlas", "-c", "user.email=atlas@localhost", "commit", "-q",
                         "--allow-empty", "-m", "probe"], capture_output=True, env=env)
-        res = subprocess.run(["git", "-C", tmp, "push", "--dry-run", "-q", url,
+        res = subprocess.run(["git", "-C", tmp, "push", "--dry-run", "-q", "--", url,
                               "HEAD:refs/heads/atlas-permission-probe"], capture_output=True, text=True, timeout=60,
                              env=env, encoding="utf-8", errors="replace")
         return res.returncode == 0, "git push --dry-run"
@@ -6033,7 +6344,7 @@ def cmd_dev_setup(args):
         say("Dry run. Add --execute.")
         return
     if not os.path.isdir(target):
-        res = subprocess.run(["git", "clone", url, target], capture_output=True, text=True, encoding="utf-8",
+        res = subprocess.run(["git", "clone", "--", url, target], capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=600)
         if res.returncode:
             sys.exit(f"clone failed: {res.stderr.strip()[:300]}")
@@ -6159,7 +6470,7 @@ def cmd_code_sync(args):
     for slug, full, remote in todo:
         if remote:
             os.makedirs(os.path.dirname(full), exist_ok=True)
-            res = subprocess.run(["git", "clone", remote, full], capture_output=True, text=True, encoding="utf-8",
+            res = subprocess.run(["git", "clone", "--", remote, full], capture_output=True, text=True, encoding="utf-8",
                                  errors="replace", timeout=600)
             say(f"  {slug}: {'cloned' if res.returncode == 0 else 'FAILED ' + res.stderr.strip()[:200]}")
 
@@ -6179,7 +6490,7 @@ def cmd_state(args):
 
 BUILTIN_COMMANDS = {
     "init", "wire", "unwire", "routes", "projects", "index", "find", "where", "graph", "context",
-    "link", "conflicts", "mark", "adopt", "code-sync", "probe", "check", "deadlines", "calendar",
+    "link", "conflicts", "mark", "adopt", "code-sync", "probe", "check", "deadlines", "calendar", "cal",
     "todo", "coach", "inventory", "move", "verify", "undo", "core-diff", "core-apply", "core-accept",
     "dev-check", "dev-setup", "state", "mail", "ext", "run",
 }
@@ -6231,6 +6542,7 @@ def _exec_user_command(root, brain, cmd_info, extra_argv):
         ATLAS_ROOT=root,
         ATLAS_BRAIN=brain,
         ATLAS_SECRETS=os.path.join(brain, "_secrets"),
+        ATLAS_CORE_TOOLS=TOOLS_DIR,
     )
     runner = cmd_info["runner"]
     script = cmd_info["path"]
@@ -6624,7 +6936,10 @@ def main():
     p.add_argument("--soreness", type=int, help="muscle soreness (1-5) for `note` readiness check-in")
     p.add_argument("--leg-pain", type=int, help="peripheral local leg soreness/pain (1-5) for `note` GELB-B detection")
     p.add_argument("--fatigue-7d", type=int, help="weekly 7-day global fatigue rating (1-5) for `note`")
-    p.add_argument("--days", type=int, default=14, help="horizon in days for `sync` (default 90; supports 365-1825 for multi-year), `zwo`, or `push` (default 14)")
+    p.add_argument("--activity-id", help="explicit activity ID to annotate in `note`")
+    p.add_argument("--log-workout", action="store_true", help="explicitly create a manual workout entry in `note` when no synced activity exists")
+    p.add_argument("--duration", type=int, help="manual workout duration in minutes for `note --log-workout`")
+    p.add_argument("--days", type=int, default=None, help="horizon in days for `sync` (default 90; supports 365-1825 for multi-year), `zwo`, or `push` (default 14)")
     p.add_argument("--health-days", type=int, default=None, help="optional override lookback days (14-730) for Google Health / wellness sync")
     p.add_argument("--months", type=int, default=6, help="lookback months for `history` (default 6)")
     p.add_argument("--year", type=int, default=None, help="calendar year filter (e.g. `2025`) for `history`")
@@ -6649,6 +6964,7 @@ def main():
     p.add_argument("--renew", action="store_true", help="trigger 1-click Google Health token renewal (`auth-google-health --renew`)")
     p.add_argument("--client-id", help="OAuth Client ID for `auth-strava` or `auth-hammerhead`")
     p.add_argument("--client-secret", help="OAuth Client Secret for `auth-strava` or `auth-hammerhead`")
+    p.add_argument("--broker-url", help="optional OAuth Token Broker URL for `auth-strava`")
     p.add_argument("--access-token", help="OAuth Access Token for `auth-strava` or `auth-hammerhead`")
     p.add_argument("--refresh-token", help="OAuth Refresh Token for `auth-strava` or `auth-hammerhead`")
     p.add_argument("--code", help="OAuth authorization code for headless `auth-strava` or `auth-hammerhead`")
@@ -6660,6 +6976,7 @@ def main():
     p.add_argument("--api-key", help="Intervals.icu API key for `auth-intervals`")
     p.add_argument("--port", type=int, default=8766, help="loopback OAuth callback port (default: 8766)")
     p.add_argument("--open", action="store_true", help="open visual calendar in Coach View")
+    p.add_argument("--sync", action="store_true", help="explicitly refresh Strava/Health data during `context`")
     p.add_argument("--no-sync", action="store_true", help="skip automatic Strava background sync during `context`")
     p.add_argument("--recreate", action="store_true", help="delete and re-upload existing remote workouts during `push`")
     p.add_argument("--execute", action="store_true")

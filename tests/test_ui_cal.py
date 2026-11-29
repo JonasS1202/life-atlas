@@ -88,12 +88,25 @@ class UiCalUnit(unittest.TestCase):
             base_url = f"http://127.0.0.1:{bound_port}"
             opener = urllib.request.build_opener(_NoRedirect)
 
-            # 1. /healthz -> 200 atlas-oauth-v8
+            # 1. /healthz -> 200 atlas-oauth-v8 and instance PID file written
             with urllib.request.urlopen(f"{base_url}/healthz", timeout=3) as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(resp.read(), b"atlas-oauth-v8")
+            pid_file = os.path.join(cache_dir, "oauth_server.pid")
+            self.assertTrue(os.path.isfile(pid_file))
+            with open(pid_file, encoding="utf-8") as pf:
+                self.assertEqual(int(pf.read().strip()), proc.pid)
 
-            # 2. /strava-connect -> 302 redirect to Strava OAuth
+            # 2a. /strava-connect WITHOUT strava.env -> HTTP 200 setup page (no hardcoded client_id!)
+            with urllib.request.urlopen(f"{base_url}/strava-connect", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                body_s = resp.read().decode("utf-8")
+                self.assertIn("Strava API Setup", body_s)
+                self.assertIn("auth-strava", body_s)
+                self.assertNotIn("strava.com/oauth/authorize", body_s)
+
+            # 2b. /strava-connect WITH strava.env -> 302 redirect with user's client_id + CSRF state
+            _write_file(os.path.join(self.brain, "_secrets", "strava.env"), "STRAVA_CLIENT_ID=55555\n")
             try:
                 opener.open(f"{base_url}/strava-connect", timeout=3)
                 self.fail("Expected 302 redirect on /strava-connect")
@@ -102,7 +115,26 @@ class UiCalUnit(unittest.TestCase):
                     self.assertEqual(e.code, 302)
                     loc = e.headers.get("Location", "")
                     self.assertIn("strava.com/oauth/authorize", loc)
+                    self.assertIn("client_id=55555", loc)
+                    self.assertIn("&state=", loc)
                     self.assertIn(f"127.0.0.1%3A{bound_port}%2Fstrava-callback", loc)
+
+            # 2c. /strava-callback rejects missing or forged CSRF state (HTTP 400)
+            for bad_cb in ("/strava-callback?code=fake", "/strava-callback?code=fake&state=forged-csrf"):
+                try:
+                    urllib.request.urlopen(f"{base_url}{bad_cb}", timeout=3)
+                    self.fail(f"Expected 400 for {bad_cb}")
+                except urllib.error.HTTPError as e:
+                    with e:
+                        self.assertEqual(e.code, 400)
+
+            # 2d. /hammerhead-connect MUST NOT persist credentials passed via HTTP GET query params
+            try:
+                opener.open(f"{base_url}/hammerhead-connect?client_id=evil&client_secret=evil", timeout=3)
+            except urllib.error.HTTPError as e:
+                with e:
+                    self.assertIn(e.code, (200, 302))
+            self.assertFalse(os.path.exists(os.path.join(self.brain, "_secrets", "hammerhead.env")))
 
             # 3. /gcal-connect without client JSON -> clean setup page with ZERO calendar.html links
             with urllib.request.urlopen(f"{base_url}/gcal-connect?account=work", timeout=3) as resp:
@@ -667,8 +699,8 @@ class UiCalUnit(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertIn("Atlas safety guard", captured[0][1])
         self.assertIn("Zahnarzt anrufen", captured[0][1])
-        self.assertIn("HEAD~1:calendar/README.md", captured[0][1])
-        prev = subprocess.run(["git", "show", "HEAD~1:calendar/README.md"], cwd=self.brain, capture_output=True, text=True, check=True).stdout
+        self.assertIn("HEAD:calendar/README.md", captured[0][1])
+        prev = subprocess.run(["git", "show", "HEAD:calendar/README.md"], cwd=self.brain, capture_output=True, text=True, check=True).stdout
         self.assertIn("Zahnarzt anrufen", prev)
 
     def test_v180_guard_sync_uid_and_open_todos_dated_dedup_and_rollover_push(self):
@@ -736,6 +768,73 @@ class UiCalUnit(unittest.TestCase):
             hk.cal_sync.auto_push_on_stop = orig_push
         self.assertIn("Overdue rollover (policy=rollover_today)", sess)
         self.assertEqual(len(push_calls), 1)
+
+    def test_v182_p1_readonly_guard_rollover_time_lock_timeout_and_layer_file(self):
+        """P1-8: read-only layer blocks mutations, rollover keeps time & non-trailing UID, lock raises TimeoutError, layer_file validated."""
+        today = dt.date(2026, 11, 26)
+        ro_md = os.path.join(self.brain, "calendar", "work.md")
+        _write_file(
+            ro_md,
+            "---\nsummary: Work Mirror\ntags: [calendar]\ncal_mode: read-only\n---\n# Work\n\n"
+            "## Timeline\n\n"
+            "- [ ] 2026-11-26 10:00 [event] Boss Standup\n",
+        )
+        # 1. Read-only calendar layer blocks all 4 mutation helpers with 403
+        for res in (
+            cal_engine.toggle_todo_in_brain(self.brain, "calendar/work.md", what="Boss Standup"),
+            cal_engine.reschedule_task_in_brain(self.brain, "calendar/work.md", "2026-11-27", what="Boss Standup", today=today),
+            cal_engine.unschedule_todo_in_brain(self.brain, "calendar/work.md", what="Boss Standup"),
+            cal_engine.add_todo_in_brain(self.brain, "Cannot add", target_date_spec="2026-11-27", layer_file="work", today=today),
+        ):
+            self.assertFalse(res["ok"])
+            self.assertEqual(res.get("code"), 403)
+
+        # 2. Writable custom layer returns exact `rel` for undated adds and rejects traversal
+        team_md = os.path.join(self.brain, "calendar", "team.md")
+        _write_file(team_md, "---\nsummary: Team\ncal_mode: bidirectional\n---\n# Team\n\n## Timeline\n")
+        r_undated = cal_engine.add_todo_in_brain(self.brain, "Backlog item", layer_file="team")
+        self.assertTrue(r_undated["ok"])
+        self.assertEqual(r_undated["rel"], "calendar/team.md")
+        r_bad_layer = cal_engine.add_todo_in_brain(self.brain, "Escape", layer_file="../escape")
+        self.assertFalse(r_bad_layer["ok"])
+        self.assertEqual(r_bad_layer.get("code"), 400)
+
+        # 3. Rollover preserves `HH:MM-HH:MM` time window AND non-trailing `<!-- g:uid -->`
+        cal_md = os.path.join(self.brain, "calendar", "README.md")
+        _write_file(
+            cal_md,
+            "---\nsummary: Calendar\ntags: [calendar]\n---\n# Calendar\n\n## Timeline\n\n"
+            "- [ ] 2026-11-24 14:00-15:00 [todo] Call insurance <!-- g:a1b2c3d4 --> [feedback: busy]\n",
+        )
+        rr = cal_engine.rollover_overdue_todos_in_brain(self.brain, today=today)
+        self.assertTrue(rr["ok"])
+        self.assertEqual(len(rr["moved"]), 1)
+        with open(cal_md, encoding="utf-8") as fh:
+            rolled = fh.read()
+        self.assertIn(
+            "- [ ] 2026-11-26 14:00-15:00 [todo] Call insurance [feedback: busy] (orig 2026-11-24) <!-- g:a1b2c3d4 -->",
+            rolled,
+        )
+
+        # 4. `brain_write_lock` raises TimeoutError when held by another open file descriptor
+        if os.name != "nt":
+            import fcntl
+            lock_path = os.path.join(self.brain, "_atlas", "cache", ".todo.lock")
+            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            with open(lock_path, "a+") as holder:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        with cal_engine.brain_write_lock(self.brain, timeout=0.15):
+                            pass
+                finally:
+                    fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+        # 5. Strava CSRF state helper: single-use + rejects wrong state
+        st = cal_engine.mint_strava_oauth_state(self.brain)
+        self.assertFalse(cal_engine.consume_strava_oauth_state(self.brain, "wrong-state"))
+        self.assertTrue(cal_engine.consume_strava_oauth_state(self.brain, st))
+        self.assertFalse(cal_engine.consume_strava_oauth_state(self.brain, st))
 
 
 if __name__ == "__main__":

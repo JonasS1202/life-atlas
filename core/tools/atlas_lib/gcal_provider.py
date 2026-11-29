@@ -917,6 +917,18 @@ class GoogleCalendarProvider(CalendarProvider):
                 },
             )
         if event_id:
+            # Google Calendar API v3 `events.patch` uses JSON Merge Patch on nested `start`/`end`:
+            # switching All-Day (`date`) <-> Timed (`dateTime`) requires explicitly nullifying the opposing key(s).
+            for dt_key in ("start", "end"):
+                dt_obj = body.get(dt_key)
+                if isinstance(dt_obj, dict):
+                    dt_copy = dict(dt_obj)
+                    if dt_copy.get("dateTime") and "date" not in dt_copy:
+                        dt_copy["date"] = None
+                    elif dt_copy.get("date") and "dateTime" not in dt_copy:
+                        dt_copy["dateTime"] = None
+                        dt_copy.setdefault("timeZone", None)
+                    body[dt_key] = dt_copy
             ev_enc = urllib.parse.quote(event_id, safe="")
             status, data = self._request(
                 account_id,
