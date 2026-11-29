@@ -1,0 +1,10 @@
+{
+  "settings_add": {
+    "require_todo_date": "false            # true | false: auto-pick a free date via pick_auto_todo_date() on undated adds",
+    "briefing_user_markdown": "false       # true | false: opt-in Antigravity Turn-1 metadata.user_markdown briefing"
+  },
+  "notes": [
+    "Atlas `2.0.0` modularizes `atlas.py` (< 900 lines with lazy `atlas_lib/cli_*.py` & centralized `frontmatter.py`), upgrades search (`atlas.py find`) to 4-signal Pure-Stdlib Reciprocal Rank Fusion (RRF) + Temporal Recency Decay, and adds a proactive `< 20 ms` `PreToolUse` safety hook (Charter §2 `_atlas/` guard, Charter §4 credential-store guard, and pre-write calendar bulk-delete protection) wired automatically on re-wire (`atlas.py wire --agent <agent> --execute` + `atlas.py probe`).",
+    "New opt-in `v2.0.0` platform & workflow tools: Sleep-Time Consolidation (`atlas.py consolidate --days 30`), Bi-Temporal Fact Conflict Scanner (`atlas.py conflicts --scan`, respecting `superseded_by:`), Pure-Stdlib stdio MCP Server (`atlas.py mcp-serve`, 5 scoped tools for hook-less clients), Mobile Capture Bridge (`atlas.py inbox pull` for WebDAV/HTTP Relay -> `brain/inbox/`), Smart Scheduling (`overdue_todo_policy: rollover_next_free`, `todo add --to auto`, `todo review`), Mail Triage & Thread Digest (`atlas.py mail triage|digest`, `--expect-uidvalidity`), proactive Day-5/6 Google OAuth expiry warnings, and opt-in CalDAV `mode: vtodo` layers for Apple Reminders / Nextcloud Tasks."
+  ]
+}

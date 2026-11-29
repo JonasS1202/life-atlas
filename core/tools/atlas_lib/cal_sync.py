@@ -528,6 +528,43 @@ class CompositeCalendarProvider(gcal_provider.CalendarProvider):
             account_id, calendar_ids, time_min, time_max, time_zone=time_zone
         )
 
+    def list_vtodo_lists(self, account_id: str) -> list[dict[str, Any]]:
+        sub = self._sub(account_id)
+        if not hasattr(sub, "list_vtodo_lists"):
+            return []
+        return sub.list_vtodo_lists(account_id)
+
+    def pull_vtodos(self, account_id: str, calendar_id: str, sync_token: str = "") -> dict[str, Any]:
+        sub = self._sub(account_id)
+        if not hasattr(sub, "pull_vtodos"):
+            raise gcal_provider.CalendarProviderError(
+                f"Provider for account '{account_id}' does not support CalDAV VTODO layers.",
+                status=400, code="vtodo_unsupported",
+            )
+        return sub.pull_vtodos(account_id, calendar_id, sync_token=sync_token)
+
+    def upsert_vtodo(
+        self,
+        account_id: str,
+        calendar_id: str,
+        todo_body: dict[str, Any],
+        item_id: str | None = None,
+        timezone: str = "",
+    ) -> dict[str, Any]:
+        sub = self._sub(account_id)
+        if not hasattr(sub, "upsert_vtodo"):
+            raise gcal_provider.CalendarProviderError(
+                f"Provider for account '{account_id}' does not support CalDAV VTODO layers.",
+                status=400, code="vtodo_unsupported",
+            )
+        return sub.upsert_vtodo(account_id, calendar_id, todo_body, item_id=item_id, timezone=timezone)
+
+    def delete_vtodo(self, account_id: str, calendar_id: str, item_id: str, etag: str = "") -> bool:
+        sub = self._sub(account_id)
+        if hasattr(sub, "delete_vtodo"):
+            return sub.delete_vtodo(account_id, calendar_id, item_id, etag=etag)
+        return sub.delete_event(account_id, calendar_id, item_id)
+
 
 def build_default_provider(brain: str, timeout: float = 15.0) -> CompositeCalendarProvider:
     """Create the default multi-provider dispatcher covering both Google Calendar and CalDAV/Apple iCloud."""
@@ -538,6 +575,8 @@ def _layer_freebusy_enabled(layer: dict[str, Any]) -> bool:
     """Determine whether a calendar layer contributes to `cal freebusy` busy windows."""
     if "freebusy" in layer and layer["freebusy"] != "":
         return bool(layer["freebusy"])
+    if str(layer.get("mode") or "").lower() == "vtodo":
+        return False
     if str(layer.get("default_kind") or "").lower() == "birthday":
         return False
     return True
@@ -2916,6 +2955,365 @@ def run_sync(
                         _save_cursor(aid, cid, next_tok, is_full)
 
             # ---------------------------------------------------------------
+            # PASS B-VTODO: Opt-In CalDAV `VTODO` Task Layers (`mode: vtodo`)
+            # Existing `VEVENT` layers (`bidirectional`, `read-only`) remain untouched.
+            # ---------------------------------------------------------------
+            for ly in layers:
+                if str(ly.get("mode") or "").strip().lower() != "vtodo":
+                    continue
+                if not hasattr(prov, "pull_vtodos") or not hasattr(prov, "upsert_vtodo"):
+                    report["warnings"].append(
+                        f"vtodo layer '{ly.get('id') or ly.get('file')}': provider does not support CalDAV VTODO."
+                    )
+                    continue
+                rel = f"calendar/{ly['file']}"
+                aid = str(ly["account"])
+                cid = str(ly["calendar_id"])
+                if execute:
+                    _ensure_layer_md_file(brain, ly)
+                _raw_vt_lines, local_vt_items = parse_calendar_md_items(brain, rel, today=today)
+                local_vt_by_uid: dict[str, dict[str, Any]] = {}
+                unlinked_vt_local: list[dict[str, Any]] = []
+                for it in local_vt_items:
+                    if it["sync_id"]:
+                        local_vt_by_uid[it["sync_id"]] = it
+                    else:
+                        unlinked_vt_local.append(it)
+
+                def _vtodo_snap(td: dict[str, Any], fb_date: str) -> dict[str, Any]:
+                    d_due = str(td.get("due_date") or "").strip() or fb_date
+                    return {
+                        "start": d_due,
+                        "end": d_due,
+                        "time": str(td.get("due_time") or "").strip(),
+                        "title": re.sub(r"\s+", " ", str(td.get("summary") or "")).strip(),
+                        "status": str(td.get("status") or "open"),
+                        "kind": "todo",
+                        "subkind": "",
+                    }
+
+                def _local_to_vtodo_body(item: dict[str, Any], uid_s: str, prev_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+                    title_clean = re.sub(r"\s+", " ", str(item.get("what") or "")).strip()
+                    prio_v = str((prev_meta or {}).get("priority") or "")
+                    m_pr = re.search(r"\b#(high|med|low)\b", title_clean, re.I)
+                    if m_pr:
+                        prio_v = m_pr.group(1).lower()
+                    body_td: dict[str, Any] = {
+                        "summary": title_clean,
+                        "due_date": str(item.get("start") or ""),
+                        "due_time": str(item.get("time") or "").split("-", 1)[0].strip() if item.get("time") else "",
+                        "status": str(item.get("status") or "open"),
+                        "atlas_uid": uid_s,
+                    }
+                    if prio_v:
+                        body_td["priority"] = prio_v
+                    if prev_meta and prev_meta.get("description"):
+                        body_td["description"] = str(prev_meta["description"])
+                    return body_td
+
+                pulled_vt_by_id: dict[str, dict[str, Any]] = {}
+                vt_is_full = False
+                vt_next_tok = ""
+                if not push_only:
+                    cur_vt_row = conn.execute(
+                        "SELECT sync_token FROM calendar_cursors WHERE account_id=? AND calendar_id=?",
+                        (aid, cid),
+                    ).fetchone()
+                    st_vt = str(cur_vt_row["sync_token"]) if cur_vt_row else ""
+                    try:
+                        vt_res = prov.pull_vtodos(aid, cid, sync_token=st_vt)
+                        vt_is_full = bool(vt_res.get("full_sync"))
+                        vt_next_tok = str(vt_res.get("next_sync_token") or "")
+                        for td in (vt_res.get("vtodos") or []):
+                            tid = str(td.get("id") or "")
+                            if tid:
+                                pulled_vt_by_id[tid] = td
+                    except gcal_provider.CalendarProviderError as exc:
+                        report["warnings"].append(f"{aid}/{cid} (vtodo): {exc}")
+                        continue
+
+                db_vt_rows = conn.execute(
+                    "SELECT * FROM event_links WHERE layer_file=?",
+                    (rel,),
+                ).fetchall()
+                vt_links_by_uid = {str(r["atlas_uid"]): dict(r) for r in db_vt_rows}
+                vt_md_replacements: dict[int, str] = {}
+                vt_md_insertions: list[tuple[str, str]] = []
+                matched_vt_remote_ids: set[str] = set()
+
+                # B-VTODO-1: Linked 3-way diff
+                for uid, link in list(vt_links_by_uid.items()):
+                    rem_id = str(link["gcal_event_id"])
+                    l_item = local_vt_by_uid.get(uid)
+                    r_td = pulled_vt_by_id.get(rem_id)
+                    if r_td is not None:
+                        matched_vt_remote_ids.add(rem_id)
+
+                    remote_deleted = (
+                        not push_only
+                        and r_td is None
+                        and vt_is_full
+                        and link["status"] == "active"
+                    )
+                    if remote_deleted:
+                        r_td = {"id": rem_id, "status_remote": "cancelled", "status": "skipped"}
+
+                    if link["status"] != "active":
+                        continue
+
+                    if l_item is None or l_item["is_local"]:
+                        if not pull_only:
+                            snap_old = json.loads(link["last_atlas_snapshot"] or "{}")
+                            pending_remote_deletes.append({
+                                "atlas_uid": uid,
+                                "layer_file": rel,
+                                "account_id": aid,
+                                "calendar_id": cid,
+                                "gcal_event_id": rem_id,
+                                "date": str(link["date_start"] or today.isoformat()),
+                                "title": str(snap_old.get("title") or uid),
+                                "organizer_self": True,
+                                "is_vtodo": True,
+                                "reason": "marked_local" if (l_item and l_item["is_local"]) else "deleted_in_atlas",
+                            })
+                        continue
+
+                    a_snap = {**_canonical_atlas_snapshot(l_item), "kind": "todo", "subkind": ""}
+                    a_hash = _hash_snapshot(a_snap)
+                    a_changed = a_hash != str(link["last_atlas_hash"] or "")
+
+                    if r_td and r_td.get("status_remote") == "cancelled":
+                        if not push_only:
+                            report["pulled_cancelled"] += 1
+                            report["actions"].append(f"[vtodo cancel] {rel}: {l_item['start']} {l_item['what']}")
+                            new_ln = render_atlas_line(
+                                l_item["start"], l_item["end"], l_item["time"],
+                                "todo", "", l_item["what"], status="skipped", atlas_uid=uid,
+                                preserve_suffix_from=l_item["raw_what"],
+                            )
+                            vt_md_replacements[l_item["line"]] = new_ln
+                            if execute:
+                                conn.execute(
+                                    "UPDATE event_links SET status='deleted_remote', updated_at=? WHERE atlas_uid=?",
+                                    (time.time(), uid),
+                                )
+                        continue
+
+                    g_snap = _vtodo_snap(r_td, str(link["date_start"] or l_item["start"])) if r_td else None
+                    g_hash = _hash_snapshot(g_snap) if g_snap is not None else str(link["last_gcal_hash"] or "")
+                    g_changed = (r_td is not None) and (g_hash != str(link["last_gcal_hash"] or ""))
+
+                    if g_changed and not a_changed and not push_only and g_snap is not None:
+                        new_ln = render_atlas_line(
+                            g_snap["start"], g_snap["end"], g_snap["time"],
+                            "todo", "", g_snap["title"] or l_item["what"],
+                            status=g_snap["status"], atlas_uid=uid,
+                            preserve_suffix_from=l_item["raw_what"],
+                        )
+                        vt_md_replacements[l_item["line"]] = new_ln
+                        report["pulled_updated"] += 1
+                        report["actions"].append(f"[vtodo pull~] {rel}: {g_snap['start']} [{g_snap['status']}] {g_snap['title']}")
+                        if execute:
+                            new_p = parse_atlas_timeline_line(new_ln, rel, line_no=l_item["line"], today=today)
+                            na_snap = {**_canonical_atlas_snapshot(new_p), "kind": "todo", "subkind": ""} if new_p else g_snap
+                            meta_vt = {
+                                "vtodo": True,
+                                "priority": str(r_td.get("priority") or ""),
+                                "description": str(r_td.get("description") or ""),
+                                "layer_label": str(ly.get("label") or ly.get("id") or ""),
+                            }
+                            conn.execute(
+                                "UPDATE event_links SET etag=?, date_start=?, date_end=?, last_atlas_hash=?, last_gcal_hash=?, last_atlas_snapshot=?, last_gcal_snapshot=?, meta_json=?, updated_at=? WHERE atlas_uid=?",
+                                (
+                                    str(r_td.get("etag") or ""), g_snap["start"], g_snap["end"],
+                                    _hash_snapshot(na_snap), g_hash,
+                                    json.dumps(na_snap, ensure_ascii=False), json.dumps(g_snap, ensure_ascii=False),
+                                    json.dumps(meta_vt, ensure_ascii=False), time.time(), uid,
+                                ),
+                            )
+                    elif a_changed and not g_changed and not pull_only:
+                        prev_meta_vt = json.loads(link["meta_json"] or "{}")
+                        td_body = _local_to_vtodo_body(l_item, uid, prev_meta=prev_meta_vt)
+                        report["pushed_updated"] += 1
+                        report["actions"].append(f"[vtodo push~] {aid}/{cid[:16]}: {l_item['start']} [{l_item['status']}] {l_item['what']}")
+                        if execute:
+                            try:
+                                upd_td = prov.upsert_vtodo(aid, cid, td_body, item_id=rem_id, timezone=tz)
+                                ng_snap = _vtodo_snap(upd_td, l_item["start"])
+                                conn.execute(
+                                    "UPDATE event_links SET etag=?, date_start=?, date_end=?, last_atlas_hash=?, last_gcal_hash=?, last_atlas_snapshot=?, last_gcal_snapshot=?, updated_at=? WHERE atlas_uid=?",
+                                    (
+                                        str(upd_td.get("etag") or ""), l_item["start"], l_item["end"],
+                                        a_hash, _hash_snapshot(ng_snap),
+                                        json.dumps(a_snap, ensure_ascii=False), json.dumps(ng_snap, ensure_ascii=False),
+                                        time.time(), uid,
+                                    ),
+                                )
+                            except gcal_provider.CalendarProviderError as exc:
+                                report["warnings"].append(f"vtodo push update '{l_item['what']}': {exc}")
+                    elif a_changed and g_changed and g_snap is not None:
+                        if a_hash == g_hash:
+                            if execute:
+                                conn.execute(
+                                    "UPDATE event_links SET last_atlas_hash=?, last_gcal_hash=?, last_atlas_snapshot=?, last_gcal_snapshot=?, updated_at=? WHERE atlas_uid=?",
+                                    (a_hash, g_hash, json.dumps(a_snap, ensure_ascii=False), json.dumps(g_snap, ensure_ascii=False), time.time(), uid),
+                                )
+                        else:
+                            report["conflicts_added"] += 1
+                            report["actions"].append(f"[vtodo conflict] {rel}: {l_item['start']} {l_item['what']}")
+                            if execute:
+                                _upsert_conflict(
+                                    conn, "both_modified", uid, rel, aid, cid, rem_id,
+                                    l_item["start"], f"VTODO conflict: '{l_item['what']}' vs '{g_snap['title']}'",
+                                    a_snap, g_snap, score=1.0,
+                                )
+
+                # B-VTODO-2: Auto-link unlinked local <-> remote VTODOs
+                unlinked_vt_remote = [
+                    (rid, td) for rid, td in pulled_vt_by_id.items()
+                    if rid not in matched_vt_remote_ids and td.get("status_remote") != "cancelled"
+                ]
+                consumed_vt_remote: set[str] = set()
+                still_unlinked_vt_local: list[dict[str, Any]] = []
+                for l_item in unlinked_vt_local:
+                    if l_item["is_local"]:
+                        continue
+                    best_vt: tuple[float, str, dict[str, Any]] | None = None
+                    for rid, td in unlinked_vt_remote:
+                        if rid in consumed_vt_remote:
+                            continue
+                        td_due = str(td.get("due_date") or "")
+                        if td_due and td_due != l_item["start"]:
+                            continue
+                        sim_v = title_similarity(l_item["what"], str(td.get("summary") or ""))
+                        if sim_v >= 0.85 and (best_vt is None or sim_v > best_vt[0]):
+                            best_vt = (sim_v, rid, td)
+                    if best_vt is not None:
+                        _sv, rid, td = best_vt
+                        consumed_vt_remote.add(rid)
+                        uid = str(td.get("atlas_uid") or "") or _new_atlas_uid()
+                        base_ln, _ = strip_sync_comment(l_item["raw"])
+                        vt_md_replacements[l_item["line"]] = f"{base_ln.rstrip()} <!-- g:{uid} -->"
+                        report["auto_linked"] += 1
+                        report["actions"].append(f"[vtodo link] {rel}: {l_item['start']} '{l_item['what']}'")
+                        if execute:
+                            a_snap = {**_canonical_atlas_snapshot(l_item), "kind": "todo", "subkind": ""}
+                            g_snap = _vtodo_snap(td, l_item["start"])
+                            meta_vt = {
+                                "vtodo": True,
+                                "priority": str(td.get("priority") or ""),
+                                "description": str(td.get("description") or ""),
+                                "layer_label": str(ly.get("label") or ly.get("id") or ""),
+                            }
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO event_links
+                                (atlas_uid, layer_file, account_id, calendar_id, gcal_event_id, ical_uid, etag,
+                                 recurring_event_id, date_start, date_end, last_atlas_hash, last_gcal_hash,
+                                 last_atlas_snapshot, last_gcal_snapshot, meta_json, status, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                                """,
+                                (
+                                    uid, rel, aid, cid, rid, str(td.get("uid") or ""), str(td.get("etag") or ""),
+                                    l_item["start"], l_item["end"],
+                                    _hash_snapshot(a_snap), _hash_snapshot(g_snap),
+                                    json.dumps(a_snap, ensure_ascii=False), json.dumps(g_snap, ensure_ascii=False),
+                                    json.dumps(meta_vt, ensure_ascii=False), time.time(),
+                                ),
+                            )
+                        continue
+                    still_unlinked_vt_local.append(l_item)
+
+                # B-VTODO-3: Pull brand-new remote VTODOs into `brain/calendar/<layer>.md`
+                if not push_only:
+                    for rid, td in unlinked_vt_remote:
+                        if rid in consumed_vt_remote:
+                            continue
+                        uid = str(td.get("atlas_uid") or "") or _new_atlas_uid()
+                        g_snap = _vtodo_snap(td, today.isoformat())
+                        new_ln = render_atlas_line(
+                            g_snap["start"], g_snap["end"], g_snap["time"],
+                            "todo", "", g_snap["title"] or "(Aufgabe)",
+                            status=g_snap["status"], atlas_uid=uid,
+                        )
+                        vt_md_insertions.append((g_snap["start"], new_ln))
+                        report["pulled_new"] += 1
+                        report["actions"].append(f"[vtodo pull+] {rel}: {g_snap['start']} [{g_snap['status']}] {g_snap['title']}")
+                        if execute:
+                            new_p = parse_atlas_timeline_line(new_ln, rel, line_no=0, today=today)
+                            a_snap = {**_canonical_atlas_snapshot(new_p), "kind": "todo", "subkind": ""} if new_p else g_snap
+                            meta_vt = {
+                                "vtodo": True,
+                                "priority": str(td.get("priority") or ""),
+                                "description": str(td.get("description") or ""),
+                                "layer_label": str(ly.get("label") or ly.get("id") or ""),
+                            }
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO event_links
+                                (atlas_uid, layer_file, account_id, calendar_id, gcal_event_id, ical_uid, etag,
+                                 recurring_event_id, date_start, date_end, last_atlas_hash, last_gcal_hash,
+                                 last_atlas_snapshot, last_gcal_snapshot, meta_json, status, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                                """,
+                                (
+                                    uid, rel, aid, cid, rid, str(td.get("uid") or ""), str(td.get("etag") or ""),
+                                    g_snap["start"], g_snap["end"],
+                                    _hash_snapshot(a_snap), _hash_snapshot(g_snap),
+                                    json.dumps(a_snap, ensure_ascii=False), json.dumps(g_snap, ensure_ascii=False),
+                                    json.dumps(meta_vt, ensure_ascii=False), time.time(),
+                                ),
+                            )
+
+                # B-VTODO-4: Push brand-new local `[todo]`s to CalDAV VTODO list
+                if not pull_only:
+                    for l_item in still_unlinked_vt_local:
+                        if l_item["status"] == "skipped":
+                            continue
+                        uid = _new_atlas_uid()
+                        td_body = _local_to_vtodo_body(l_item, uid)
+                        report["pushed_new"] += 1
+                        report["actions"].append(f"[vtodo push+] {aid}/{cid[:16]}: {l_item['start']} [{l_item['status']}] {l_item['what']}")
+                        if execute:
+                            try:
+                                created_td = prov.upsert_vtodo(aid, cid, td_body, timezone=tz)
+                                base_ln, _ = strip_sync_comment(l_item["raw"])
+                                vt_md_replacements[l_item["line"]] = f"{base_ln.rstrip()} <!-- g:{uid} -->"
+                                a_snap = {**_canonical_atlas_snapshot(l_item), "kind": "todo", "subkind": ""}
+                                g_snap = _vtodo_snap(created_td, l_item["start"])
+                                meta_vt = {
+                                    "vtodo": True,
+                                    "priority": str(created_td.get("priority") or td_body.get("priority") or ""),
+                                    "description": str(created_td.get("description") or ""),
+                                    "layer_label": str(ly.get("label") or ly.get("id") or ""),
+                                }
+                                conn.execute(
+                                    """
+                                    INSERT OR REPLACE INTO event_links
+                                    (atlas_uid, layer_file, account_id, calendar_id, gcal_event_id, ical_uid, etag,
+                                     recurring_event_id, date_start, date_end, last_atlas_hash, last_gcal_hash,
+                                     last_atlas_snapshot, last_gcal_snapshot, meta_json, status, updated_at)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                                    """,
+                                    (
+                                        uid, rel, aid, cid, str(created_td.get("id") or ""),
+                                        str(created_td.get("uid") or ""), str(created_td.get("etag") or ""),
+                                        l_item["start"], l_item["end"],
+                                        _hash_snapshot(a_snap), _hash_snapshot(g_snap),
+                                        json.dumps(a_snap, ensure_ascii=False), json.dumps(g_snap, ensure_ascii=False),
+                                        json.dumps(meta_vt, ensure_ascii=False), time.time(),
+                                    ),
+                                )
+                            except gcal_provider.CalendarProviderError as exc:
+                                report["warnings"].append(f"vtodo push create '{l_item['what']}': {exc}")
+
+                if execute:
+                    if _apply_markdown_edits(brain, rel, vt_md_replacements, vt_md_insertions):
+                        report["files_changed"].append(rel)
+                    if not push_only:
+                        _save_cursor(aid, cid, vt_next_tok, vt_is_full)
+
+            # ---------------------------------------------------------------
             # PASS C: Push-Only Decentralized `due:` Items (into Tasks subcalendar)
             # ---------------------------------------------------------------
             default_ly = next((ly for ly in layers if ly.get("file") == "README.md" and ly.get("mode") == "bidirectional"), None)
@@ -3126,6 +3524,8 @@ def run_sync(
                                 if item_del["reason"] == "marked_local" and not item_del.get("organizer_self", True):
                                     # Defense-in-depth: never send `declined` RSVP when marking an external invite `#local`
                                     pass
+                                elif item_del.get("is_vtodo") and hasattr(prov, "delete_vtodo"):
+                                    prov.delete_vtodo(item_del["account_id"], item_del["calendar_id"], item_del["gcal_event_id"])
                                 elif item_del.get("organizer_self", True):
                                     prov.delete_event(item_del["account_id"], item_del["calendar_id"], item_del["gcal_event_id"])
                                 else:

@@ -993,6 +993,132 @@ class CalDAVProviderUnit(unittest.TestCase):
         mg_reqs = [r for r in self.server.requests if r[0] == "REPORT" and "calendar-multiget" in r[2]]
         self.assertEqual(len(mg_reqs), 3)
 
+    def test_v200_opt_in_caldav_vtodo_layer_sync(self) -> None:
+        """v2.0.0: Opt-in CalDAV `VTODO` discovery, RFC-5545 parser/builder, and bidirectional `mode: vtodo` sync without affecting `VEVENT` layers."""
+        # 1. Default `list_calendars()` STILL skips VTODO-only Reminders (100% VEVENT backward-compat),
+        #    while opt-in `list_vtodo_lists()` discovers `/10001/calendars/reminders/`!
+        vevent_cals = self.provider.list_calendars("icloud")
+        self.assertNotIn("/10001/calendars/reminders/", [c["id"] for c in vevent_cals])
+        vtodo_lists = self.provider.list_vtodo_lists("icloud")
+        self.assertEqual([c["id"] for c in vtodo_lists], ["/10001/calendars/reminders/"])
+        self.assertEqual(vtodo_lists[0]["summary"], "Reminders")
+
+        # 2. RFC 5545 VTODO roundtrip (SUMMARY, DUE, STATUS, PRIORITY, UID, DTSTAMP, escaping & VALARM preservation)
+        sample_vtodo = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Apple//EN\r\n"
+            "BEGIN:VTODO\r\nUID:rem-1@icloud\r\nDTSTAMP:20261125T080000Z\r\n"
+            "SUMMARY:Steuerbelege\\, Q4 sammeln\r\nDUE;VALUE=DATE:20261130\r\n"
+            "STATUS:NEEDS-ACTION\r\nPRIORITY:1\r\n"
+            "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Alarm\r\nEND:VALARM\r\n"
+            "END:VTODO\r\nEND:VCALENDAR\r\n"
+        )
+        parsed_vt = caldav_provider.parse_ics_vtodos(sample_vtodo)
+        self.assertEqual(len(parsed_vt), 1)
+        self.assertEqual(parsed_vt[0]["summary"], "Steuerbelege, Q4 sammeln")
+        self.assertEqual(parsed_vt[0]["due_date"], "2026-11-30")
+        self.assertEqual(parsed_vt[0]["status"], "open")
+        self.assertEqual(parsed_vt[0]["priority"], "high")
+        # Patch to COMPLETED preserving VALARM & UID
+        patched_ics = caldav_provider.build_vtodo_ics(
+            {"summary": "Steuerbelege, Q4 sammeln", "due_date": "2026-11-30", "status": "done", "priority": "high"},
+            existing_ics=sample_vtodo,
+        )
+        self.assertIn("BEGIN:VALARM", patched_ics)
+        self.assertIn("STATUS:COMPLETED", patched_ics)
+        self.assertIn("COMPLETED:", patched_ics)
+        re_parsed = caldav_provider.parse_ics_vtodos(patched_ics)[0]
+        self.assertEqual(re_parsed["uid"], "rem-1@icloud")
+        self.assertEqual(re_parsed["status"], "done")
+
+        # 3. Seed 2 remote VTODOs + 1 VEVENT on Home, configure `mode: vtodo` alongside `mode: bidirectional`
+        self.server.seed_ics("/10001/calendars/reminders/", "rem-open.ics", sample_vtodo)
+        self.server.seed_ics(
+            "/10001/calendars/reminders/",
+            "rem-done.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:rem-2@icloud\r\n"
+            "DTSTAMP:20261125T090000Z\r\nSUMMARY:Reifen wechseln\r\n"
+            "DUE;VALUE=DATE:20261128\r\nSTATUS:COMPLETED\r\nCOMPLETED:20261128T100000Z\r\n"
+            "PRIORITY:5\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+        )
+        self.server.seed_ics(
+            "/10001/calendars/home/",
+            "ev-home.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-home-1\r\n"
+            "DTSTART:20261127T140000Z\r\nDTEND:20261127T150000Z\r\nSUMMARY:Team Sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        cal_sync.save_sync_config(self.brain, {
+            "enabled": True,
+            "timezone": "UTC",
+            "layers": [
+                {
+                    "id": "home",
+                    "label": "Home",
+                    "file": "README.md",
+                    "provider": "caldav",
+                    "account": "icloud",
+                    "calendar_id": "/10001/calendars/home/",
+                    "mode": "bidirectional",
+                    "freebusy": True,
+                },
+                {
+                    "id": "reminders",
+                    "label": "Apple Reminders",
+                    "file": "reminders.md",
+                    "provider": "caldav",
+                    "account": "icloud",
+                    "calendar_id": "/10001/calendars/reminders/",
+                    "mode": "vtodo",
+                },
+            ],
+        })
+        rem_md = os.path.join(self.brain, "calendar", "reminders.md")
+        _write(
+            rem_md,
+            "---\nsummary: Apple Reminders\ntags: [calendar]\ncal_mode: vtodo\n---\n# Reminders\n\n## Timeline\n"
+            "- [ ] 2026-12-01 [todo] Neues Atlas Todo\n",
+        )
+        comp_prov = cal_sync.CompositeCalendarProvider(self.brain, caldav=self.provider)
+        r1 = cal_sync.run_sync(self.brain, provider=comp_prov, execute=True, today=self.today)
+        self.assertTrue(r1["ok"], r1)
+        self.assertEqual(r1["warnings"], [])
+        self.assertEqual(r1["pulled_new"], 3)  # 1 VEVENT (Home) + 2 VTODOs (Reminders)
+        self.assertEqual(r1["pushed_new"], 1)  # 1 new local [todo] pushed as VTODO!
+        with open(rem_md, encoding="utf-8") as fh:
+            rem_txt = fh.read()
+        self.assertIn("- [ ] 2026-11-30 [todo] Steuerbelege, Q4 sammeln", rem_txt)
+        self.assertIn("- [x] 2026-11-28 [todo] Reifen wechseln", rem_txt)
+        self.assertIn("<!-- g:", rem_txt)
+        # Verify pushed local todo exists on CalDAV server as valid VTODO
+        pushed_files = [k for k in self.server.items["/10001/calendars/reminders/"] if k.startswith("atlas-todo-")]
+        self.assertEqual(len(pushed_files), 1)
+        pushed_td = caldav_provider.parse_ics_vtodos(self.server.items["/10001/calendars/reminders/"][pushed_files[0]]["ics"])[0]
+        self.assertEqual(pushed_td["summary"], "Neues Atlas Todo")
+        self.assertEqual(pushed_td["due_date"], "2026-12-01")
+        self.assertEqual(pushed_td["status_ics"], "NEEDS-ACTION")
+
+        # 4. Toggle local `[ ]` -> `[x]` on Steuerbelege -> pushes `STATUS:COMPLETED` back to CalDAV!
+        _write(rem_md, rem_txt.replace("- [ ] 2026-11-30 [todo] Steuerbelege, Q4 sammeln", "- [x] 2026-11-30 [todo] Steuerbelege, Q4 sammeln"))
+        r2 = cal_sync.run_sync(self.brain, provider=comp_prov, execute=True, today=self.today)
+        self.assertEqual(r2["pushed_updated"], 1)
+        rem_open_after = caldav_provider.parse_ics_vtodos(self.server.items["/10001/calendars/reminders/"]["rem-open.ics"]["ics"])[0]
+        self.assertEqual(rem_open_after["status_ics"], "COMPLETED")
+        self.assertIn("BEGIN:VALARM", self.server.items["/10001/calendars/reminders/"]["rem-open.ics"]["ics"])
+
+        # 5. Remote completion on pushed todo -> pulls `[x]` into Atlas Markdown!
+        self.server.seed_ics(
+            "/10001/calendars/reminders/",
+            pushed_files[0],
+            caldav_provider.build_vtodo_ics(
+                {"summary": "Neues Atlas Todo", "due_date": "2026-12-01", "status": "done"},
+                existing_ics=self.server.items["/10001/calendars/reminders/"][pushed_files[0]]["ics"],
+            ),
+            record_delta=True,
+        )
+        r3 = cal_sync.run_sync(self.brain, provider=comp_prov, execute=True, today=self.today)
+        self.assertEqual(r3["pulled_updated"], 1)
+        with open(rem_md, encoding="utf-8") as fh:
+            self.assertIn("- [x] 2026-12-01 [todo] Neues Atlas Todo", fh.read())
+
 
 if __name__ == "__main__":
     unittest.main()

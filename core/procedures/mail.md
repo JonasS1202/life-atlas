@@ -57,12 +57,25 @@ You can invoke the mail engine either via `atlas.py mail ...` or directly via `a
    # Save .ics / .pdf attachments + provenance .md stubs into brain/inbox/ and advance cursor:
    python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail ingest --all-accounts --execute
    ```
+8. **Zero-token Mail→Calendar Invite Triage (`mail triage`):**
+   Scans `.ics` / mail-ingest stubs in `brain/inbox/`, checks proposed event times deterministically against
+   `cal_sync.compute_freebusy()` (0 LLM tokens), and outputs 1-line collision checks plus concrete next actions
+   (accept / decline / file into calendar):
+   ```bash
+   python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail triage [--days 14]
+   ```
+9. **Compact Thread Digest (`mail digest`):**
+   Groups messages by `Message-ID` / `In-Reply-To` / `References` (with normalized `Subject` fallback stripping
+   `Re:`/`Fwd:`/`AW:`) into compact conversation threads for 60–80 % token savings compared to raw message lists:
+   ```bash
+   python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail digest [--all-accounts] [--since -2d] [--unread]
+   ```
 
 ## 3. Safety-Gated Write Commands (`MOVE`, `TRASH`, `FLAGS`, `LABELS`, `MKDIR`)
 
 Every write operation in `atlas_mail.py` enforces a **3-Stage Safety Gate**:
 1. **Stage 1 (Account Guard):** Checks `MAIL_<ID>_ALLOW_WRITE`.
-2. **Stage 2 (Pre-Flight Preview):** Opens the source folder in `readonly=True` first, fetches `Subject`, `From`, `Date`, `FLAGS`, and `LABELS` of all target UIDs, and prints the exact summary.
+2. **Stage 2 (Pre-Flight Preview & `UIDVALIDITY` Guard):** Opens the source folder in `readonly=True` first, fetches `Subject`, `From`, `Date`, `FLAGS`, `LABELS`, and folder `UIDVALIDITY` of all target UIDs, and prints the exact summary. Pass `--expect-uidvalidity <N>` on `move`, `trash`, or `flags` to abort safely (exit != 0) if the IMAP server rotated `UIDVALIDITY` since preview.
 3. **Stage 3 (Execution Gate):**
    - `--dry-run` prints the preview and exits `0` without touching the mailbox.
    - Calling any write command non-interactively **without `--yes`** blocks execution (`exit 2`, `CONFIRMATION_REQUIRED`) after printing the preview; interactive terminal confirmation is available via `-i/--interactive`, and bulk writes affecting `> 5` UIDs require explicit confirmation (`--force-bulk`).
@@ -118,8 +131,8 @@ python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail mkdir "<target_folder>" -a <
 
 ## 4. Mandatory Rules for the Agent
 
-1. **Read-Only First:** When searching, reading, summarizing, or auditing emails, use only the Read-Only commands (`list`, `read`, `search`, `audit`, `flags <UID>`, `labels <UID>`).
+1. **Read-Only First:** When searching, reading, triaging, digesting, summarizing, or auditing emails, use only the Read-Only commands (`list`, `read`, `search`, `audit`, `triage`, `digest`, `flags <UID>`, `labels <UID>`).
 2. **Human-in-the-Loop Gate (Never pass `--yes` unprompted):**
-   - Before executing any write command (`move`, `copy`, `trash`, `delete`, `flags`, `labels`, `mkdir`) with `--yes`, run `--dry-run` (or inspect the messages), show the user the exact list of affected messages (**UID, Sender, Subject, Date**) and the planned target (`target_folder`, `FLAGS`, or `LABELS`), and wait for their confirmation.
+   - Before executing any write command (`move`, `copy`, `trash`, `delete`, `flags`, `labels`, `mkdir`) with `--yes`, run `--dry-run` (or inspect the messages), show the user the exact list of affected messages (**UID, Sender, Subject, Date**) and the planned target (`target_folder`, `FLAGS`, or `LABELS`), and wait for their confirmation. Pass `--expect-uidvalidity <N>` on `move`, `trash`, and `flags` whenever the folder `UIDVALIDITY` was captured during preview so UID rotation aborts safely.
 3. **Soft-Delete over Hard-Delete:** Always use `trash` when asked to delete emails unless the user explicitly demands permanent `delete --hard`.
 4. **Knowledge Bridge:** When auditing or reading emails relevant to the user's projects, finances, contracts, or schedule, file lasting facts into the matching `brain/` pages and deadlines/events into `brain/calendar/README.md`.

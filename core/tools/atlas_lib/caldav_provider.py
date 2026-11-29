@@ -956,6 +956,338 @@ def parse_ics_vevents(ics_text: str) -> list[dict[str, Any]]:
     return events
 
 
+_VTODO_PRIO_TO_STR = {1: "high", 2: "high", 3: "high", 4: "high", 5: "med", 6: "low", 7: "low", 8: "low", 9: "low"}
+_STR_TO_VTODO_PRIO = {"high": 1, "med": 5, "medium": 5, "low": 9}
+
+
+def parse_ics_vtodos(ics_text: str) -> list[dict[str, Any]]:
+    """Parse top-level RFC 5545 `VTODO` components (Apple Reminders / Nextcloud Tasks), ignoring nested `VALARM`."""
+    lines = _ics_unfold(ics_text)
+    stack: list[str] = []
+    vtz_rules_map: dict[str, list[dict[str, Any]]] = {}
+    cur_tzid = ""
+    cur_tz_rule: dict[str, Any] | None = None
+    cur_td: dict[str, Any] | None = None
+    raw_vtodos: list[dict[str, Any]] = []
+
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        up = s.upper()
+        if up.startswith("BEGIN:"):
+            comp = up.split(":", 1)[1].strip()
+            stack.append(comp)
+            if comp == "VTIMEZONE":
+                cur_tzid = ""
+                cur_tz_rule = None
+            elif comp in ("STANDARD", "DAYLIGHT") and "VTIMEZONE" in stack:
+                cur_tz_rule = {"kind": comp, "dtstart": None, "offset_from": None, "offset_to": None, "rrule": ""}
+            elif comp == "VTODO":
+                cur_td = {"props": {}, "multi": {}}
+            continue
+        if up.startswith("END:"):
+            comp = up.split(":", 1)[1].strip()
+            if comp in ("STANDARD", "DAYLIGHT") and cur_tz_rule is not None and cur_tzid:
+                if cur_tz_rule.get("offset_to") is not None:
+                    vtz_rules_map.setdefault(cur_tzid, []).append(cur_tz_rule)
+                cur_tz_rule = None
+            elif comp == "VTODO" and cur_td is not None:
+                raw_vtodos.append(cur_td)
+                cur_td = None
+            if stack and stack[-1] == comp:
+                stack.pop()
+            continue
+
+        parsed = _parse_ics_prop_line(line)
+        if not parsed:
+            continue
+        name, params, val = parsed
+
+        if "VTIMEZONE" in stack:
+            if name == "TZID" and stack[-1] == "VTIMEZONE":
+                cur_tzid = val.strip().strip('"')
+            elif cur_tz_rule is not None and stack[-1] in ("STANDARD", "DAYLIGHT"):
+                if name == "TZOFFSETTO":
+                    off = _parse_ics_offset(val)
+                    if off is not None:
+                        cur_tz_rule["offset_to"] = off.utcoffset(None)
+                elif name == "TZOFFSETFROM":
+                    off = _parse_ics_offset(val)
+                    if off is not None:
+                        cur_tz_rule["offset_from"] = off.utcoffset(None)
+                elif name == "DTSTART":
+                    m_ds = re.match(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?", val.strip())
+                    if m_ds:
+                        try:
+                            cur_tz_rule["dtstart"] = dt.datetime(
+                                int(m_ds.group(1)), int(m_ds.group(2)), int(m_ds.group(3)),
+                                int(m_ds.group(4)), int(m_ds.group(5)), int(m_ds.group(6) or 0),
+                            )
+                        except ValueError:
+                            pass
+                elif name == "RRULE":
+                    cur_tz_rule["rrule"] = val.strip()
+            continue
+
+        if cur_td is not None and stack and stack[-1] == "VTODO":
+            if name in ("CATEGORIES",):
+                cur_td["multi"].setdefault(name, []).append((params, val))
+            else:
+                cur_td["props"][name] = (params, val)
+
+    vtz_offsets: dict[str, dt.tzinfo] = {
+        tzid: _VTimezone(tzid, rules) for tzid, rules in vtz_rules_map.items() if rules
+    }
+    out: list[dict[str, Any]] = []
+    for td in raw_vtodos:
+        props = td["props"]
+        uid_s = props["UID"][1].strip() if "UID" in props else ""
+        summary = _ics_unescape(props["SUMMARY"][1]).strip() if "SUMMARY" in props else ""
+        description = _ics_unescape(props["DESCRIPTION"][1]).strip() if "DESCRIPTION" in props else ""
+        st_ics = (props["STATUS"][1].strip().upper() if "STATUS" in props else "") or "NEEDS-ACTION"
+        if st_ics == "COMPLETED" or ("COMPLETED" in props and st_ics != "NEEDS-ACTION"):
+            st_ics = "COMPLETED"
+            atlas_st = "done"
+        elif st_ics == "CANCELLED":
+            atlas_st = "skipped"
+        else:
+            atlas_st = "open"
+
+        due_date = ""
+        due_time = ""
+        all_day = True
+        date_pair = props.get("DUE") or props.get("DTSTART")
+        if date_pair:
+            d_val, is_all = _parse_ics_datetime(date_pair[1], date_pair[0], vtz_offsets=vtz_offsets)
+            if isinstance(d_val, dt.datetime):
+                due_date = d_val.date().isoformat()
+                due_time = d_val.strftime("%H:%M")
+                all_day = False
+            elif isinstance(d_val, dt.date):
+                due_date = d_val.isoformat()
+                all_day = True
+
+        completed_s = props["COMPLETED"][1].strip() if "COMPLETED" in props else ""
+        prio_num = 0
+        if "PRIORITY" in props:
+            try:
+                prio_num = max(0, min(9, int(props["PRIORITY"][1].strip())))
+            except ValueError:
+                prio_num = 0
+        prio_str = _VTODO_PRIO_TO_STR.get(prio_num, "")
+        pct = None
+        if "PERCENT-COMPLETE" in props:
+            try:
+                pct = max(0, min(100, int(props["PERCENT-COMPLETE"][1].strip())))
+            except ValueError:
+                pct = None
+        dtstamp = props["DTSTAMP"][1].strip() if "DTSTAMP" in props else ""
+        atlas_uid = _ics_unescape(props["X-ATLAS-UID"][1]).strip() if "X-ATLAS-UID" in props else ""
+        cats: list[str] = []
+        for _cp, cval in td["multi"].get("CATEGORIES", []):
+            for tok in cval.split(","):
+                ct = _ics_unescape(tok).strip()
+                if ct and ct not in cats:
+                    cats.append(ct)
+
+        out.append({
+            "uid": uid_s,
+            "summary": summary,
+            "description": description,
+            "status_ics": st_ics,
+            "status": atlas_st,
+            "completed": completed_s,
+            "due_date": due_date,
+            "due_time": due_time,
+            "all_day": all_day,
+            "priority_num": prio_num,
+            "priority": prio_str,
+            "percent_complete": pct,
+            "dtstamp": dtstamp,
+            "atlas_uid": atlas_uid,
+            "categories": cats,
+        })
+    return out
+
+
+def build_vtodo_ics(
+    todo_body: dict[str, Any],
+    uid: str = "",
+    existing_ics: str = "",
+    timezone: str = "",
+) -> str:
+    """Build or patch a valid RFC 5545 `VCALENDAR` containing a `VTODO` (preserving `VALARM` & vendor `X-` props)."""
+    now_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    existing_lines = _ics_unfold(existing_ics) if existing_ics.strip() else []
+    header: list[str] = []
+    vtodo_lines: list[str] = []
+    trailer: list[str] = []
+    if existing_lines:
+        cur: list[str] | None = None
+        seen_vt = False
+        for ln in existing_lines:
+            s = ln.strip()
+            if not s:
+                continue
+            up = s.upper()
+            if up == "BEGIN:VTODO" and cur is None:
+                seen_vt = True
+                cur = [ln]
+                continue
+            if cur is not None:
+                cur.append(ln)
+                if up == "END:VTODO":
+                    vtodo_lines = cur
+                    cur = None
+                continue
+            if up == "END:VCALENDAR":
+                trailer.append(ln)
+            elif not seen_vt:
+                header.append(ln)
+            else:
+                trailer.append(ln)
+    if not header:
+        header = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//life-atlas//CalDAV 2.0//EN",
+            "CALSCALE:GREGORIAN",
+        ]
+    if not any(x.strip().upper() == "END:VCALENDAR" for x in trailer):
+        trailer.append("END:VCALENDAR")
+
+    replace_keys = {"DTSTAMP", "LAST-MODIFIED", "SEQUENCE"}
+    if "summary" in todo_body:
+        replace_keys.add("SUMMARY")
+    if "description" in todo_body:
+        replace_keys.add("DESCRIPTION")
+    if "due_date" in todo_body:
+        replace_keys.add("DUE")
+    if "status" in todo_body or "status_ics" in todo_body:
+        replace_keys.update({"STATUS", "COMPLETED", "PERCENT-COMPLETE"})
+    if "priority" in todo_body or "priority_num" in todo_body:
+        replace_keys.add("PRIORITY")
+    if "atlas_uid" in todo_body:
+        replace_keys.add("X-ATLAS-UID")
+
+    existing_uid = ""
+    existing_created = ""
+    existing_seq = 0
+    preserved_top: list[str] = []
+    nested_blocks: list[str] = []
+    depth = 0
+    for ln in vtodo_lines:
+        up = ln.strip().upper()
+        if up == "BEGIN:VTODO" and depth == 0:
+            depth = 1
+            continue
+        if up == "END:VTODO" and depth == 1:
+            depth = 0
+            continue
+        if up.startswith("BEGIN:"):
+            depth += 1
+            nested_blocks.append(ln)
+            continue
+        if up.startswith("END:"):
+            nested_blocks.append(ln)
+            depth = max(1, depth - 1)
+            continue
+        if depth > 1:
+            nested_blocks.append(ln)
+            continue
+        parsed = _parse_ics_prop_line(ln)
+        if not parsed:
+            continue
+        pname, _pparams, pval = parsed
+        if pname == "UID":
+            existing_uid = pval.strip()
+            continue
+        if pname == "CREATED":
+            existing_created = ln
+            continue
+        if pname == "SEQUENCE":
+            try:
+                existing_seq = int(pval.strip())
+            except ValueError:
+                existing_seq = 0
+            continue
+        if pname in replace_keys:
+            continue
+        preserved_top.append(ln)
+
+    final_uid = existing_uid or uid or str(todo_body.get("uid") or "").strip() or f"atlas-todo-{uuid.uuid4().hex[:12]}@life-atlas"
+    new_props: list[str] = [
+        "BEGIN:VTODO",
+        f"UID:{final_uid}",
+        f"DTSTAMP:{now_stamp}",
+        f"LAST-MODIFIED:{now_stamp}",
+        existing_created or f"CREATED:{now_stamp}",
+        f"SEQUENCE:{existing_seq + (1 if vtodo_lines else 0)}",
+    ]
+
+    if "summary" in todo_body:
+        new_props.append(f"SUMMARY:{_ics_escape(str(todo_body['summary'] or ''))}")
+    if "description" in todo_body and todo_body["description"]:
+        new_props.append(f"DESCRIPTION:{_ics_escape(str(todo_body['description']))}")
+
+    due_date = str(todo_body.get("due_date") or "").strip()
+    due_time = str(todo_body.get("due_time") or "").strip()
+    if due_date:
+        m_d = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", due_date[:10])
+        if m_d:
+            if due_time:
+                m_t = re.match(r"^(\d{1,2}):(\d{2})", due_time)
+                if m_t:
+                    tz_obj = _resolve_tzinfo(timezone) if timezone else dt.timezone.utc
+                    due_dt = dt.datetime(
+                        int(m_d.group(1)), int(m_d.group(2)), int(m_d.group(3)),
+                        int(m_t.group(1)), int(m_t.group(2)), 0, tzinfo=tz_obj,
+                    )
+                    new_props.append(f"DUE:{_fmt_utc_ical(due_dt)}")
+                else:
+                    new_props.append(f"DUE;VALUE=DATE:{m_d.group(1)}{m_d.group(2)}{m_d.group(3)}")
+            else:
+                new_props.append(f"DUE;VALUE=DATE:{m_d.group(1)}{m_d.group(2)}{m_d.group(3)}")
+
+    raw_st = str(todo_body.get("status_ics") or "").strip().upper()
+    if not raw_st:
+        st_l = str(todo_body.get("status") or "open").strip().lower()
+        if st_l == "done":
+            raw_st = "COMPLETED"
+        elif st_l == "skipped":
+            raw_st = "CANCELLED"
+        else:
+            raw_st = "NEEDS-ACTION"
+    new_props.append(f"STATUS:{raw_st}")
+    if raw_st == "COMPLETED":
+        comp_ts = str(todo_body.get("completed") or "").strip() or now_stamp
+        new_props.append(f"COMPLETED:{comp_ts}")
+        new_props.append("PERCENT-COMPLETE:100")
+    elif raw_st == "NEEDS-ACTION":
+        new_props.append("PERCENT-COMPLETE:0")
+
+    prio_n = todo_body.get("priority_num")
+    if prio_n is None and todo_body.get("priority"):
+        prio_n = _STR_TO_VTODO_PRIO.get(str(todo_body["priority"]).strip().lower())
+    if prio_n is not None:
+        try:
+            pn = max(0, min(9, int(prio_n)))
+            if pn > 0:
+                new_props.append(f"PRIORITY:{pn}")
+        except (TypeError, ValueError):
+            pass
+
+    if todo_body.get("atlas_uid"):
+        new_props.append(f"X-ATLAS-UID:{_ics_escape(str(todo_body['atlas_uid']))}")
+
+    new_props.extend(preserved_top)
+    new_props.extend(nested_blocks)
+    new_props.append("END:VTODO")
+    all_lines = [*header, *new_props, *trailer]
+    return "\r\n".join(_ics_fold_line(ln) for ln in all_lines) + "\r\n"
+
+
 def _apply_bysetpos(cands: list[dt.date], bysetpos: list[int]) -> list[dt.date]:
     if not bysetpos or not cands:
         return cands
@@ -2243,8 +2575,8 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
             "calendars": cals,
         }
 
-    def list_calendars(self, account_id: str) -> list[dict[str, Any]]:
-        """List all VEVENT-capable calendars under the account's `calendar-home-set`."""
+    def list_calendars(self, account_id: str, include_vtodo: bool = False) -> list[dict[str, Any]]:
+        """List VEVENT-capable calendars (and optionally VTODO task lists when `include_vtodo=True`)."""
         home_url = self.discover_home_url(account_id)
         q = (
             '<?xml version="1.0" encoding="utf-8"?>'
@@ -2300,15 +2632,16 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
             if rt_names & {"schedule-inbox", "schedule-outbox", "principal", "notification"}:
                 continue
 
-            # Critical Apple iCloud filter: skip VTODO-only Reminders lists!
+            # Critical Apple iCloud filter: skip VTODO-only Reminders lists unless `include_vtodo=True`!
             comp_el = props.get("supported-calendar-component-set")
+            comps: set[str] = set()
             if comp_el is not None:
                 comps = {
                     (ch.attrib.get("name") or "").upper()
                     for ch in comp_el
                     if _local_name(ch.tag) == "comp"
                 }
-                if comps and "VEVENT" not in comps:
+                if comps and "VEVENT" not in comps and not (include_vtodo and "VTODO" in comps):
                     continue
 
             disp = (props["displayname"].text or "").strip() if "displayname" in props else ""
@@ -2339,14 +2672,16 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
                 "hidden": False,
                 "ctag": (props["getctag"].text or "").strip() if "getctag" in props else "",
                 "sync_token": (props["sync-token"].text or "").strip() if "sync-token" in props else "",
+                "supported_components": sorted(comps) if comps else ["VEVENT"],
             })
 
-        # Designate one primary writable non-birthday calendar for clean Atlas discovery
-        if items:
+        # Designate one primary writable non-birthday VEVENT calendar for clean Atlas discovery
+        vevent_items = [c for c in items if "VEVENT" in c.get("supported_components", ["VEVENT"])]
+        if vevent_items:
             preferred_names = ("home", "privat", "personal", "calendar", "kalender", "default")
             prim = next(
                 (
-                    c for c in items
+                    c for c in vevent_items
                     if c["access_role"] != "reader"
                     and c["summary"].strip().lower() in preferred_names
                 ),
@@ -2355,14 +2690,21 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
             if prim is None:
                 prim = next(
                     (
-                        c for c in items
+                        c for c in vevent_items
                         if c["access_role"] != "reader"
                         and not re.search(r"(?:geburtstag|birthday|feiertag|holiday|atlas\s)", c["summary"], re.I)
                     ),
-                    items[0],
+                    vevent_items[0],
                 )
             prim["primary"] = True
         return items
+
+    def list_vtodo_lists(self, account_id: str) -> list[dict[str, Any]]:
+        """Discover opt-in CalDAV `VTODO` task lists (Apple Reminders, Nextcloud Tasks, Fastmail Tasks)."""
+        return [
+            c for c in self.list_calendars(account_id, include_vtodo=True)
+            if "VTODO" in (c.get("supported_components") or [])
+        ]
 
     def create_calendar(self, account_id: str, summary: str, time_zone: str = "UTC") -> dict[str, Any]:
         """Create a secondary CalDAV calendar collection via `MKCALENDAR` (RFC 4791 §5.3.1)."""
@@ -2918,3 +3260,177 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
                         pass
             out[str(cid)] = spans
         return out
+
+    # -----------------------------------------------------------------------
+    # Opt-In RFC 4791 / RFC 5545 `VTODO` Task List Operations (`mode: vtodo`)
+    # -----------------------------------------------------------------------
+
+    def pull_vtodos(
+        self,
+        account_id: str,
+        calendar_id: str,
+        sync_token: str = "",
+    ) -> dict[str, Any]:
+        """Pull `VTODO` items via CTag fast-path, RFC 6578 `sync-collection`, or RFC 4791 `VTODO` `calendar-query`."""
+        cal_url = self._resolve_cal_url(account_id, calendar_id)
+        cur_st, cur_ctag = self._fetch_collection_tokens(account_id, cal_url)
+        cur_cursor = self._encode_cursor(cur_st, cur_ctag)
+
+        if sync_token:
+            if sync_token.startswith("st:") and cur_st and sync_token[3:] == cur_st:
+                return {"vtodos": [], "next_sync_token": cur_cursor, "full_sync": False}
+            if sync_token.startswith("ctag:") and cur_ctag and sync_token[5:] == cur_ctag:
+                return {"vtodos": [], "next_sync_token": cur_cursor, "full_sync": False}
+
+        def _collect_from_ics(item_id: str, etag: str, ics_txt: str) -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            for td in parse_ics_vtodos(ics_txt):
+                found.append({
+                    **td,
+                    "id": item_id,
+                    "etag": etag,
+                    "status_remote": "confirmed",
+                })
+            return found
+
+        if sync_token.startswith("st:"):
+            raw_tok = sync_token[3:]
+            q_sync = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<d:sync-collection xmlns:d="DAV:">'
+                f"<d:sync-token>{xml_escape(raw_tok)}</d:sync-token>"
+                "<d:sync-level>1</d:sync-level>"
+                "<d:prop><d:getetag/></d:prop>"
+                "</d:sync-collection>"
+            )
+            st, _hdrs, raw = self._dav_request(
+                account_id, "REPORT", cal_url, body=q_sync,
+                content_type="application/xml; charset=utf-8", depth="0",
+            )
+            if 200 <= st < 300:
+                resps, new_st = _parse_multistatus(raw)
+                changed_hrefs: list[str] = []
+                vtodos: list[dict[str, Any]] = []
+                for r in resps:
+                    if not r["href"]:
+                        continue
+                    item_id = self._item_id_from_href(r["href"], cal_url)
+                    if r["status"] in (404, 410):
+                        vtodos.append({"id": item_id, "status_remote": "cancelled", "status": "skipped"})
+                    elif r["status"] < 400 and item_id and not item_id.endswith("/"):
+                        changed_hrefs.append(r["href"])
+                for item_id, etag, ics_txt in self._multiget(account_id, cal_url, changed_hrefs):
+                    vtodos.extend(_collect_from_ics(item_id, etag, ics_txt))
+                return {
+                    "vtodos": vtodos,
+                    "next_sync_token": self._encode_cursor(new_st or cur_st, cur_ctag),
+                    "full_sync": False,
+                }
+
+        q_full = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+            "<d:prop><d:getetag/><c:calendar-data/></d:prop>"
+            "<c:filter>"
+            '<c:comp-filter name="VCALENDAR">'
+            '<c:comp-filter name="VTODO"/>'
+            "</c:comp-filter>"
+            "</c:filter>"
+            "</c:calendar-query>"
+        )
+        st, _hdrs, raw = self._dav_request(
+            account_id, "REPORT", cal_url, body=q_full,
+            content_type="application/xml; charset=utf-8", depth="1",
+        )
+        if st >= 400:
+            raise gcal_provider.CalendarProviderError(
+                f"CalDAV pull_vtodos failed for {account_id}/{calendar_id} (HTTP {st})",
+                status=st, code="api_error",
+            )
+        resps, _ = _parse_multistatus(raw)
+        vtodos = []
+        for r in resps:
+            if r["status"] >= 400:
+                continue
+            ics_el = r["props"].get("calendar-data")
+            if ics_el is None or not (ics_el.text or "").strip():
+                continue
+            item_id = self._item_id_from_href(r["href"], cal_url)
+            etag = (r["props"]["getetag"].text or "").strip() if "getetag" in r["props"] else ""
+            vtodos.extend(_collect_from_ics(item_id, etag, ics_el.text))
+        return {
+            "vtodos": vtodos,
+            "next_sync_token": cur_cursor,
+            "full_sync": True,
+        }
+
+    def upsert_vtodo(
+        self,
+        account_id: str,
+        calendar_id: str,
+        todo_body: dict[str, Any],
+        item_id: str | None = None,
+        timezone: str = "",
+    ) -> dict[str, Any]:
+        """Create or update a `VTODO` `.ics` resource with ETag optimistic locking (`If-None-Match` / `If-Match`)."""
+        cal_url = self._resolve_cal_url(account_id, calendar_id)
+        atlas_uid = str(todo_body.get("atlas_uid") or "").strip()
+        if item_id:
+            eff_item_id = item_id
+            uid = ""
+        else:
+            slug = f"atlas-todo-{atlas_uid}" if atlas_uid else f"atlas-todo-{uuid.uuid4().hex[:12]}"
+            eff_item_id = f"{slug}.ics"
+            uid = f"{slug}@life-atlas"
+        item_url = urllib.parse.urljoin(cal_url, eff_item_id)
+
+        ics_payload = ""
+        hdrs: dict[str, str] = {}
+        for attempt in range(2):
+            existing_ics = ""
+            extra_hdrs: dict[str, str] = {}
+            if item_id:
+                st_get, hdr_get, raw_get = self._dav_request(account_id, "GET", item_url)
+                if 200 <= st_get < 300 and raw_get:
+                    existing_ics = raw_get.decode("utf-8", errors="replace")
+                    cur_etag = hdr_get.get("etag", "")
+                    if cur_etag:
+                        extra_hdrs["If-Match"] = cur_etag
+            else:
+                extra_hdrs["If-None-Match"] = "*"
+
+            ics_payload = build_vtodo_ics(todo_body, uid=uid, existing_ics=existing_ics, timezone=timezone)
+            st, hdrs, _raw = self._dav_request(
+                account_id, "PUT", item_url, body=ics_payload,
+                content_type="text/calendar; charset=utf-8",
+                extra_headers=extra_hdrs,
+            )
+            if st == 412 and item_id and attempt == 0:
+                continue
+            if st == 412:
+                raise gcal_provider.CalendarProviderError(
+                    f"CalDAV VTODO PUT conflict (HTTP 412) for {account_id}/{calendar_id}/{eff_item_id}",
+                    status=412, code="precondition_failed",
+                )
+            if st >= 400:
+                raise gcal_provider.CalendarProviderError(
+                    f"CalDAV VTODO PUT failed for {account_id}/{calendar_id}/{eff_item_id} (HTTP {st})",
+                    status=st, code="api_error",
+                )
+            break
+
+        new_etag = hdrs.get("etag", "")
+        parsed = parse_ics_vtodos(ics_payload)
+        if parsed:
+            return {**parsed[0], "id": eff_item_id, "etag": new_etag, "status_remote": "confirmed"}
+        return {**todo_body, "id": eff_item_id, "etag": new_etag, "status_remote": "confirmed"}
+
+    def delete_vtodo(
+        self,
+        account_id: str,
+        calendar_id: str,
+        item_id: str,
+        etag: str = "",
+    ) -> bool:
+        """Delete a `VTODO` `.ics` resource with optional `If-Match` precondition."""
+        return self.delete_event(account_id, calendar_id, item_id, etag=etag)

@@ -1,4 +1,5 @@
 """Direct unit tests for `core/tools/atlas_lib/graph_engine.py` (Python 3 stdlib only)."""
+import datetime as dt
 import os
 import shutil
 import stat
@@ -375,6 +376,114 @@ class GraphEngineUnit(unittest.TestCase):
         self.assertEqual(v2["broken"], [], v2["broken"])
         g_after = graph_engine.inspect_page_graph(self.brain, "areas/notes/My Guide.md", include_unlinked=False)
         self.assertTrue(any(b["src"] == "areas/notes/ref.md" for b in g_after["backlinks"]), g_after)
+
+    def test_v200_frontmatter_single_source_of_truth(self):
+        from atlas_lib import frontmatter as fm_mod
+
+        self.assertIs(graph_engine.parse_frontmatter, fm_mod.parse_frontmatter)
+        self.assertIs(graph_engine.frontmatter_end_offset, fm_mod.frontmatter_end_offset)
+        self.assertIs(graph_engine.normalize_frontmatter_tags, fm_mod.normalize_frontmatter_tags)
+
+        # Unclosed frontmatter (end <= 0 guard) must return empty dict / 0 offset safely
+        self.assertEqual(fm_mod.frontmatter_end_offset("---\nsummary: Unclosed\n# Heading\n"), 0)
+        self.assertEqual(fm_mod.parse_frontmatter("---\nsummary: Unclosed\n# Heading\n"), {})
+        self.assertEqual(fm_mod.frontmatter_end_offset("---\n---not-a-closing-fence\n"), 0)
+
+        # `#` inside quotes, escaped quotes, multiline >-/|, inline & block lists
+        doc = (
+            "---\n"
+            'summary: "Issue #42: \\"Quoted\\" #tag" # trailing comment\n'
+            "alias_single: 'Keep #hash inside single quotes' # comment\n"
+            "tags: [auto, 'kfz', \"#special\"]\n"
+            "description: >-\n"
+            "  Line one\n"
+            "  line two\n"
+            "notes: |\n"
+            "  First\n"
+            "  Second\n"
+            "---\n# Body\n"
+        )
+        parsed = fm_mod.parse_frontmatter(doc)
+        self.assertEqual(parsed["summary"], 'Issue #42: "Quoted" #tag')
+        self.assertEqual(parsed["alias_single"], "Keep #hash inside single quotes")
+        self.assertEqual(parsed["tags"], ["auto", "kfz", "#special"])
+        self.assertEqual(parsed["description"], "Line one line two")
+        self.assertEqual(parsed["notes"], "First\nSecond")
+
+        # `yaml_quote_scalar` round-trips special YAML characters cleanly
+        quoted = fm_mod.yaml_quote_scalar('Note: #99 "check"')
+        self.assertEqual(fm_mod.parse_frontmatter(f"---\nsummary: {quoted}\n---\n")["summary"], 'Note: #99 "check"')
+
+        # `normalize_frontmatter_tags` replaces synonym and deduplicates
+        norm_doc, ch = fm_mod.normalize_frontmatter_tags(
+            "---\ntags: [kfz, auto]\n---\n# Car\n",
+            {"kfz": "auto"},
+        )
+        self.assertIn("tags: [auto]", norm_doc)
+        self.assertEqual(ch, [("kfz", "auto")])
+
+    def test_v200_rrf_4_signal_fusion_and_temporal_decay(self):
+        today = dt.date.today()
+        recent_day = (today - dt.timedelta(days=2)).isoformat()
+        recent_yr = recent_day[:4]
+
+        # Canonical well-linked page vs unlinked older page vs old journal log
+        self.write_page(
+            "areas/work/alpha-protocol.md",
+            f"---\nsummary: AlphaProtocol Master Spec\ntags: [work]\nverified: {today.isoformat()}\n---\n"
+            "# AlphaProtocol\n\nCore architecture and deployment steps for AlphaProtocol.\n",
+        )
+        self.write_page(
+            "areas/work/alpha-draft.md",
+            "---\nsummary: AlphaProtocol Draft Notes\ntags: [work]\nverified: 2021-01-10\n---\n"
+            "# AlphaProtocol Draft\n\nOld rough notes about AlphaProtocol architecture.\n",
+        )
+        for i in range(4):
+            self.write_page(
+                f"areas/work/ref-{i}.md",
+                f"---\nsummary: Ref {i}\ntags: [work]\n---\n# Ref {i}\n\n"
+                "Uses [AlphaProtocol](alpha-protocol.md) in production.\n",
+            )
+        self.write_page(
+            "journal/2023/2023-02-01.md",
+            "---\nsummary: Daily log 2023-02-01\ntags: [log]\n---\n# 2023-02-01 · Log\n\n"
+            "- 10:00 · Discussed AlphaProtocol and OldTokenZebra repeatedly (OldTokenZebra).\n",
+        )
+        self.write_page(
+            f"journal/{recent_yr}/{recent_day}.md",
+            f"---\nsummary: Daily log {recent_day}\ntags: [log]\n---\n# {recent_day} · Log\n\n"
+            "- 10:00 · Checked OldTokenZebra once.\n",
+        )
+        self.write_page(
+            "areas/finanzen/steuerbescheid.md",
+            f"---\nsummary: Einkommensteuer\ntags: [finance]\nverified: {today.isoformat()}\n---\n"
+            "# Steuer\n\nDer Einkommensteuerbescheid und Kundenrückgewinnung wurden geprüft.\n",
+        )
+
+        idx = graph_engine.sync_index(self.brain)
+
+        # 1. Canonical high-backlink page beats unlinked old draft & old journal log via 4-signal RRF
+        hits, _neigh = graph_engine.search_pages(self.brain, ["AlphaProtocol"], limit=6, idx=idx)
+        rels = list(hits)
+        self.assertGreaterEqual(len(rels), 2, hits)
+        self.assertEqual(rels[0], "areas/work/alpha-protocol.md", hits)
+        if "areas/work/alpha-draft.md" in rels:
+            self.assertLess(rels.index("areas/work/alpha-protocol.md"), rels.index("areas/work/alpha-draft.md"), hits)
+        if "journal/2023/2023-02-01.md" in rels:
+            self.assertLess(rels.index("areas/work/alpha-protocol.md"), rels.index("journal/2023/2023-02-01.md"), hits)
+
+        # 2. Temporal decay on daily journal logs: recent journal beats 3-year-old journal
+        j_hits, _ = graph_engine.search_pages(self.brain, ["OldTokenZebra"], limit=5, idx=idx)
+        j_rels = list(j_hits)
+        self.assertEqual(j_rels[:2], [f"journal/{recent_yr}/{recent_day}.md", "journal/2023/2023-02-01.md"], j_hits)
+
+        # 3. Compound German substring matches cleanly via FTS5 trigram + RRF fusion
+        c_hits, _ = graph_engine.search_pages(self.brain, ["steuerbescheid"], limit=5, idx=idx)
+        self.assertEqual(c_hits[0], "areas/finanzen/steuerbescheid.md", c_hits)
+
+        # 4. `text_search=False` stays frontmatter-only
+        nt_hits, _ = graph_engine.search_pages(self.brain, ["Kundenrückgewinnung"], limit=5, text_search=False, idx=idx)
+        self.assertEqual(nt_hits, [], nt_hits)
 
 
 if __name__ == "__main__":

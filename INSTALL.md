@@ -142,7 +142,7 @@ For each agent the user uses:
    files in `ROOT` that change. Apply with `--execute`.
 2. Claude Code, projects outside `ROOT`: ask whether Atlas may work in those folders without permission prompts
    (`--grant`: additional directories plus Edit/Read allow rules). A permission change: its own yes.
-3. `atlas.py probe --agent <agent>`: all three hooks (`session`, `prompt`, `stop` dry-run) must report OK with zero runtime exceptions or `stderr` output.
+3. `atlas.py probe --agent <agent>`: all four hooks (`session`, `prompt`, `pre_tool_use`, `stop` dry-run) must report OK with zero runtime exceptions or `stderr` output.
 4. Optional user scope (Atlas also in chats outside ROOT): `wire --agent <agent> --scope user`, only after a yes.
 5. Ask the user to open `ROOT` as the project (Claude Code: start in `ROOT`, Desktop app: choose `ROOT` as folder;
    Antigravity: open `ROOT` as workspace) and to start a new chat with "What is Atlas?". If Antigravity does not know
@@ -182,21 +182,22 @@ now on. Without a remote, `atlas.py check` keeps warning; mention their own back
 
 ## Phase 12 · Verify and hand over
 
-1. `atlas.py index`, `atlas.py check --tokens` (no errors; inspect exact router/skill/hook token budget), `atlas.py probe --diagnose`,
+1. `atlas.py index`, `atlas.py check --tokens` (no errors; inspect exact router/skill/hook token budget & OAuth status),
+   `atlas.py conflicts --scan`, `atlas.py probe --diagnose` (all 4 hooks incl. `PreToolUse` `< 25 ms`),
    `atlas.py projects` (every project with the names the user uses), `atlas.py deadlines`.
 2. `atlas.py mark update-check` and `atlas.py mark maintenance` (the install counts as both); final commit.
 3. **Get to know the user**: a short interview per `brain/_atlas/procedures/interview.md` (~5 questions in Path A Quickstart, ~10 in Path B, each answer filed at once, "enough" ends it). Then explain the defaults in
-   `brain/settings.md` in two lines (one briefing a day, one question per briefing, weekly self-maintenance) and that
+   `brain/settings.md` in two lines (one briefing a day, one question per briefing, weekly self-maintenance, plus optional `overdue_todo_policy: rollover_next_free`, `require_todo_date`, and `briefing_user_markdown`) and that
    they can change any of it in plain words.
 4. **Maintainer check:** `atlas.py dev-check --repo <repository URL>`. Only if the user has push rights to this
    repository, offer **Atlas Dev** (`atlas.py dev-setup --execute`: clones the repository into `ROOT/code/life-atlas`
    and registers it as a project, see `CONTRIBUTING.md`). Without push rights, say nothing about it.
 5. Delete the temporary clone and inventory copies outside `ROOT` (your own temp files).
-6. Hand over, short:
+6. Hand over, short (`v2.0.0`):
    - what was created (areas, projects, people, pages: counts), what moved (journal, undo), what stayed;
-   - how to use Atlas (**Chat-First**): open `ROOT`, start a chat, talk. "Continue in `<project>`" or "program X in `<project>`" routes into the repository; "remember …" files immediately; "add a task / remind me on Friday …" adds directly to `brain/calendar/README.md` (`atlas.py todo`); drop files into `brain/inbox/`; the first chat of a day brings a short briefing with a numbered smart task check-in (proactively suggesting free days for overdue to-dos and backlog parking for stale items); on the phone the Claude or Antigravity app connected to this computer works the same way;
-   - native Markdown calendar & optional external sync: `brain/calendar/README.md` works 100 % standalone in chat (`atlas.py calendar`, `atlas.py todo`, `atlas.py deadlines --ics`). Ask once whether the user wants to stay chat-only for now or optionally connect an external calendar — multi-account Google Calendar (`atlas.py cal auth --account personal`) and/or Apple iCloud / CalDAV / Nextcloud / Fastmail (`atlas.py cal auth --provider icloud`) bidirectional/read-only sync via `atlas.py cal discover`, see `core/procedures/calendar.md`;
-   - built-in dormant Sport-Coach & optional extensions: `/atlas-coach` stays dormant (0 tokens) until `brain/coach/profile.md` is filled or requested (supports Strava BYO/broker credentials, Google Health v4, Hammerhead Karoo, Garmin); custom CLI scripts (`brain/howto/scripts/<cmd>.py`), custom skills (`brain/skills/`), and core overlays survive `/atlas-update` (`atlas.py ext`); background syncs can be scheduled via `atlas.py pulse --job ...` and hook routing inspected via `atlas.py trace "<prompt>"`;
+   - how to use Atlas (**Chat-First & Safe by Default**): open `ROOT`, start a chat, talk. "Continue in `<project>`" or "program X in `<project>`" routes into the repository; "remember …" files immediately; "add a task / remind me on Friday …" adds directly to `brain/calendar/README.md` (`atlas.py todo`, `--to auto`, `todo review`); drop files into `brain/inbox/` (or pull mobile captures via `atlas.py inbox pull`); the first chat of a day brings a short briefing with a numbered smart task check-in (`brief_propose` or opt-in `rollover_next_free`); proactive `PreToolUse` hooks (`< 20 ms`) guard `_atlas/`, credential stores, and calendar tasks before writes; search uses 4-signal RRF + Temporal Decay (`atlas.py find`); on the phone the Claude or Antigravity app connected to this computer works the same way;
+   - native Markdown calendar, mail & optional external sync: `brain/calendar/README.md` works 100 % standalone in chat (`atlas.py calendar`, `atlas.py todo`, `atlas.py todo review`, `atlas.py deadlines --ics`). Ask once whether the user wants to stay chat-only for now or optionally connect an external calendar — multi-account Google Calendar (`atlas.py cal auth --account personal`, with proactive Day-5/6 OAuth expiry warnings) and/or Apple iCloud / CalDAV / Nextcloud / Fastmail (`atlas.py cal auth --provider icloud`, incl. opt-in `mode: vtodo` task layers) via `atlas.py cal discover`, see `core/procedures/calendar.md`; IMAP mail supports `mail digest`, `mail triage`, `mail ingest`, and `--expect-uidvalidity` (`core/procedures/mail.md`);
+   - built-in dormant Sport-Coach, maintenance & opt-in platform bridges: `/atlas-coach` stays dormant (0 tokens) until `brain/coach/profile.md` is filled or requested (Strava BYO/broker, Google Health v4, Hammerhead Karoo, Garmin); weekly maintenance runs `atlas.py consolidate` (episodic→semantic dossier) and `atlas.py conflicts --scan` (`superseded_by:`-aware); custom CLI scripts (`brain/howto/scripts/<cmd>.py`), custom skills (`brain/skills/`), and core overlays survive `/atlas-update` (`atlas.py ext`); hook-less MCP clients can optionally connect via `atlas.py mcp-serve`, background jobs run via `atlas.py pulse --job ...`, and hook routing is debugged via `atlas.py trace "<prompt>"`;
    - skills: `/atlas-brief`, `/atlas-calendar`, `/atlas-coach`, `/atlas-mail`, `/atlas-sort`, `/atlas-learn`, `/atlas-interview`, `/atlas-deep` (only on request), `/atlas-maintain`, `/atlas-check`, `/atlas-update`, `/atlas-adopt-repo` (developer module);
    - open points (remote, optional connectors, batches still to import).
 7. End with the `Atlas:` line.

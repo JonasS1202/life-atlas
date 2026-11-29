@@ -1069,6 +1069,14 @@ from test_coach_physics import (  # noqa: E402,F401
 from test_ui_cal import UiCalUnit  # noqa: E402,F401
 from test_cal_sync import CalSyncUnit  # noqa: E402,F401
 from test_caldav_provider import CalDAVProviderUnit  # noqa: E402,F401
+try:
+    import test_v200_modules as _test_v200_mod  # noqa: E402
+    for _attr_name in dir(_test_v200_mod):
+        _attr_obj = getattr(_test_v200_mod, _attr_name)
+        if isinstance(_attr_obj, type) and issubclass(_attr_obj, unittest.TestCase) and _attr_obj is not unittest.TestCase:
+            globals()[_attr_name] = _attr_obj
+except ImportError:
+    pass
 
 
 class WikiGraph(AtlasCase):
@@ -3237,6 +3245,397 @@ class CoreV182SafetyAndRegressions(AtlasCase):
         cal_after = self.read(os.path.join(self.brain, "calendar", "README.md"))
         self.assertIn(f"- [x] {d_early} [todo] Weekly review", cal_after)
         self.assertIn(f"- [ ] {d_late} [todo] Weekly review", cal_after)
+
+
+class ReleaseV200(AtlasCase):
+    def test_v200_monolith_breakup_and_compat_reexports(self):
+        """atlas.py stays a thin <900-LOC lazy router with 100% __getattr__ backwards compatibility."""
+        atlas_src_path = os.path.join(REPO, "core", "tools", "atlas.py")
+        line_count = len(self.read(atlas_src_path).splitlines())
+        self.assertLess(line_count, 900, f"atlas.py must stay < 900 lines (got {line_count})")
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("atlas_v200_compat", atlas_src_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for attr in ("_hook_cmd", "COACH_DEFAULT_PROFILE", "write", "BUILTIN_COMMANDS",
+                     "parse_frontmatter", "sync_index", "_write_base", "cmd_todo"):
+            self.assertTrue(hasattr(mod, attr), f"Missing backward-compat attribute: {attr}")
+        for cmd in ("consolidate", "mcp-serve", "inbox"):
+            self.assertIn(cmd, mod.BUILTIN_COMMANDS)
+
+        coach_help = self.atlas("coach", "--help").stdout
+        self.assertNotIn("--open", coach_help)
+        self.assertNotIn("--port", coach_help)
+        self.assertIn("--all-14d", coach_help)
+
+    def test_v200_pre_tool_use_safety_guards_wiring_probe_and_fail_open(self):
+        """PreToolUse guards block Charter §2 (_atlas/), Charter §4 (_secrets/, ~/.ssh) & calendar mass-deletion for both agents."""
+        tmp_home = os.path.join(self.tmp, "home_v200_ptu")
+        os.makedirs(tmp_home, exist_ok=True)
+        self.atlas("wire", "--agent", "claude", "--user-home", tmp_home, "--execute")
+        self.atlas("wire", "--agent", "antigravity", "--user-home", tmp_home, "--execute")
+
+        cl_cfg = json.loads(self.read(os.path.join(self.root, ".claude", "settings.json")))
+        self.assertIn("PreToolUse", cl_cfg.get("hooks", {}))
+        self.assertIn("pre_tool_use", json.dumps(cl_cfg["hooks"]["PreToolUse"]))
+
+        ag_cfg = json.loads(self.read(os.path.join(self.root, ".agents", "hooks.json")))
+        self.assertIn("PreToolUse", ag_cfg.get("atlas", {}))
+        self.assertIn("matcher", ag_cfg["atlas"]["PreToolUse"][0])
+        self.assertIn("pre_tool_use", json.dumps(ag_cfg["atlas"]["PreToolUse"]))
+
+        # `atlas.py probe --diagnose` verifies all 4 events incl. `pre_tool_use` + latency line
+        probe_out = self.atlas("probe", "--user-home", tmp_home, "--diagnose").stdout
+        self.assertIn("claude:project pre_tool_use", probe_out)
+        self.assertIn("antigravity:project pre_tool_use", probe_out)
+        self.assertIn("pre_tool_use", probe_out.split("=== PROBE DIAGNOSE ===")[-1])
+
+        hook_py = os.path.join(self.brain, "_atlas", "hooks", "atlas_hook.py")
+
+        def run_ptu(agent, payload_obj, probe=False):
+            env = dict(os.environ)
+            if probe:
+                env["ATLAS_PROBE"] = "1"
+            else:
+                env.pop("ATLAS_PROBE", None)
+            raw = payload_obj if isinstance(payload_obj, str) else json.dumps(payload_obj)
+            return subprocess.run(
+                [sys.executable, "-I", hook_py, agent, "pre_tool_use"],
+                input=raw, capture_output=True, text=True, cwd=self.root, env=env,
+            )
+
+        # 1. Charter §2: direct writes/edits/shell mutations to brain/_atlas/ denied; reads & atlas.py CLI allowed
+        r_ag_deny = run_ptu("antigravity", {
+            "hookEventName": "PreToolUse",
+            "toolCall": {"id": "t1", "name": "write_file", "args": {"Path": os.path.join(self.brain, "_atlas", "charter.md"), "Content": "x"}},
+            "workspacePaths": [self.root],
+        })
+        self.assertEqual(r_ag_deny.returncode, 0)
+        d_ag = json.loads(r_ag_deny.stdout)
+        self.assertEqual(d_ag.get("decision"), "deny")
+        self.assertIn("Charter §2", d_ag.get("reason", ""))
+
+        r_cl_deny = run_ptu("claude", {
+            "hook_event_name": "PreToolUse", "tool_name": "Edit",
+            "tool_input": {"file_path": os.path.join(self.brain, "_atlas", "tools", "atlas.py")},
+            "cwd": self.root,
+        })
+        d_cl = json.loads(r_cl_deny.stdout)
+        self.assertEqual(d_cl.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+        r_sh_rm = run_ptu("antigravity", {
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf brain/_atlas/hooks"}},
+            "workspacePaths": [self.root],
+        })
+        self.assertEqual(json.loads(r_sh_rm.stdout).get("decision"), "deny")
+
+        r_sh_redir = run_ptu("claude", {
+            "tool_name": "Bash", "tool_input": {"command": "echo hacked > brain/_atlas/charter.md"}, "cwd": self.root,
+        })
+        self.assertEqual(json.loads(r_sh_redir.stdout).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+        # Legitimate atlas.py CLI and reading _atlas/charter.md MUST be allowed
+        r_cli_ok = run_ptu("antigravity", {
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -I brain/_atlas/tools/atlas.py check"}},
+            "workspacePaths": [self.root],
+        })
+        self.assertEqual(json.loads(r_cli_ok.stdout).get("decision"), "allow")
+
+        r_read_ok = run_ptu("antigravity", {
+            "toolCall": {"name": "read_file", "args": {"Path": os.path.join(self.brain, "_atlas", "charter.md")}},
+            "workspacePaths": [self.root],
+        })
+        self.assertEqual(json.loads(r_read_ok.stdout).get("decision"), "allow")
+
+        # 2. Charter §4: brain/_secrets/ and ~/.ssh, ~/.aws blocked; `git ls-files _secrets` allowed
+        r_sec = run_ptu("antigravity", {
+            "toolCall": {"name": "read_file", "args": {"Path": os.path.join(self.brain, "_secrets", "mail.env")}},
+            "workspacePaths": [self.root],
+        })
+        self.assertEqual(json.loads(r_sec.stdout).get("decision"), "deny")
+        self.assertIn("Charter §4", json.loads(r_sec.stdout).get("reason", ""))
+
+        r_ssh = run_ptu("claude", {
+            "tool_name": "Read", "tool_input": {"file_path": "~/.ssh/id_rsa"}, "cwd": self.root,
+        })
+        self.assertEqual(json.loads(r_ssh.stdout).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+        r_sec_sh = run_ptu("antigravity", {
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "cat brain/_secrets/gcal.env"}},
+            "workspacePaths": [self.root],
+        })
+        self.assertEqual(json.loads(r_sec_sh.stdout).get("decision"), "deny")
+
+        r_git_sec = run_ptu("antigravity", {
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git -C brain ls-files _secrets"}},
+            "workspacePaths": [self.root],
+        })
+        self.assertEqual(json.loads(r_git_sec.stdout).get("decision"), "allow")
+
+        # 3. Calendar mass-deletion pre-write guard
+        today_s = dt.date.today().isoformat()
+        cal_p = os.path.join(self.brain, "calendar", "README.md")
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Cal\ntags: [atlas, calendar]\n---\n# Calendar\n\n## Timeline\n\n"
+            f"- [ ] {today_s} [todo] Task One\n"
+            f"- [ ] {today_s} [todo] Task Two\n"
+            f"- [ ] {today_s} [todo] Task Three\n",
+        )
+        r_cal_wipe = run_ptu("antigravity", {
+            "toolCall": {"name": "write_file", "args": {
+                "Path": cal_p,
+                "Content": "---\nsummary: Cal\n---\n# Calendar\n\n## Timeline\n\n",
+            }},
+            "workspacePaths": [self.root],
+        })
+        self.assertEqual(json.loads(r_cal_wipe.stdout).get("decision"), "deny")
+        self.assertIn("Calendar Guard", json.loads(r_cal_wipe.stdout).get("reason", ""))
+
+        r_cal_done = run_ptu("antigravity", {
+            "toolCall": {"name": "write_file", "args": {
+                "Path": cal_p,
+                "Content": (
+                    "---\nsummary: Cal\n---\n# Calendar\n\n## Timeline\n\n"
+                    f"- [x] {today_s} [todo] Task One\n"
+                    f"- [x] {today_s} [todo] Task Two\n"
+                    f"- [ ] {today_s} [todo] Task Three\n"
+                ),
+            }},
+            "workspacePaths": [self.root],
+        })
+        self.assertEqual(json.loads(r_cal_done.stdout).get("decision"), "allow")
+
+        # 4. ATLAS_PROBE=1 fail-fast vs live fail-open on broken JSON
+        r_bad_probe = run_ptu("antigravity", "{not-json", probe=True)
+        self.assertNotEqual(r_bad_probe.returncode, 0)
+        self.assertTrue(r_bad_probe.stderr.strip())
+        r_bad_live = run_ptu("antigravity", "{not-json", probe=False)
+        self.assertEqual(r_bad_live.returncode, 0)
+        self.assertEqual(json.loads(r_bad_live.stdout).get("decision"), "allow")
+
+        # Unwire cleans PreToolUse from both agents
+        self.atlas("unwire", "--agent", "claude", "--user-home", tmp_home, "--execute")
+        self.atlas("unwire", "--agent", "antigravity", "--user-home", tmp_home, "--execute")
+        cl_p = os.path.join(self.root, ".claude", "settings.json")
+        if os.path.isfile(cl_p):
+            self.assertNotIn("PreToolUse", json.loads(self.read(cl_p)).get("hooks", {}))
+
+    def test_v200_cli_consolidate_conflicts_scan_mcp_inbox_and_todo_smart_scheduling(self):
+        """End-to-end CLI tests for consolidate, conflicts --scan/--record, mcp-serve, inbox pull, todo review & --to auto."""
+        import http.server
+        import threading
+
+        today = dt.date.today()
+        today_s = today.isoformat()
+        yr = today_s[:4]
+
+        # 1. `consolidate` + `conflicts --scan [--record]`
+        self.page(
+            "areas/tech/workstation.md",
+            f"---\nsummary: Workstation\ntags: [tech]\nverified: {today_s}\n---\n"
+            "# Workstation\n\nWindows Energiesparplan steht dauerhaft auf Ausbalanciert.\n"
+            "Siehe auch [Gaming](gaming.md).\n",
+        )
+        self.page(
+            "areas/tech/gaming.md",
+            "---\nsummary: Gaming\ntags: [tech]\nverified: 2025-05-01\n---\n"
+            "# Gaming\n\nEnergiesparplan auf Ultimative Leistung gesetzt.\n",
+        )
+        self.page(
+            f"journal/{yr}/{today_s}.md",
+            f"---\nsummary: Daily log {today_s}\ntags: [log]\n---\n# {today_s} · Log\n\n"
+            "- 10:00 · areas/tech/workstation.md aktualisiert (Entscheidung: Ausbalanciert aktiv).\n",
+        )
+        cons_json = json.loads(self.atlas("consolidate", "--days", "30", "--json").stdout)
+        self.assertIn("hot_pages", cons_json)
+        self.assertIn("Consolidation", self.atlas("consolidate", "--days", "30").stdout)
+
+        scan_cands = json.loads(self.atlas("conflicts", "--scan", "--json").stdout)
+        self.assertTrue(len(scan_cands) >= 1, scan_cands)
+        rec_out1 = self.atlas("conflicts", "--scan", "--record").stdout
+        self.assertIn("Recorded 1 new conflict(s)", rec_out1)
+        # Second `--record` deduplicates against already-open conflicts
+        rec_out2 = self.atlas("conflicts", "--scan", "--record").stdout
+        self.assertIn("Recorded 0 new conflict(s)", rec_out2)
+        list_out = self.atlas("conflicts", "list").stdout
+        self.assertNotIn("(no open conflicts)", list_out)
+
+        # 2. `mcp-serve` JSON-RPC 2.0 over stdio
+        atlas_py = os.path.join(self.brain, "_atlas", "tools", "atlas.py")
+        rpc_in = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "atlas_find", "arguments": {"query": "Workstation"}}}),
+        ]) + "\n"
+        mcp_res = subprocess.run(
+            [sys.executable, "-I", atlas_py, "--root", self.root, "mcp-serve"],
+            input=rpc_in, capture_output=True, text=True, timeout=20, cwd=self.root,
+        )
+        self.assertEqual(mcp_res.returncode, 0, mcp_res.stderr)
+        rpc_lines = [json.loads(ln) for ln in mcp_res.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(rpc_lines), 3, rpc_lines)
+        self.assertEqual(rpc_lines[0]["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(len(rpc_lines[1]["result"]["tools"]), 5)
+        self.assertIn("workstation.md", json.dumps(rpc_lines[2]["result"]))
+
+        # 3. `inbox pull` against local mock HTTP relay (dry-run -> execute)
+        class _RelayHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"items": [{
+                    "id": "cap-1",
+                    "filename": "quick-voice-note.md",
+                    "content": "# Capture\n\nRemember dental appointment.\n",
+                }]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *_args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _RelayHandler)
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            relay_url = f"http://127.0.0.1:{srv.server_address[1]}/api/inbox/pull"
+            dry_ib = json.loads(self.atlas("inbox", "pull", "--source", "relay", "--url", relay_url, "--json").stdout)
+            self.assertTrue(dry_ib.get("ok"), dry_ib)
+            self.assertTrue(dry_ib.get("dry_run"))
+            self.assertEqual(dry_ib.get("pulled"), 1)
+            self.assertFalse(os.path.exists(os.path.join(self.brain, "inbox", "quick-voice-note.md")))
+
+            exec_ib = json.loads(self.atlas("inbox", "pull", "--source", "relay", "--url", relay_url, "--execute", "--json").stdout)
+            self.assertTrue(exec_ib.get("ok"), exec_ib)
+            self.assertFalse(exec_ib.get("dry_run"))
+            self.assertEqual(exec_ib.get("pulled"), 1)
+            self.assertTrue(os.path.isfile(os.path.join(self.brain, "inbox", "quick-voice-note.md")))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. `todo review`, `todo add --to auto`, and `require_todo_date: true`
+        d_prev = (today - dt.timedelta(days=3)).isoformat()
+        d_tom = (today + dt.timedelta(days=1)).isoformat()
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Cal\ntags: [atlas, calendar]\n---\n# Calendar\n\n## Timeline\n\n"
+            f"- [x] {d_prev} [todo] Finished item\n"
+            f"- [ ] {d_prev} [todo] Overdue task\n"
+            f"- [ ] {today_s} [blocked] Busy today\n"
+            f"- [ ] {d_tom} [blocked] Travel tomorrow\n",
+        )
+        rev_json = json.loads(self.atlas("todo", "review", "--days", "7", "--json").stdout)
+        self.assertIn("done_count", rev_json)
+        self.assertIn("Wochenrückblick Aufgaben", self.atlas("todo", "review", "--days", "7").stdout)
+
+        auto_out = self.atlas("todo", "add", "Auto-scheduled task", "--to", "auto").stdout
+        self.assertIn("added:", auto_out.lower())
+        cal_txt = self.read(os.path.join(self.brain, "calendar", "README.md"))
+        self.assertIn("[todo] Auto-scheduled task", cal_txt)
+        self.assertNotIn(f"- [ ] {today_s} [todo] Auto-scheduled task", cal_txt)
+        self.assertNotIn(f"- [ ] {d_tom} [todo] Auto-scheduled task", cal_txt)
+
+        # `require_todo_date: true` automatically assigns a date even when `--to` is omitted
+        set_p = os.path.join(self.brain, "settings.md")
+        s_txt = self.read(set_p)
+        self.page("settings.md", s_txt.replace("\n---\n", "\nrequire_todo_date: true\n---\n", 1))
+        self.atlas("todo", "add", "Mandatory dated task")
+        cal_txt2 = self.read(os.path.join(self.brain, "calendar", "README.md"))
+        self.assertRegex(cal_txt2, r"- \[ \] \d{4}-\d{2}-\d{2} \[todo\] Mandatory dated task")
+
+    def test_v200_session_briefing_user_markdown_rollover_next_free_oauth_warn_and_ics_stub(self):
+        """Antigravity opt-in briefing_user_markdown, rollover_next_free, Day-5/6 OAuth warning & .ics inbox notice."""
+        today = dt.date.today()
+        today_s = today.isoformat()
+        d_old = (today - dt.timedelta(days=4)).isoformat()
+
+        # Configure v2.0.0 settings in brain/settings.md
+        self.page(
+            "settings.md",
+            "---\n"
+            "briefing: daily\n"
+            "questions: off\n"
+            "maintenance_days: 7\n"
+            "reminder: signals\n"
+            "deadline_days: 30\n"
+            "overdue_todo_policy: rollover_next_free\n"
+            "require_todo_date: true\n"
+            "briefing_user_markdown: true\n"
+            "daily_log: on\n"
+            "---\n# Settings\n",
+        )
+        # Blocked today + overdue task from 4 days ago -> rollover_next_free MUST NOT put it on today!
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Cal\ntags: [atlas, calendar]\n---\n# Calendar\n\n## Timeline\n\n"
+            f"- [ ] {d_old} [todo] Rollover free slot task\n"
+            f"- [ ] {today_s} [blocked] Full day workshop\n",
+        )
+        # Untriaged .ics invite in brain/inbox/
+        os.makedirs(os.path.join(self.brain, "inbox"), exist_ok=True)
+        with open(os.path.join(self.brain, "inbox", "team-sync.ics"), "w", encoding="utf-8") as fh:
+            fh.write("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Team Sync\nEND:VEVENT\nEND:VCALENDAR\n")
+        # Day-6 OAuth refresh token in brain/_secrets/gcal.env
+        sec_dir = os.path.join(self.brain, "_secrets")
+        os.makedirs(sec_dir, exist_ok=True)
+        six_days_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=6)).isoformat()
+        with open(os.path.join(sec_dir, "gcal.env"), "w", encoding="utf-8") as fh:
+            fh.write(
+                "GCAL_PERSONAL_EMAIL=demo@example.invalid\n"
+                "GCAL_PERSONAL_REFRESH_TOKEN=dummy_token_for_unit_test_only\n"
+                f"GCAL_PERSONAL_REFRESH_ISSUED_AT={six_days_ago}\n"
+            )
+
+        # 1. `atlas.py check` accepts new v2.0.0 settings & surfaces Day-5/6 OAuth warning
+        chk_out = self.atlas("check", check=False).stdout
+        self.assertNotIn("settings.md has invalid values", chk_out)
+        self.assertIn("Testing-Mode-Limit", chk_out)
+
+        # 2. Antigravity Turn-1 briefing emits `metadata.user_markdown`, runs `rollover_next_free`,
+        #    surfaces OAuth warning & `.ics` invite hint!
+        def run_ag_raw(payload_obj):
+            env = dict(os.environ)
+            env.pop("ATLAS_PROBE", None)
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", self.hookf, "antigravity", "prompt"],
+                input=json.dumps(payload_obj), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout.strip())
+
+        parsed = run_ag_raw({
+            "conversationId": "v200-um-1",
+            "invocationNum": 0,
+            "lastUserInput": "moin",
+            "workspacePaths": [self.root],
+        })
+        sys_msg = parsed["injectSteps"][0]["systemMessage"]
+        self.assertIn("metadata", sys_msg)
+        self.assertIn("user_markdown", sys_msg["metadata"])
+        self.assertIn("Atlas · Briefing", sys_msg["metadata"]["user_markdown"])
+        msg_txt = sys_msg["systemMessage"]
+        self.assertIn("rollover_next_free", msg_txt)
+        self.assertIn("Testing-Mode-Limit", msg_txt)
+        self.assertIn("mail triage", msg_txt)
+
+        # Verify task rolled to a future non-blocked date with `(orig YYYY-MM-DD)`
+        cal_after = self.read(os.path.join(self.brain, "calendar", "README.md"))
+        self.assertIn(f"(orig {d_old})", cal_after)
+        self.assertNotIn(f"- [ ] {today_s} [todo] Rollover free slot task", cal_after)
+
+        # 3. With `briefing_user_markdown: false`, `metadata` is strictly omitted
+        self.page("settings.md", self.read(os.path.join(self.brain, "settings.md")).replace("briefing_user_markdown: true", "briefing_user_markdown: false"))
+        parsed_off = run_ag_raw({
+            "conversationId": "v200-um-2",
+            "invocationNum": 0,
+            "lastUserInput": "moin",
+            "workspacePaths": [self.root],
+        })
+        self.assertNotIn("metadata", parsed_off["injectSteps"][0]["systemMessage"])
 
 
 if __name__ == "__main__":

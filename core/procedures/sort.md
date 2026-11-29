@@ -4,9 +4,18 @@ Goal: everything in `inbox/` (or in a folder the user names) ends up where it be
 
 ## Inbox
 
-0. **Cloud inbox** (optional, `settings.md` → `inbox_cloud`, e.g. a folder the phone saves into): move its files into
-   `brain/inbox/` first, with a plan section `cloud-inbox` and `atlas.py move` (this one cloud folder is the only one
-   Atlas may empty; it moves files, never the folder itself).
+0. **Cloud & mobile inbox ingest (optional):**
+   - **Cloud folder (`settings.md` → `inbox_cloud`):** move its files into `brain/inbox/` first, with a plan section
+     `cloud-inbox` and `atlas.py move` (this one cloud folder is the only one Atlas may empty; it moves files, never the
+     folder itself).
+   - **Mobile Capture Bridge (`atlas.py inbox pull`):** pull voice memos, photos, or PDFs directly from **WebDAV**
+     (iCloud Drive / Nextcloud / ownCloud via XXE-guarded `PROPFIND Depth: 1` + `GET`) or a **Stateless HTTP Relay**
+     (`GET <url>/api/inbox/pull` with Bearer token), configured in `brain/_secrets/inbox.env` (`chmod 600`; or env vars
+     `ATLAS_INBOX_WEBDAV_URL`, `ATLAS_INBOX_RELAY_URL`, `ATLAS_INBOX_TOKEN`). Preview with
+     `python3 -I <ROOT>/brain/_atlas/tools/atlas.py inbox pull [--source auto|webdav|relay] [--limit 25]` and apply
+     with `--execute` (SHA-256 deduplication in `_atlas/cache/inbox_bridge.json`, path-traversal sanitization, atomic
+     writes, automatic `.md` metadata stubs for `.m4a/.mp3/.wav/.ogg/.jpg/.png/.pdf`; remote files are never deleted
+     unless explicitly confirmed with `--ack`).
 1. List `inbox/` (ignore `README.md`). For each item, read enough to know what it is: open text and Markdown, read PDFs
    and images if the agent can, use the file name and date otherwise. Voice notes: use the transcript the phone made.
 2. Decide its place with `INDEX.md` → *Where things go*:

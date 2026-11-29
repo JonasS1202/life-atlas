@@ -1170,6 +1170,163 @@ class CoachMailUnit(unittest.TestCase):
                 c_loc_env = am.connect_imap(dict(base_acc, host="localhost", ssl_mode="starttls"))
                 self.assertFalse(c_loc_env.starttls_called)
 
+    def test_v200_mail_triage_digest_and_uidvalidity_guard(self):
+        """v2.0.0: Thread digest (`Message-ID`/`References` + subject fallback), 0-token `.ics` FreeBusy triage, and `--expect-uidvalidity` guard."""
+        import argparse
+        import contextlib
+        import io
+        import json
+        import tempfile
+        from email.message import EmailMessage
+        from pathlib import Path
+        from unittest.mock import patch
+
+        # 1. Thread grouping (`Message-ID`/`In-Reply-To`/`References` + normalized `Re:`/`AW:`/`Fwd:` subject fallback)
+        self.assertEqual(am.normalize_thread_subject("AW: Re: Fwd: [Fwd: Steuerbescheid 2026]"), "steuerbescheid 2026")
+        self.assertEqual(am._resolve_since_iso("-2d", today=dt.date(2026, 11, 29)), "2026-11-27")
+        msgs = [
+            {"uid": "1", "account": "main", "folder": "INBOX", "date": "2026-11-27T09:00:00+01:00",
+             "from": "Alice <alice@example.com>", "subject": "Projekt Roadmap", "message_id": "<m1@ex>",
+             "in_reply_to": "", "references": "", "flags": ["\\Seen"]},
+            {"uid": "2", "account": "main", "folder": "INBOX", "date": "2026-11-27T11:00:00+01:00",
+             "from": "Bob <bob@example.com>", "subject": "Re: Projekt Roadmap", "message_id": "<m2@ex>",
+             "in_reply_to": "<m1@ex>", "references": "<m1@ex>", "flags": []},
+            {"uid": "3", "account": "main", "folder": "INBOX", "date": "2026-11-28T08:00:00+01:00",
+             "from": "Carol <carol@example.com>", "subject": "AW: Neuer Betreff nach Thread-Split", "message_id": "<m3@ex>",
+             "in_reply_to": "", "references": "<m1@ex> <m2@ex>", "flags": []},
+            {"uid": "4", "account": "work", "folder": "INBOX", "date": "2026-11-26T14:00:00+01:00",
+             "from": "Steueramt <tax@example.com>", "subject": "Steuerbescheid 2026", "message_id": "<s1@ex>",
+             "in_reply_to": "", "references": "", "flags": ["\\Seen"]},
+            {"uid": "5", "account": "work", "folder": "INBOX", "date": "2026-11-28T15:00:00+01:00",
+             "from": "Berater <berater@example.com>", "subject": "WG: AW: Steuerbescheid 2026", "message_id": "<s2@ex>",
+             "in_reply_to": "", "references": "", "flags": ["\\Flagged"]},
+        ]
+        threads = am.group_messages_into_threads(msgs)
+        self.assertEqual(len(threads), 2)
+        # Latest thread is Steuerbescheid (2026-11-28T15:00), second is Projekt Roadmap (3 messages grouped via References)
+        self.assertEqual(threads[0]["count"], 2)
+        self.assertEqual(threads[0]["flagged_count"], 1)
+        self.assertEqual(threads[1]["count"], 3)
+        self.assertEqual(threads[1]["unread_count"], 2)
+        self.assertEqual(threads[1]["uids"], ["1", "2", "3"])
+
+        # CLI parser accepts `digest --all-accounts --since -2d --unread` & `triage --days 14` & `--expect-uidvalidity`
+        p = am.build_parser()
+        ns_dig = p.parse_args(["digest", "--all-accounts", "--since", "-2d", "--unread"])
+        self.assertTrue(ns_dig.all_accounts)
+        self.assertEqual(ns_dig.since, "-2d")
+        self.assertTrue(ns_dig.unread)
+        ns_tri = p.parse_args(["triage", "--days", "14", "--json"])
+        self.assertEqual(ns_tri.days, 14)
+        ns_uv = p.parse_args(["move", "10", "-t", "Archive", "--expect-uidvalidity", "4242", "--yes"])
+        self.assertEqual(ns_uv.expect_uidvalidity, "4242")
+
+        # 2. 0-Token Mail->Calendar Triage against `cal_sync.compute_freebusy()`
+        with tempfile.TemporaryDirectory() as td:
+            brain_p = Path(td) / "brain"
+            (brain_p / "calendar").mkdir(parents=True, exist_ok=True)
+            (brain_p / "inbox").mkdir(parents=True, exist_ok=True)
+            (brain_p / "calendar" / "sync.yaml").write_text("enabled: false\ntimezone: UTC\nlayers: []\n", encoding="utf-8")
+            (brain_p / "calendar" / "README.md").write_text(
+                "---\nsummary: Cal\ntags: [calendar]\n---\n# Cal\n\n## Timeline\n"
+                "- [ ] 2026-12-01 10:00-11:00 [event] Zahnarzt\n"
+                "- [ ] 2026-12-03 [blocked] Urlaub\n",
+                encoding="utf-8",
+            )
+            (brain_p / "inbox" / "2026-11-29_invite_conflict.ics").write_text(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:inv-1@ex\r\n"
+                "SUMMARY:Projekt-Abstimmung\r\nDTSTART:20261201T103000Z\r\nDTEND:20261201T113000Z\r\n"
+                "END:VEVENT\r\nEND:VCALENDAR\r\n",
+                encoding="utf-8",
+            )
+            (brain_p / "inbox" / "2026-11-29_invite_free.ics").write_text(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:inv-2@ex\r\n"
+                "SUMMARY:Kaffee-Call\r\nDTSTART:20261202T150000Z\r\nDTEND:20261202T154500Z\r\n"
+                "END:VEVENT\r\nEND:VCALENDAR\r\n",
+                encoding="utf-8",
+            )
+            (brain_p / "inbox" / "2026-11-29_mail_main_42_invite.md").write_text(
+                "# Projekt-Abstimmung\n**Von:** team@example.com\nAnhang: 2026-11-29_invite_conflict.ics\nuid=42\n",
+                encoding="utf-8",
+            )
+            tri = am.triage_inbox_invites(brain_p, days=14, today=dt.date(2026, 11, 29))
+            self.assertEqual(tri["invites_count"], 2)
+            self.assertEqual(tri["conflicts_count"], 1)
+            self.assertEqual(tri["free_count"], 1)
+            by_sum = {iv["summary"]: iv for iv in tri["invites"]}
+            self.assertTrue(by_sum["Projekt-Abstimmung"]["conflict"])
+            self.assertIn("Zahnarzt", " ".join(by_sum["Projekt-Abstimmung"]["collisions"]))
+            self.assertIn("ablehnen", by_sum["Projekt-Abstimmung"]["options"])
+            self.assertEqual(by_sum["Projekt-Abstimmung"]["mail_uid"], "42")
+            self.assertFalse(by_sum["Kaffee-Call"]["conflict"])
+            self.assertIn("FREI", by_sum["Kaffee-Call"]["line"])
+
+        # 3. `--expect-uidvalidity` Guard aborts with exit code 3 BEFORE any mutation on mismatch!
+        class _UVGuardIMAP:
+            capabilities = (b"IMAP4REV1", b"MOVE")
+
+            def __init__(self, uv: str):
+                self.uv = uv
+                self.mutations: list[tuple[str, tuple]] = []
+
+            def capability(self):
+                return "OK", [b"IMAP4REV1 MOVE"]
+
+            def list(self):
+                return "OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren) "/" "Archive"', b'(\\Trash) "/" "Trash"']
+
+            def select(self, folder, readonly=True):
+                return "OK", [b"1"]
+
+            def response(self, code):
+                if code == "UIDVALIDITY":
+                    return "UIDVALIDITY", [self.uv.encode("ascii")]
+                return code, [None]
+
+            def uid(self, cmd, *args):
+                c = cmd.lower()
+                if c == "search":
+                    return "OK", [b"10"]
+                if c in ("move", "store", "copy"):
+                    self.mutations.append((c, args))
+                    return "OK", [b"DONE"]
+                if c == "fetch":
+                    m = EmailMessage()
+                    m["Subject"] = "Test"
+                    m["From"] = "a@b.com"
+                    m["Date"] = "Sat, 28 Nov 2026 10:00:00 +0100"
+                    m["Message-ID"] = "<t10@ex>"
+                    raw = m.as_bytes()
+                    return "OK", [(f"1 (UID 10 FLAGS () BODY[] {{{len(raw)}}})".encode("utf-8"), raw), b")"]
+                return "OK", []
+
+            def logout(self):
+                return "BYE", []
+
+        acc_map = {"main": {"id": "main", "label": "Main", "host": "imap.example.com", "port": 993, "user": "u@ex.com", "password": "pw", "configured": True, "allow_write": True, "ssl": True}}
+        conn_uv = _UVGuardIMAP("4242")
+        with patch.object(am, "load_accounts", return_value=acc_map), patch.object(am, "connect_imap", return_value=conn_uv):
+            # Live `cmd_digest --all-accounts --json` end-to-end check
+            buf_dig = io.StringIO()
+            with contextlib.redirect_stdout(buf_dig):
+                rc_dig = am.cmd_digest(p.parse_args(["digest", "--all-accounts", "--since", "-2d", "--json"]))
+            self.assertEqual(rc_dig, 0)
+            dig_data = json.loads(buf_dig.getvalue())
+            self.assertEqual(dig_data["thread_count"], 1)
+
+            # Mismatch on move, trash, flags -> Exit 3 and ZERO mutations!
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_mv = am.cmd_move(p.parse_args(["move", "10", "-t", "Archive", "--expect-uidvalidity", "9999", "--yes", "--json"]))
+                rc_tr = am.cmd_trash(p.parse_args(["trash", "10", "--expect-uidvalidity", "9999", "--yes", "--json"]))
+                rc_fl = am.cmd_flags(p.parse_args(["flags", "10", "--read", "--expect-uidvalidity", "9999", "--yes", "--json"]))
+            self.assertEqual((rc_mv, rc_tr, rc_fl), (3, 3, 3))
+            self.assertEqual(conn_uv.mutations, [])
+            # Matching UIDVALIDITY passes guard & executes cleanly
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_ok = am.cmd_move(p.parse_args(["move", "10", "-t", "Archive", "--expect-uidvalidity", "4242", "--yes", "--json"]))
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(len(conn_uv.mutations), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,7 +30,7 @@ _THREAD_WRITE_LOCK = threading.RLock()
 _CHECKBOX_LINE_RX = re.compile(r"^(\s*(?:[-*+]|\d+\.)?\s*)\[([ xX-])\](\s+.*)$")
 _FENCE_RX = re.compile(r"^\s*(`{3,}|~{3,})")
 _SYNC_MARKER_RX = re.compile(r"\s*<!--\s*g:[A-Za-z0-9_-]{4,24}\s*-->\s*")
-_ORIG_DATE_RX = re.compile(r"\((?:orig|seit)\s+\d{4}-\d{2}-\d{2}\)", re.I)
+_ORIG_DATE_RX = re.compile(r"\((?:orig|seit)\s+(\d{4}-\d{2}-\d{2})\)", re.I)
 
 # Canonical Markdown timeline parser regexes & aliases (Single Source of Truth for cal_sync & hooks)
 SYNC_ID_RX = re.compile(r"\s*<!--\s*g:([A-Za-z0-9_-]{4,24})\s*-->\s*")
@@ -903,26 +903,297 @@ def _unschedule_todo_in_brain_unlocked(brain, rel, line_no=None, what="", prio="
     return {"ok": True, "rel": norm_rel, "line": chosen_idx + 1, "entry": lines[chosen_idx], "text": clean_task}
 
 
-def rollover_overdue_todos_in_brain(brain, today=None):
-    """Opt-in (`overdue_todo_policy: rollover_today`): move overdue open `[todo]` lines in `calendar/README.md` to today.
+def _load_freebusy_excluded_layers(brain):
+    """Lightweight read of `brain/calendar/sync.yaml` returning filenames/layer-ids with `freebusy: false` or `mode: ignore`."""
+    excl = set()
+    p = os.path.join(brain, "calendar", "sync.yaml")
+    if not os.path.isfile(p):
+        return excl
+    try:
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return excl
+    cur = {}
+    in_layers = False
+
+    def _flush(entry):
+        if not entry:
+            return
+        mode = str(entry.get("mode") or "").strip().lower()
+        fb = str(entry.get("freebusy") or "").strip().lower()
+        dk = str(entry.get("default_kind") or "").strip().lower()
+        if mode == "ignore" or fb in ("false", "0", "no", "off") or (not fb and dk == "birthday"):
+            for k in ("file", "id"):
+                v = str(entry.get(k) or "").strip()
+                if v:
+                    excl.add(v)
+                    excl.add(f"calendar/{v}" if k == "file" and "/" not in v else v)
+
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if re.match(r"^layers\s*:", raw):
+            in_layers = True
+            continue
+        if in_layers and not raw.startswith((" ", "\t")):
+            _flush(cur)
+            cur = {}
+            in_layers = False
+            continue
+        if not in_layers:
+            continue
+        m_item = re.match(r"^\s*-\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$", raw)
+        if m_item:
+            _flush(cur)
+            cur = {m_item.group(1).strip(): m_item.group(2).split("#", 1)[0].strip().strip("\"'")}
+            continue
+        m_kv = re.match(r"^\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$", raw)
+        if m_kv and cur:
+            cur[m_kv.group(1).strip()] = m_kv.group(2).split("#", 1)[0].strip().strip("\"'")
+    _flush(cur)
+    return excl
+
+
+def _collect_brain_calendar_items(brain, today=None):
+    """Collect parsed timeline items across `brain/calendar/*.md` plus undated open to-dos and `freebusy: false` layers."""
+    ref_today = today or dt.date.today()
+    excl_fb = _load_freebusy_excluded_layers(brain)
+    excl_norm = {x.lower() for x in excl_fb}
+    cal_dir = os.path.join(brain, "calendar")
+    items = []
+    undated = []
+    if not os.path.isdir(cal_dir):
+        return items, undated, excl_fb
+    for fn in sorted(os.listdir(cal_dir)):
+        if not fn.lower().endswith(".md"):
+            continue
+        rel = f"calendar/{fn}"
+        full = os.path.join(cal_dir, fn)
+        try:
+            with open(full, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        layer_id = os.path.splitext(fn)[0]
+        is_excl = fn.lower() in excl_norm or rel.lower() in excl_norm or layer_id.lower() in excl_norm
+        in_open_todos = False
+        in_fence = False
+        for idx, raw_ln in enumerate(lines, start=1):
+            stripped = raw_ln.strip()
+            if stripped.startswith(("```", "~~~")):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            if stripped.startswith("## "):
+                in_open_todos = any(w in stripped.lower() for w in ("to-do", "todo", "aufgaben", "backlog"))
+                continue
+            parsed = parse_timeline_line(raw_ln, rel=rel, line_no=idx, today=ref_today)
+            if parsed is not None:
+                parsed["layer"] = layer_id
+                parsed["freebusy"] = not is_excl
+                m_orig = _ORIG_DATE_RX.search(parsed.get("what") or "")
+                parsed["orig_date"] = m_orig.group(1) if m_orig else ""
+                items.append(parsed)
+                continue
+            if in_open_todos:
+                m_cb = _CHECKBOX_LINE_RX.match(raw_ln)
+                if m_cb and m_cb.group(2) == " ":
+                    rest_txt = m_cb.group(3).strip()
+                    if rest_txt and not DATE_LINE_RX.match(raw_ln):
+                        undated.append({
+                            "rel": rel,
+                            "line": idx,
+                            "what": rest_txt,
+                            "status": "open",
+                            "kind": "todo",
+                            "layer": layer_id,
+                        })
+    return items, undated, excl_fb
+
+
+def _day_load_metrics(cal_items, target_day, excl_norm):
+    """Return `(is_blocked, busy_score, open_todo_count)` for `target_day` (`dt.date`), ignoring excluded/`freebusy: false` items."""
+    blocked = False
+    busy_score = 0
+    todo_count = 0
+    for it in (cal_items or []):
+        if it.get("status") not in ("open", None, ""):
+            continue
+        if it.get("freebusy") is False:
+            continue
+        if excl_norm:
+            it_rel = str(it.get("rel") or "").replace("\\", "/").lower()
+            it_layer = str(it.get("layer") or it.get("layer_id") or "").lower()
+            if (
+                it_rel in excl_norm
+                or os.path.basename(it_rel) in excl_norm
+                or (it_layer and it_layer in excl_norm)
+            ):
+                continue
+        s_d = it.get("start")
+        e_d = it.get("end") or s_d
+        if isinstance(s_d, str):
+            try:
+                s_d = dt.date.fromisoformat(s_d[:10])
+            except ValueError:
+                continue
+        if isinstance(e_d, str):
+            try:
+                e_d = dt.date.fromisoformat(e_d[:10])
+            except ValueError:
+                e_d = s_d
+        if not (s_d <= target_day <= e_d):
+            continue
+        k = str(it.get("kind") or "")
+        if k == "birthday":
+            continue
+        if k == "blocked":
+            blocked = True
+            continue
+        if k == "todo":
+            todo_count += 1
+        if k in ("event", "workout", "todo", "deadline") and it.get("time"):
+            busy_score += 2
+        elif k in ("event", "workout", "goal", "todo", "deadline"):
+            busy_score += 1
+    return blocked, busy_score, todo_count
+
+
+def _norm_excl_set(excluded_layers):
+    excl_norm = set()
+    for ex in (excluded_layers or ()):
+        s_ex = str(ex or "").strip().replace("\\", "/").lower()
+        if s_ex:
+            excl_norm.add(s_ex)
+            excl_norm.add(os.path.basename(s_ex))
+            if s_ex.endswith(".md"):
+                excl_norm.add(os.path.basename(s_ex)[:-3])
+    return excl_norm
+
+
+def pick_auto_todo_date(
+    brain,
+    today=None,
+    priority="med",
+    excluded_layers=None,
+    daily_cap=4,
+    horizon_days=14,
+):
+    """Pick the best free ISO date (`YYYY-MM-DD`) for `todo add --to auto` / `require_todo_date: true`.
+
+    Uses `suggest_free_days()`, strictly avoids `[blocked]` days, respects `freebusy: false` layers
+    and a per-day open-to-do cap (`daily_cap`), and adapts to `priority` (`high` / `med` / `low`).
+    """
+    ref_today = today or dt.date.today()
+    eff_prio = str(priority or "med").strip().lower()
+    if eff_prio not in ("high", "med", "low"):
+        eff_prio = "med"
+    cap = max(1, int(daily_cap or 4))
+    horizon = max(2, int(horizon_days or 14))
+
+    items, _undated, fb_excl = _collect_brain_calendar_items(brain, today=ref_today)
+    merged_excl = set(fb_excl)
+    if excluded_layers:
+        merged_excl.update(excluded_layers)
+    excl_norm = _norm_excl_set(merged_excl)
+
+    # Evaluate today + upcoming days from suggest_free_days()
+    today_blocked, today_busy, today_todos = _day_load_metrics(items, ref_today, excl_norm)
+    free_future = suggest_free_days(
+        items,
+        today=ref_today,
+        horizon_days=horizon,
+        count=horizon,
+        excluded_layers=merged_excl,
+    )
+    future_rows = []
+    for cand in free_future:
+        d_obj = dt.date.fromisoformat(cand["date"])
+        _blk, b_score, t_cnt = _day_load_metrics(items, d_obj, excl_norm)
+        future_rows.append({
+            "date": cand["date"],
+            "offset": (d_obj - ref_today).days,
+            "busy_score": b_score,
+            "todo_count": t_cnt,
+            "is_weekend": cand["is_weekend"],
+        })
+
+    if eff_prio == "high":
+        # High priority: take today if not blocked, under cap, and not heavily overloaded
+        if not today_blocked and today_todos < cap and today_busy <= 4:
+            return ref_today.isoformat()
+        under_cap = [r for r in future_rows if r["todo_count"] < cap]
+        if under_cap:
+            return sorted(under_cap, key=lambda r: (r["offset"], r["busy_score"], r["todo_count"]))[0]["date"]
+    elif eff_prio == "med":
+        # Medium priority: today only if completely quiet, else lightest free day in near window (1..7d)
+        if not today_blocked and today_todos == 0 and today_busy == 0:
+            return ref_today.isoformat()
+        near_under = [r for r in future_rows if r["offset"] <= 7 and r["todo_count"] < cap]
+        if near_under:
+            return sorted(near_under, key=lambda r: (r["busy_score"], r["todo_count"], r["offset"]))[0]["date"]
+        any_under = [r for r in future_rows if r["todo_count"] < cap]
+        if any_under:
+            return sorted(any_under, key=lambda r: (r["busy_score"], r["todo_count"], r["offset"]))[0]["date"]
+    else:
+        # Low priority: lightest non-blocked day across horizon (prefers quietest slot, avoids today)
+        any_under = [r for r in future_rows if r["todo_count"] < cap]
+        if any_under:
+            return sorted(any_under, key=lambda r: (r["busy_score"], r["todo_count"], r["offset"]))[0]["date"]
+
+    # Fallbacks when every day is at cap
+    if future_rows:
+        return sorted(future_rows, key=lambda r: (r["todo_count"], r["busy_score"], r["offset"]))[0]["date"]
+    if not today_blocked:
+        return ref_today.isoformat()
+    return (ref_today + dt.timedelta(days=1)).isoformat()
+
+
+def rollover_overdue_todos_in_brain(
+    brain,
+    today=None,
+    policy="rollover_today",
+    daily_cap=4,
+    horizon_days=14,
+    excluded_layers=None,
+):
+    """Roll overdue open `[todo]` lines in `calendar/README.md` according to `policy`.
+
+    Supported policies:
+      - `rollover_today` (default): move overdue `[todo]`s to `today` (100% backward-compatible).
+      - `rollover_next_free`: never land on `[blocked]` days; roll onto the next free slot from
+        `suggest_free_days()`, respecting `daily_cap` and `freebusy: false` layers.
+      - `prompt` / `off`: no-op (returns `moved=[]`).
 
     Strictly skips `[deadline]`, `[event]`, `[blocked]`, `[goal]`, `[workout]`, and `[birthday]`.
     Appends `(orig YYYY-MM-DD)` so the original due date / procrastination age stays visible.
     """
+    eff_policy = str(policy or "rollover_today").strip().lower()
+    if eff_policy in ("off", "prompt", "brief_propose", "none"):
+        return {"ok": True, "policy": eff_policy, "moved": []}
+    if eff_policy not in ("rollover_today", "rollover_next_free"):
+        eff_policy = "rollover_today"
+
     today = today or dt.date.today()
     today_iso = today.isoformat()
+    cap = max(1, int(daily_cap or 4))
+    horizon = max(2, int(horizon_days or 14))
+
     with brain_write_lock(brain):
         cal_path = os.path.join(brain, "calendar", "README.md")
         if not os.path.isfile(cal_path):
-            return {"ok": True, "moved": []}
+            return {"ok": True, "policy": eff_policy, "moved": []}
         try:
             with open(cal_path, encoding="utf-8", errors="replace") as fh:
                 raw = fh.read()
         except OSError as exc:
-            return {"ok": False, "error": str(exc), "moved": []}
+            return {"ok": False, "error": str(exc), "policy": eff_policy, "moved": []}
         had_nl = raw.endswith("\n")
         lines = raw.splitlines()
-        to_move = []
+        overdue_entries = []
         for idx, box, rest in find_checkbox_lines(lines):
             if box != " ":
                 continue
@@ -940,20 +1211,267 @@ def rollover_overdue_todos_in_brain(brain, today=None):
             body_clean = re.sub(r"\s+", " ", _SYNC_MARKER_RX.sub(" ", body)).strip()
             if not _ORIG_DATE_RX.search(body_clean):
                 body_clean = f"{body_clean} (orig {orig_iso})"
-            new_line = f"- [ ] {today_iso} {time_tok}[todo] {body_clean}{sync_tail}"
-            to_move.append((idx, orig_iso, body_clean, new_line))
-        if not to_move:
-            return {"ok": True, "moved": []}
-        for idx, _orig, _body, _new in reversed(to_move):
+            overdue_entries.append((idx, orig_iso, time_tok, body_clean, sync_tail))
+        if not overdue_entries:
+            return {"ok": True, "policy": eff_policy, "moved": []}
+
+        # Determine target date for each overdue item
+        if eff_policy == "rollover_next_free":
+            all_items, _undated, fb_excl = _collect_brain_calendar_items(brain, today=today)
+            merged_excl = set(fb_excl)
+            if excluded_layers:
+                merged_excl.update(excluded_layers)
+            excl_norm = _norm_excl_set(merged_excl)
+
+            # Build mutable capacity table across [today .. today + horizon]
+            today_blocked, today_busy, today_todos = _day_load_metrics(all_items, today, excl_norm)
+            free_future = suggest_free_days(
+                all_items,
+                today=today,
+                horizon_days=horizon,
+                count=horizon,
+                excluded_layers=merged_excl,
+            )
+            slot_pool = []
+            if not today_blocked and today_busy < 4:
+                slot_pool.append({
+                    "date": today_iso,
+                    "offset": 0,
+                    "busy_score": today_busy,
+                    "todo_count": today_todos,
+                })
+            for cand in free_future:
+                d_obj = dt.date.fromisoformat(cand["date"])
+                _blk, b_score, t_cnt = _day_load_metrics(all_items, d_obj, excl_norm)
+                slot_pool.append({
+                    "date": cand["date"],
+                    "offset": (d_obj - today).days,
+                    "busy_score": b_score,
+                    "todo_count": t_cnt,
+                })
+            # Prefer earliest slot under daily_cap (tie-break by busy_score)
+            slot_pool.sort(key=lambda r: (r["offset"], r["busy_score"], r["todo_count"]))
+
+            def _alloc_next_free_date():
+                for slot in slot_pool:
+                    if slot["todo_count"] < cap:
+                        slot["todo_count"] += 1
+                        slot["busy_score"] += 1
+                        return slot["date"]
+                if slot_pool:
+                    chosen = min(slot_pool, key=lambda r: (r["todo_count"], r["busy_score"], r["offset"]))
+                    chosen["todo_count"] += 1
+                    chosen["busy_score"] += 1
+                    return chosen["date"]
+                return (today + dt.timedelta(days=1)).isoformat()
+
+            to_move = []
+            for idx, orig_iso, time_tok, body_clean, sync_tail in overdue_entries:
+                target_iso = _alloc_next_free_date()
+                new_line = f"- [ ] {target_iso} {time_tok}[todo] {body_clean}{sync_tail}"
+                to_move.append((idx, orig_iso, target_iso, body_clean, new_line))
+        else:
+            to_move = [
+                (idx, orig_iso, today_iso, body_clean, f"- [ ] {today_iso} {time_tok}[todo] {body_clean}{sync_tail}")
+                for idx, orig_iso, time_tok, body_clean, sync_tail in overdue_entries
+            ]
+
+        for idx, _orig, _tgt, _body, _new in reversed(to_move):
             lines.pop(idx)
         moved = []
-        for _idx, orig_iso, body_clean, new_line in to_move:
-            _insert_into_timeline_lines(lines, new_line, today_iso)
-            moved.append({"orig": orig_iso, "date": today_iso, "what": body_clean})
+        for _idx, orig_iso, target_iso, body_clean, new_line in to_move:
+            _insert_into_timeline_lines(lines, new_line, target_iso)
+            moved.append({"orig": orig_iso, "date": target_iso, "what": body_clean})
         w_err = _atomic_write_text(cal_path, "\n".join(lines) + ("\n" if had_nl or raw else ""))
         if w_err:
-            return {"ok": False, "error": w_err, "moved": []}
-        return {"ok": True, "moved": moved}
+            return {"ok": False, "error": w_err, "policy": eff_policy, "moved": []}
+        return {"ok": True, "policy": eff_policy, "moved": moved}
+
+
+def build_todo_review(brain, days=7, today=None):
+    """Build a 0-token weekly task review dict (done vs. open, procrastination aging, collisions & sync conflicts)."""
+    ref_today = today or dt.date.today()
+    win_days = max(1, int(days or 7))
+    win_start = ref_today - dt.timedelta(days=win_days)
+    next_7d = ref_today + dt.timedelta(days=7)
+
+    all_items, undated, fb_excl = _collect_brain_calendar_items(brain, today=ref_today)
+    excl_norm = _norm_excl_set(fb_excl)
+
+    done_in_window = []
+    skipped_in_window = []
+    open_todos = []
+    overdue = []
+    due_today = []
+    due_upcoming = []
+    procrastinated = []
+    blocked_collisions = []
+
+    for it in all_items:
+        k = str(it.get("kind") or "")
+        st = str(it.get("status") or "open")
+        s_str = str(it.get("start") or "")
+        try:
+            s_d = dt.date.fromisoformat(s_str[:10])
+        except ValueError:
+            continue
+        if k not in ("todo", "deadline"):
+            continue
+        entry = {
+            "date": s_str,
+            "kind": k,
+            "what": it.get("what") or "",
+            "rel": it.get("rel") or "",
+            "line": it.get("line") or 0,
+            "orig_date": it.get("orig_date") or "",
+        }
+        if st == "done":
+            if win_start <= s_d <= ref_today:
+                done_in_window.append(entry)
+        elif st == "skipped":
+            if win_start <= s_d <= ref_today:
+                skipped_in_window.append(entry)
+        elif st == "open":
+            open_todos.append(entry)
+            if s_d < ref_today:
+                overdue.append(entry)
+            elif s_d == ref_today:
+                due_today.append(entry)
+            elif s_d <= next_7d:
+                due_upcoming.append(entry)
+
+            # Procrastination age from `(orig YYYY-MM-DD)` or overdue start date
+            age_anchor = None
+            if entry["orig_date"]:
+                try:
+                    age_anchor = dt.date.fromisoformat(entry["orig_date"])
+                except ValueError:
+                    age_anchor = None
+            elif s_d < ref_today:
+                age_anchor = s_d
+            if age_anchor is not None and age_anchor < ref_today:
+                age_d = (ref_today - age_anchor).days
+                procrastinated.append({
+                    **entry,
+                    "orig_date": age_anchor.isoformat(),
+                    "age_days": age_d,
+                    "stale": age_d >= 7,
+                })
+
+            # Check whether an open [todo] sits on a [blocked] day
+            if k == "todo" and s_d >= ref_today:
+                is_blk, _bs, _tc = _day_load_metrics(all_items, s_d, excl_norm)
+                if is_blk:
+                    blocked_collisions.append(entry)
+
+    procrastinated.sort(key=lambda x: (-x["age_days"], x["date"], x["what"]))
+    stale_items = [p for p in procrastinated if p["stale"]]
+    ages = [p["age_days"] for p in procrastinated]
+    max_age = max(ages) if ages else 0
+    avg_age = round(sum(ages) / len(ages), 1) if ages else 0.0
+
+    # Optional read-only check of open calendar sync conflicts (fail-open if SQLite absent)
+    sync_conflicts = []
+    db_path = os.path.join(brain, "_atlas", "cache", "cal_sync.sqlite")
+    if os.path.isfile(db_path):
+        try:
+            import sqlite3
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            try:
+                rows = conn.execute(
+                    "SELECT id, kind, date_iso, summary FROM conflicts WHERE status='open' ORDER BY created_at DESC LIMIT 20"
+                ).fetchall()
+                for r in rows:
+                    sync_conflicts.append({
+                        "id": str(r[0] or ""),
+                        "kind": str(r[1] or ""),
+                        "date": str(r[2] or ""),
+                        "summary": str(r[3] or ""),
+                    })
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    open_total = len(open_todos) + len(undated)
+    denom = len(done_in_window) + len(overdue) + len(due_today)
+    comp_rate = round((100.0 * len(done_in_window)) / denom, 1) if denom > 0 else (100.0 if len(done_in_window) > 0 else 0.0)
+    free_slots = suggest_free_days(all_items, today=ref_today, horizon_days=7, count=3, excluded_layers=fb_excl)
+
+    return {
+        "today": ref_today.isoformat(),
+        "window_start": win_start.isoformat(),
+        "days": win_days,
+        "done_count": len(done_in_window),
+        "skipped_count": len(skipped_in_window),
+        "open_count": open_total,
+        "dated_open_count": len(open_todos),
+        "undated_count": len(undated),
+        "overdue_count": len(overdue),
+        "due_today_count": len(due_today),
+        "due_upcoming_count": len(due_upcoming),
+        "completion_rate_pct": comp_rate,
+        "procrastinated_count": len(procrastinated),
+        "stale_count": len(stale_items),
+        "max_age_days": max_age,
+        "avg_age_days": avg_age,
+        "blocked_collisions_count": len(blocked_collisions),
+        "open_conflicts_count": len(sync_conflicts),
+        "done_items": done_in_window,
+        "overdue_items": overdue,
+        "undated_items": undated,
+        "procrastinated": procrastinated,
+        "blocked_collisions": blocked_collisions,
+        "sync_conflicts": sync_conflicts,
+        "suggested_free_days": free_slots,
+    }
+
+
+def format_todo_review_md(review):
+    """Render the `build_todo_review()` dictionary as compact German Markdown (0 LLM tokens)."""
+    if not isinstance(review, dict):
+        return ""
+    lines = [
+        f"## Wochenrückblick Aufgaben ({review.get('window_start', '')} .. {review.get('today', '')})",
+        "",
+        (
+            f"- **Bilanz ({review.get('days', 7)}d):** {review.get('done_count', 0)} erledigt · "
+            f"{review.get('skipped_count', 0)} übersprungen · {review.get('open_count', 0)} offen "
+            f"({review.get('overdue_count', 0)} überfällig, {review.get('undated_count', 0)} undatiert) · "
+            f"Quote: **{review.get('completion_rate_pct', 0.0):.0f} %**"
+        ),
+    ]
+    procr = review.get("procrastinated") or []
+    if procr:
+        lines.append(
+            f"- **Prokrastination:** {len(procr)} geschobene/überfällige Aufgabe(n) "
+            f"({review.get('stale_count', 0)}x >=7d STALE, Ø {review.get('avg_age_days', 0.0)}d, Max {review.get('max_age_days', 0)}d):"
+        )
+        for p in procr[:8]:
+            badge = " [STALE]" if p.get("stale") else ""
+            lines.append(
+                f"  - `{p['date']}` {p['what']} *(orig {p['orig_date']}, {p['age_days']}d alt{badge})*"
+            )
+    else:
+        lines.append("- **Prokrastination:** keine geschobenen oder überfälligen Aufgaben.")
+
+    blk_cols = review.get("blocked_collisions") or []
+    if blk_cols:
+        lines.append(f"- **Kollision mit `[blocked]`-Tagen ({len(blk_cols)}):**")
+        for b in blk_cols[:5]:
+            lines.append(f"  - `{b['date']}` {b['what']} — verschieben empfohlen (`atlas.py todo move ...`)")
+
+    sync_conf = review.get("sync_conflicts") or []
+    if sync_conf:
+        lines.append(f"- **Offene Kalender-Sync-Konflikte ({len(sync_conf)}):**")
+        for sc in sync_conf[:5]:
+            lines.append(f"  - `{sc['id']}` ({sc['kind']}, {sc['date']}): {sc['summary']}")
+
+    slots = review.get("suggested_free_days") or []
+    if slots:
+        slot_s = ", ".join(f"{s['date']} ({s['weekday']}, Last {s['busy_count']})" for s in slots)
+        lines.append(f"- **Freie Slots (7d):** {slot_s}")
+    return "\n".join(lines) + "\n"
 
 
 def suggest_free_days(cal_items, today=None, horizon_days=7, count=2, excluded_layers=None):
@@ -1045,11 +1563,22 @@ def suggest_free_days(cal_items, today=None, horizon_days=7, count=2, excluded_l
     return sorted(picked, key=lambda c: c["date"])
 
 
-def add_todo_in_brain(brain, text, target_date_spec=None, prio="med", kind="todo", time_spec=None, today=None, layer_file=None):
-    """Add a dated `[kind]` item under `## Timeline` or an undated `[prio]` task under `## Open To-Dos` in `calendar/<layer_file>`."""
+def add_todo_in_brain(
+    brain,
+    text,
+    target_date_spec=None,
+    prio="med",
+    kind="todo",
+    time_spec=None,
+    today=None,
+    layer_file=None,
+    target_date=None,
+):
+    """Add a dated `[kind]` item under `## Timeline` (supports `target_date="auto"`) or an undated `[prio]` task under `## Open To-Dos`."""
+    eff_spec = target_date_spec if target_date_spec is not None else target_date
     with brain_write_lock(brain):
         return _add_todo_in_brain_unlocked(
-            brain, text, target_date_spec=target_date_spec, prio=prio, kind=kind,
+            brain, text, target_date_spec=eff_spec, prio=prio, kind=kind,
             time_spec=time_spec, today=today, layer_file=layer_file,
         )
 
@@ -1108,16 +1637,23 @@ def _add_todo_in_brain_unlocked(brain, text, target_date_spec=None, prio="med", 
     if _is_readonly_calendar_md(lines):
         return {"ok": False, "error": f"{target_rel} is a read-only calendar layer (`cal_mode: read-only`) and cannot be modified locally", "code": 403}
     if target_date_spec:
-        try:
-            target_iso = parse_target_date(target_date_spec, today=today)
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc), "code": 400}
+        auto_scheduled = str(target_date_spec).strip().lower() == "auto"
+        if auto_scheduled:
+            target_iso = pick_auto_todo_date(brain, today=today, priority=prio)
+        else:
+            try:
+                target_iso = parse_target_date(target_date_spec, today=today)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc), "code": 400}
         entry = f"- [ ] {target_iso}{t_str} [{eff_kind}] {clean}"
         ln = _insert_into_timeline_lines(lines, entry, target_iso)
         w_err = _atomic_write_text(cal_path, "\n".join(lines) + "\n")
         if w_err:
             return {"ok": False, "error": w_err, "code": 500}
-        return {"ok": True, "rel": target_rel, "line": ln, "date": target_iso, "entry": entry}
+        res_ok = {"ok": True, "rel": target_rel, "line": ln, "date": target_iso, "entry": entry}
+        if auto_scheduled:
+            res_ok["auto_scheduled"] = True
+        return res_ok
 
     eff_prio = prio.lower() if str(prio or "").lower() in ("high", "med", "low") else "med"
     entry = f"- [ ] [{eff_prio}] {clean}"

@@ -620,6 +620,91 @@ def gcal_refresh_if_needed(
     return "", f"http_{status}"
 
 
+def _parse_issued_timestamp(raw: str) -> float | None:
+    """Parse `REFRESH_ISSUED_AT` stored as unix epoch seconds or ISO-8601 date/datetime."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        val = float(s)
+        if val > 0:
+            return val
+    except ValueError:
+        pass
+    dt_obj = parse_rfc3339(s)
+    if dt_obj is not None:
+        return dt_obj.timestamp()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s[:10]):
+        try:
+            d_obj = dt.date.fromisoformat(s[:10])
+            return dt.datetime(d_obj.year, d_obj.month, d_obj.day, tzinfo=dt.timezone.utc).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def check_oauth_expiry_warnings(
+    brain: str,
+    warn_after_days: int = 5,
+    max_days: int = 7,
+    now: float | dt.datetime | None = None,
+) -> list[str]:
+    """Proactively warn when Google OAuth refresh tokens approach or exceed the 7-day Testing-Mode TTL.
+
+    Inspects `GCAL_<ID>_REFRESH_ISSUED_AT` in `brain/_secrets/gcal.env` (fail-open `[]` when unconfigured).
+    Accounts with `GCAL_<ID>_OAUTH_APP_PUBLISHED=true` or global `GCAL_OAUTH_APP_PUBLISHED=true` are skipped.
+    """
+    env = load_gcal_env(brain)
+    if not env:
+        return []
+    global_pub = str(env.get("GCAL_OAUTH_APP_PUBLISHED") or "").strip().lower() in ("1", "true", "yes")
+    if isinstance(now, dt.datetime):
+        now_ts = now.timestamp()
+    elif now is not None:
+        now_ts = float(now)
+    else:
+        now_ts = time.time()
+
+    warn_d = max(1.0, float(warn_after_days))
+    max_d = max(warn_d, float(max_days))
+    warnings: list[str] = []
+    for acct in list_configured_accounts(brain):
+        aid = acct["id"]
+        acct_pub = str(env.get(_acct_key(aid, "OAUTH_APP_PUBLISHED")) or "").strip().lower() in ("1", "true", "yes")
+        if global_pub or acct_pub:
+            continue
+        email = str(acct.get("email") or "").strip()
+        email_sfx = f" / {email}" if email else ""
+        if acct.get("auth_error") == "refresh_expired":
+            warnings.append(
+                f"Google Calendar OAuth ({aid}{email_sfx}): Refresh-Token abgelaufen (`refresh_expired`) — "
+                f"neu verbinden: `atlas.py cal connect --account {aid}`"
+            )
+            continue
+        if not acct.get("has_refresh_token"):
+            continue
+        raw_issued = (env.get(_acct_key(aid, "REFRESH_ISSUED_AT")) or "").strip()
+        issued_ts = _parse_issued_timestamp(raw_issued)
+        if issued_ts is None:
+            continue
+        age_days = (now_ts - issued_ts) / 86400.0
+        if age_days >= max_d:
+            warnings.append(
+                f"Google Calendar OAuth ({aid}{email_sfx}): Refresh-Token seit {int(age_days)} Tagen aktiv "
+                f"(>= {int(max_d)}d Testing-Mode-Limit, vermutlich abgelaufen) — "
+                f"neu verbinden: `atlas.py cal connect --account {aid}`"
+            )
+        elif age_days >= warn_d:
+            rem_days = max(0.0, max_d - age_days)
+            rem_lbl = f"noch ~{max(1, int(round(rem_days)))}d" if rem_days >= 0.5 else "läuft heute ab"
+            warnings.append(
+                f"Google Calendar OAuth ({aid}{email_sfx}): Refresh-Token ist {int(age_days)} Tage alt "
+                f"(Testing-Mode-Limit {int(max_d)}d, {rem_lbl}) — "
+                f"bald erneuern: `atlas.py cal connect --account {aid}`"
+            )
+    return warnings
+
+
 # ---------------------------------------------------------------------------
 # 3. Provider-Agnostic Base Class & Google Calendar REST API v3 Client
 # ---------------------------------------------------------------------------

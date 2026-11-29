@@ -42,11 +42,11 @@ agent memories, scattered documents and code repositories included), and ends wi
 | **One entry point** | Open `C:\Atlas` (or `~/Atlas`) as your project in Claude Code or workspace in Antigravity. No switching folders. |
 | **Routing at any scale** | Project names, aliases, folders and paths are matched against a registry; tested with 300 projects and 20,000 pages. The always-loaded part does not grow with them. |
 | **Normal coding inside a project** | After routing, the agent reads the project page and the repository's own `CLAUDE.md`/`AGENTS.md`; project rules load only when that project is touched. |
-| **Findable & connected** | Every page has `summary:`, `tags:`, optional `related:` links, and `verified:` provenance. Search combines dual-tokenizer SQLite FTS5 (`unicode61` + `trigram` compound matching) with O(1) `raw_links` backlink healing and 1-hop knowledge-graph expansion (`atlas.py find`, `graph`, `context`, `link`). |
-| **Token budget** | Always loaded: a lean router (`< 4.3 KB`, ~1,000 tokens) and compact skill descriptions. Non-zero hook invocations exit in `< 25 ms` with 0 output. `atlas.py check --tokens` audits the exact budget. |
+| **Findable & connected** | Every page has `summary:`, `tags:`, optional `related:` links, and `verified:`/`superseded_by:` provenance. Search (`atlas.py find`) blends 4 Pure-Stdlib signals via Reciprocal Rank Fusion (RRF) + Temporal Recency Decay (`unicode61` BM25 + `trigram` + Graph-Centrality backlinks + recency) with O(1) `raw_links` backlink healing and 1-hop graph expansion (`graph`, `context`, `link`). |
+| **Token budget** | Always loaded: a lean router (`< 4.3 KB`, ~1,000 tokens) and compact skill descriptions. Non-zero hook invocations exit in `< 25 ms`, and the proactive `PreToolUse` safety guard runs in `< 20 ms` (before `atlas_lib` imports). `atlas.py check --tokens` audits the exact budget. |
 | **Learns like you would** | Clear rule for what is worth keeping, learning signals ("remember", "from now on", corrections) that are never ignored, `/atlas-learn` to review a chat. Better than Antigravity's `/learn`: facts too, one brain for both agents, and whatever `/learn` writes elsewhere is adopted. |
 | **Daily log** | Each `Atlas:` line lands in `journal/<year>/<date>.md`: "what did we do last Tuesday" has an answer, at no token cost. |
-| **Looks after itself** | Weekly maintenance: scripts fix the mechanics (links, tag synonyms, caches), the model only judges what is left. |
+| **Looks after itself** | Weekly maintenance: scripts fix the mechanics (links, tag synonyms, caches), run Sleep-Time Episodic→Semantic consolidation (`atlas.py consolidate`) and Bi-Temporal Fact Conflict scanning (`atlas.py conflicts --scan`), and the model only judges what is left. |
 | **Personal** | Briefing, questions (per briefing, evenings, weekly, off), reminders, maintenance cadence, tone: defaults you change in plain words. Safety rules stay fixed. |
 | **Knows you** | `self/` holds who you are. `/atlas-deep` is a deep friend-and-psychologist conversation across your whole brain (relationships, motives, blind spots, nuances) so Atlas's everyday advice fits who you really are. |
 | **Several devices** | The brain is pulled at the start of a chat and pushed at the end; project paths are device-independent; `atlas.py code-sync` brings your repos to a new machine. |
@@ -98,28 +98,29 @@ to file what was learned (always after a learning signal, otherwise throttled).
 | In chat | What it does |
 |---|---|
 | `/atlas-brief` | what is due, smart overdue task check-in & free-day suggestions, in 3–6 lines |
-| `/atlas-calendar` | chat-first native Markdown calendar (`brain/calendar/`), atomic to-do triage (`atlas.py todo`), optional multi-provider Google Calendar & Apple iCloud / CalDAV 3-way sync & FreeBusy (`atlas.py cal`) |
+| `/atlas-calendar` | chat-first native Markdown calendar (`brain/calendar/`), smart to-do scheduling & weekly review (`atlas.py todo`, `--to auto`, `todo review`, `rollover_next_free`), optional Google Calendar & Apple iCloud / CalDAV 3-way sync incl. opt-in `mode: vtodo` layers & FreeBusy (`atlas.py cal`) |
 | `/atlas-coach` | adaptive Simple-to-Pro Cycling, Running & Strength coach: Hybrid Multi-Horizon Capability Engine (`42d/90d/180d/365d/All-Time`, 3-pool daily detraining ODE, Submax-EF + intraday HR fusion, explicit `working_cp_w`), macro/14d plans, `.zwo`/`.fit` export, Strava / Hammerhead / Google Health / Garmin connectors |
-| `/atlas-mail` | multi-account IMAP mail client with batched `FETCH`, `STARTTLS`, header-fast search/audit, `mail ingest` bridge (`--backfill`), and safety-gated `move`, `trash`, `flags` & `labels` |
-| `/atlas-sort` | file the inbox (and the cloud inbox), or bring a messy folder into Atlas |
+| `/atlas-mail` | multi-account IMAP mail client with batched `FETCH`, `STARTTLS`, header-fast search/audit, compact thread digest (`mail digest`), 0-token `.ics` invite triage (`mail triage`), `mail ingest` bridge, and safety-gated `move`/`trash`/`flags`/`labels` (`--expect-uidvalidity`) |
+| `/atlas-sort` | file `brain/inbox/` (incl. WebDAV/HTTP Relay mobile captures via `atlas.py inbox pull` and cloud inbox), or bring a messy folder into Atlas |
 | `/atlas-learn` | review this chat: file facts, propose rules and skills |
 | `/atlas-interview` | structured fact-check, staleness (`verified:` / `valid_until:`), conflict & gap radar |
 | `/atlas-deep` | Pro-Ultra friend-and-psychologist mode for deep understanding |
-| `/atlas-maintain` | the weekly self-maintenance, on demand |
-| `/atlas-check` | health, links, 7-day `hook_errors.log`, and exact token budget (`atlas.py check --tokens`) |
+| `/atlas-maintain` | weekly self-maintenance on demand (`check --fix`, `consolidate` episodic→semantic dossier, `conflicts --scan`) |
+| `/atlas-check` | health, links, 7-day `hook_errors.log`, Day-5/6 OAuth expiry warnings, `conflicts --scan`, and exact token budget (`atlas.py check --tokens`) |
 | `/atlas-update` | agent changes, core updates, self-healing |
 | `/atlas-adopt-repo` | (developer module) bring a repository under Atlas |
 
-The engine: `python3 -I brain/_atlas/tools/atlas.py <init|wire|unwire|routes|projects|index|find|where|graph|context|link|conflicts|probe|trace|pulse|check|deadlines|calendar|cal|todo|coach|mail|ext|run|inventory|move|verify|undo|mark|adopt|code-sync|core-diff|core-apply|core-accept|state>` *(Windows: `python -I`)*.
+The engine (modular thin router `< 900` LOC with lazy `atlas_lib/` modules): `python3 -I brain/_atlas/tools/atlas.py <init|wire|unwire|routes|projects|index|find|where|graph|context|link|consolidate|conflicts|mcp-serve|inbox|probe|trace|pulse|check|deadlines|calendar|cal|todo|coach|mail|ext|run|inventory|move|verify|undo|mark|adopt|code-sync|core-diff|core-apply|core-accept|state>` *(Windows: `python -I`)*.
 
-## Extensions & Overlays (Update-Safe Customization)
+## Extensions, Bridges & Overlays (Update-Safe Customization)
 
 Everything personal lives in the **grown layer** (`brain/`) and is never overwritten by `/atlas-update` (Charter §2):
 
 - **Custom CLI commands (`brain/howto/scripts/<cmd>.py`):** Drop any Python, shell, or PowerShell script into `brain/howto/scripts/` (or `brain/skills/<name>/scripts/`) and run it directly via `atlas.py <cmd> ...` or `atlas.py run <cmd> ...` (with `ATLAS_ROOT`, `ATLAS_BRAIN`, `ATLAS_SECRETS`, and `ATLAS_CORE_TOOLS` injected automatically). Inspect all extensions with `atlas.py ext`.
 - **Custom skills (`brain/skills/<name>/SKILL.md`):** Add optional `triggers:` in YAML frontmatter for zero-token deterministic hook routing and include `scripts/` or `references/` subdirectories; `atlas.py wire` bundles them into both Claude Code and Antigravity.
 - **Core skill overlays (`brain/skills/atlas-<core>/SKILL.md`):** Extend built-in skills (`atlas-calendar`, `atlas-coach`, `atlas-mail`, …) with your personal accounts, layer topology, and rules without touching `brain/_atlas/`.
-- **Background jobs & diagnostics:** Run `atlas.py pulse --job warmup|coach-sync|cal-sync|mail-ingest|health-check --execute` from OS Cron / Task Scheduler / scheduled automations; debug hook routing with `atlas.py trace "<prompt>"` and check fast-path latency & Git/error status with `atlas.py probe --diagnose`.
+- **Opt-in Stdlib MCP Server & Mobile Capture Bridge:** Expose 5 scoped Atlas tools (`atlas_find`, `atlas_context`, `atlas_where`, `atlas_calendar`, `atlas_todo`) to clients without a hook system via `atlas.py mcp-serve` (pure-stdlib stdio JSON-RPC 2.0); pull mobile voice memos, photos, and PDFs from WebDAV or a stateless HTTP relay into `brain/inbox/` via `atlas.py inbox pull`.
+- **Proactive safety, background jobs & diagnostics:** `PreToolUse` (`< 20 ms`) enforces Charter §2 (`_atlas/`), Charter §4 (credential stores), and pre-write calendar bulk-delete protection before tool calls; run `atlas.py pulse --job warmup|coach-sync|cal-sync|mail-ingest|health-check --execute` from OS Cron / Task Scheduler; debug routing with `atlas.py trace "<prompt>"` and check all 4 hooks + latencies with `atlas.py probe --diagnose`.
 
 ## Updates and development
 
@@ -144,7 +145,10 @@ test suite (`python -I tests/run.py`) and a separate test Atlas (`python -I dev/
 
 ## Status
 
-Version 1.9.0. Built from a setup in daily professional use, generalised for every part of life. Chat-first by design
-(native Markdown calendar & to-do hub with optional Google Calendar + Apple iCloud / CalDAV DST/ETag sync; zero local
-HTML dashboards; Hybrid Multi-Horizon Coach Capability Engine; `< 25 ms` hook fast-path). The Antigravity and Claude
-Code wiring follows the official docs as of 2026-11-29; verified checks are listed in [`core/adapters.md`](core/adapters.md).
+Version 2.0.0. Built from a setup in daily professional use, generalised for every part of life. Pure Python stdlib,
+Chat-first by design (modular `< 900`-line CLI router; 4-signal RRF + Temporal Decay search; `< 20 ms` proactive
+`PreToolUse` safety hook & `< 25 ms` prompt fast-path; Sleep-Time Consolidation & Bi-Temporal Fact Conflict Scanner;
+opt-in stdio MCP Server & WebDAV/HTTP Relay Mobile Capture Bridge; native Markdown calendar & smart to-do hub with
+Google Calendar + Apple iCloud / CalDAV `VEVENT`/`VTODO` sync; zero local HTML dashboards; Hybrid Multi-Horizon Coach
+Capability Engine). The Antigravity and Claude Code wiring follows the official docs as of 2026-11-29; verified checks
+are listed in [`core/adapters.md`](core/adapters.md).

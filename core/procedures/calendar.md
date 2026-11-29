@@ -55,20 +55,30 @@ python -I <ROOT>/brain/_atlas/tools/atlas.py todo move "Tax return" --to +3d
 # Park an overdue/stale dated `[todo]` back into the undated `## Open To-Dos` backlog (clears calendar clutter; refuses hard `[deadline]`s):
 python -I <ROOT>/brain/_atlas/tools/atlas.py todo unschedule 1
 
-# Add a new dated `[todo]`, `[event]`, `[deadline]`, `[blocked]`, or `[goal]` (with optional `--time` & `--cal <layer>`) or undated Open To-Do:
+# Add a new dated `[todo]`, `[event]`, `[deadline]`, `[blocked]`, or `[goal]` (with `--to auto`, optional `--time` & `--cal <layer>`) or undated Open To-Do:
 python -I <ROOT>/brain/_atlas/tools/atlas.py todo add "Call dentist" --to tomorrow
+python -I <ROOT>/brain/_atlas/tools/atlas.py todo add "Call dentist" --to auto            # picks best free non-blocked day (default when require_todo_date: true)
 python -I <ROOT>/brain/_atlas/tools/atlas.py todo add "Dentist appointment" --to 2026-11-25 --time 10:15 --kind event
 python -I <ROOT>/brain/_atlas/tools/atlas.py todo add "Client sync" --to 2026-12-03 --time 10:00-11:00 --kind event --cal work
 python -I <ROOT>/brain/_atlas/tools/atlas.py todo add "Review backup disk" --prio high
+
+# Zero-token weekly task review (done vs. open, procrastination age via (orig YYYY-MM-DD), open conflicts):
+python -I <ROOT>/brain/_atlas/tools/atlas.py todo review [--days 7]
 ```
 
-### Overdue Task Policy (`overdue_todo_policy` in `brain/settings.md`)
+### Overdue Task Policy (`overdue_todo_policy` & `require_todo_date` in `brain/settings.md`)
 - **`brief_propose` (default):** Never silently shift dates. Surface age (`+Nd`) + suggested free days in the daily
   briefing; for stale `[todo]` items (`≥ 7d`), proactively offer `done` / `move` / `unschedule` (backlog) / `skip`.
   Hard `[deadline]` entries are never auto-moved.
-- **`manual`:** Show overdue items in the briefing without proactive reschedule suggestions.
+- **`rollover_next_free` (opt-in smart rollover):** Automatically rolls open overdue `[todo]` entries (never `[deadline]`)
+  onto the next free day from `suggest_free_days()` — skipping `[blocked]` days, respecting the daily task cap and
+  `freebusy: false` layers, and appending `(orig YYYY-MM-DD)` so real procrastination age stays visible.
 - **`rollover_today` (opt-in):** Automatically rolls open overdue `[todo]` entries (never `[deadline]`) onto today on
   the first chat of the day, appending `(orig YYYY-MM-DD)` so the real age stays transparent.
+- **`manual` / `prompt` / `off`:** Show overdue items in the briefing without automatic rolling (`off` suppresses extra
+  overdue prompts).
+- **`require_todo_date: true` (opt-in, default `false`):** Automatically runs `pick_auto_todo_date()` (same logic as
+  `todo add --to auto`) whenever a new `[todo]` is added without an explicit date so tasks never pile up undated.
 
 For multi-line manual edits in `brain/calendar/README.md`:
 - **Dated items** go under `## Timeline`:
@@ -148,10 +158,12 @@ python -I <ROOT>/brain/_atlas/tools/atlas.py cal sync --execute
   - `atlas.py cal show "<query_or_uid>"` — full remote details (location, video/Meet link, attendees, RSVP, description).
   - `atlas.py cal freebusy --days 7 [--start-hour 8 --end-hour 20 --min-min 30]` — consolidated free slots across ALL FreeBusy-enabled accounts and layers (Google + Apple/CalDAV; set `freebusy: false` on a layer in `sync.yaml` to exclude informational/birthday/waste calendars).
 - **Own events without external attendees:**
-  - Edit `brain/calendar/<layer>.md` or run `atlas.py todo add "<text>" --to <date> --time <HH:MM> --kind event [--cal <layer>]` (or `atlas.py cal create --title "..." --date ... [--end-date ...] --rrule "FREQ=WEEKLY;BYDAY=TH"` for multi-day or recurring series).
+  - Edit `brain/calendar/<layer>.md` or run `atlas.py todo add "<text>" --to <date|auto> --time <HH:MM> --kind event [--cal <layer>]` (or `atlas.py cal create --title "..." --date ... [--end-date ...] --rrule "FREQ=WEEKLY;BYDAY=TH"` for multi-day or recurring series).
   - The Stop hook automatically pushes changes to Google / Apple iCloud / CalDAV (0 LLM tokens); PreInvocation pulls incremental deltas (`syncToken` / `sync-collection` / `CTag` fast-path, incl. `VTIMEZONE`/DST, `EXDATE` reconciliation, and `If-Match` ETag concurrency) automatically. For scheduled background sync outside chat, use `atlas.py pulse --job cal-sync --execute`.
+  - **Proactive Google OAuth expiry warning (Day 5/6):** For Testing-Mode Google OAuth accounts whose `REFRESH_ISSUED_AT` in `brain/_secrets/gcal.env` reaches day 5/6 (of the 7-day cap), `atlas.py check` and Turn-1 briefings proactively warn so you can re-auth (or publish the app) before sync breaks.
+  - **Opt-in CalDAV `VTODO` task layers (`mode: vtodo`):** In `brain/calendar/sync.yaml`, set `mode: vtodo` on a CalDAV Reminders/Tasks layer (Apple Reminders, Nextcloud Tasks) to discover, read, and sync RFC 5545 `VTODO` components (`SUMMARY`, `DUE`, `STATUS:COMPLETED|NEEDS-ACTION`, `PRIORITY`, `UID`, `DTSTAMP`) cleanly as `[todo]` / `[x]` lines in `brain/calendar/<layer>.md`. Existing `VEVENT` layers (`bidirectional`, `read-only`) remain completely unchanged.
   - **Visual task clarity:** Open `[todo]` items sync with an empty unchecked box (`☐ <title>`); completed `[x]` tasks replace it with a single green checkmark (`✅ <title>`) plus muted grey (`colorId: 8` / Graphite on Google Calendar), and reopening `[ ]` restores the calendar's default color automatically. Run `atlas.py cal sync --reformat --execute` once after upgrading to refresh existing synced task titles/colors in place.
-  - Individual per-layer modes (`bidirectional` or `read-only` in `sync.yaml`) plus per-line overrides: add `#local` to keep a specific entry strictly in Atlas (never pushed; on external invites where you are not the organizer, `#local` decouples locally without sending a `declined` RSVP), or `#sync` to force-sync a local-only kind (e.g. a single `[birthday]`).
+  - Individual per-layer modes (`bidirectional`, `read-only`, or opt-in `vtodo` in `sync.yaml`) plus per-line overrides: add `#local` to keep a specific entry strictly in Atlas (never pushed; on external invites where you are not the organizer, `#local` decouples locally without sending a `declined` RSVP), or `#sync` to force-sync a local-only kind (e.g. a single `[birthday]`).
 - **External invites, Google Meet creation & RSVP (Strict Safety-Gate):**
   - **NEVER pass `--yes` without first showing the preview and getting explicit user confirmation** (external calendar servers send real invite/RSVP emails to third parties!).
   - Preview first:

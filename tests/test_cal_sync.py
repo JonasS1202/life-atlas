@@ -1439,6 +1439,37 @@ class CalSyncUnit(unittest.TestCase):
         cfg_after = cal_sync.load_sync_config(self.brain)
         self.assertTrue(any(ly["account"] == "work" for ly in cfg_after["layers"]))
 
+    def test_v200_proactive_oauth_expiry_warnings(self) -> None:
+        """v2.0.0: `check_oauth_expiry_warnings` warns proactively on day 5-6, flags >=7d expired, and respects opt-out."""
+        now_ts = 1_795_000_000.0
+        gcal_provider.save_gcal_env(self.brain, {
+            "GCAL_ACCOUNTS": "fresh,day5,expired7,revoked,published,noissued",
+            "GCAL_FRESH_REFRESH_TOKEN": "rt_1",
+            "GCAL_FRESH_REFRESH_ISSUED_AT": str(int(now_ts - 2 * 86400)),
+            "GCAL_FRESH_EMAIL": "fresh@example.com",
+            "GCAL_DAY5_REFRESH_TOKEN": "rt_2",
+            "GCAL_DAY5_REFRESH_ISSUED_AT": str(int(now_ts - 5.4 * 86400)),
+            "GCAL_DAY5_EMAIL": "day5@example.com",
+            "GCAL_EXPIRED7_REFRESH_TOKEN": "rt_3",
+            "GCAL_EXPIRED7_REFRESH_ISSUED_AT": str(int(now_ts - 8.2 * 86400)),
+            "GCAL_REVOKED_REFRESH_TOKEN": "rt_4",
+            "GCAL_REVOKED_AUTH_ERROR": "refresh_expired",
+            "GCAL_PUBLISHED_REFRESH_TOKEN": "rt_5",
+            "GCAL_PUBLISHED_REFRESH_ISSUED_AT": str(int(now_ts - 20 * 86400)),
+            "GCAL_PUBLISHED_OAUTH_APP_PUBLISHED": "true",
+            "GCAL_NOISSUED_REFRESH_TOKEN": "rt_6",
+        })
+        warns = gcal_provider.check_oauth_expiry_warnings(self.brain, warn_after_days=5, max_days=7, now=now_ts)
+        self.assertEqual(len(warns), 3, warns)
+        joined = "\n".join(warns)
+        self.assertNotIn("(fresh", joined)
+        self.assertNotIn("fresh@example.com", joined)
+        self.assertNotIn("(published", joined)
+        self.assertNotIn("(noissued", joined)
+        self.assertTrue(any("day5" in w and "5 Tage alt" in w for w in warns), warns)
+        self.assertTrue(any("expired7" in w and "vermutlich abgelaufen" in w for w in warns), warns)
+        self.assertTrue(any("revoked" in w and "refresh_expired" in w for w in warns), warns)
+
 
 if __name__ == "__main__":
     unittest.main()

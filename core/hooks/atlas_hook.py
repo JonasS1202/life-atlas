@@ -3,20 +3,23 @@
 Registered by `atlas.py wire` (project scope: <ROOT>/.claude/settings.json, <ROOT>/.agents/hooks.json):
   python -I <ROOT>/brain/_atlas/hooks/atlas_hook.py <agent> <event>
     agent: claude | antigravity
-    event: session  (Claude SessionStart,      Antigravity SessionStart warm-up)
-           prompt   (Claude UserPromptSubmit,  Antigravity PreInvocation, first invocation of a turn only)
-           stop     (Claude Stop,              Antigravity Stop)
+    event: session       (Claude SessionStart,      Antigravity SessionStart warm-up)
+           prompt        (Claude UserPromptSubmit,  Antigravity PreInvocation, first invocation of a turn only)
+           pre_tool_use  (Claude PreToolUse,        Antigravity PreToolUse — Charter §2/§4 & Calendar pre-write guard)
+           stop          (Claude Stop,              Antigravity Stop)
 
-session: heartbeat `Atlas · ok`; pull the brain from its remote; once a day (settings) a briefing with actionable task
-         check-in (done / reschedule / tackle now), upcoming calendar items, inbox, due maintenance/update checks,
-         things Antigravity's /learn wrote outside Atlas, one question; in other chats only what is overdue or due today.
-         In Antigravity, `SessionStart` warms up git/index/calendar server and `PreInvocation` (`invocationNum == 0`,
-         first turn of each conversation/day) injects `session_text` via `systemMessage` so briefings are never lost.
-prompt:  ROUTING first (project named by name, alias, folder, path, or the chat's folder; once per chat), learning
-         signals ("remember", "from now on", corrections), then knowledge hints with their one-line summary.
-         Prints nothing when nothing matches.
-stop:    daily log line from the `Atlas:` line; auto-commit and push the brain; remind the agent to file what it
-         learned (always after a learning signal, otherwise throttled; settings `reminder`).
+session:      heartbeat `Atlas · ok`; pull the brain from its remote; once a day (settings) a briefing with actionable task
+              check-in (done / reschedule / tackle now), upcoming calendar items, inbox, due maintenance/update checks,
+              things Antigravity's /learn wrote outside Atlas, one question; in other chats only what is overdue or due today.
+              In Antigravity, `SessionStart` warms up git/index/calendar server and `PreInvocation` (`invocationNum == 0`,
+              first turn of each conversation/day) injects `session_text` via `systemMessage` so briefings are never lost.
+prompt:       ROUTING first (project named by name, alias, folder, path, or the chat's folder; once per chat), learning
+              signals ("remember", "from now on", corrections), then knowledge hints with their one-line summary.
+              Prints nothing when nothing matches.
+pre_tool_use: ultra-fast (<25 ms, zero atlas_lib imports) Charter §2 (`brain/_atlas/` write block), Charter §4
+              (`brain/_secrets/` & OS/browser credential store block), and `brain/calendar/*.md` mass-deletion guard.
+stop:         daily log line from the `Atlas:` line; auto-commit and push the brain; remind the agent to file what it
+              learned (always after a learning signal, otherwise throttled; settings `reminder`).
 
 Behaviour switches live in brain/settings.md (frontmatter). Any error ends with exit code 0 and no output.
 """
@@ -28,9 +31,337 @@ sys.dont_write_bytecode = True
 _PRE_PARSED_DATA = None
 _PRE_RAW_STDIN = None
 _AUTOMATED_BYTES = (b"<task-notification>", b"[SYSTEM NOTIFICATION", b"Subagent hand-back", b"<side-sessions-event>")
+_FAST_BRAIN = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
-# Ultra-fast early exit (< 25 ms) BEFORE json/re/stdlib & `atlas_lib` imports on non-first Antigravity
-# invocations (`invocationNum != 0`) and automated notifications (never skips under `ATLAS_PROBE=1`).
+
+def _ptu_is_under(path_norm, root_norm):
+    return path_norm == root_norm or path_norm.startswith(root_norm + os.sep)
+
+
+def _ptu_count_cal_boxes(text):
+    open_n = 0
+    closed_n = 0
+    for ln in (text or "").splitlines():
+        s = ln.lstrip()
+        if s.startswith("- [ ] "):
+            if "[workout]" not in s.lower():
+                open_n += 1
+        elif s.startswith(("- [x] ", "- [X] ", "- [-] ")):
+            closed_n += 1
+    return open_n, closed_n
+
+
+def _ptu_split_shell_subs(cmd_low):
+    parts = []
+    cur = []
+    i = 0
+    n = len(cmd_low)
+    while i < n:
+        ch = cmd_low[i]
+        if ch in (";", "\n"):
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+        elif ch in ("&", "|") and i + 1 < n and cmd_low[i + 1] == ch:
+            parts.append("".join(cur))
+            cur = []
+            i += 2
+        elif ch == "|":
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+        else:
+            cur.append(ch)
+            i += 1
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
+def _ptu_has_seg(text, seg):
+    for tok in text.replace('"', " ").replace("'", " ").replace("=", " ").split():
+        t = tok.strip("()[]{}<>.,;:")
+        if t == seg or t.startswith(seg + "/") or ("/" + seg + "/") in t or t.endswith("/" + seg):
+            return True
+    return False
+
+
+def _ptu_check_shell(cmd_str):
+    cmd_low = (cmd_str or "").replace("\\", "/").lower()
+    if not cmd_low.strip():
+        return None
+    _cred_markers = ("/.ssh", "~/.ssh", "/.aws", "~/.aws", "/.gnupg", "~/.gnupg",
+                     "/.password-store", "~/.password-store", "/.netrc", "~/.netrc",
+                     "login data", "logins.json", "key4.db", "key3.db")
+    for sub in _ptu_split_shell_subs(cmd_low):
+        s = sub.strip()
+        if not s:
+            continue
+        toks = s.split()
+        idx = 0
+        while idx < len(toks) and "=" in toks[idx] and not toks[idx].startswith(("-", "/")):
+            idx += 1
+        if idx < len(toks) and toks[idx] in ("sudo", "env", "command"):
+            idx += 1
+        if idx >= len(toks):
+            continue
+        prog = toks[idx].rsplit("/", 1)[-1]
+        args = toks[idx + 1:]
+        # Charter §4: credential stores & brain/_secrets/
+        if any(m in s for m in _cred_markers) or _ptu_has_seg(s, "_secrets"):
+            _git_sub = ""
+            if prog == "git":
+                _gi = 0
+                while _gi < len(args):
+                    if args[_gi] in ("-c", "--git-dir", "--work-tree") and _gi + 1 < len(args):
+                        _gi += 2
+                    elif args[_gi].startswith("-"):
+                        _gi += 1
+                    else:
+                        _git_sub = args[_gi]
+                        break
+            if _git_sub not in ("ls-files", "check-ignore", "status"):
+                return ("Charter §4 Guard: Direct shell access to brain/_secrets/ or OS/browser credential "
+                        "stores is blocked. Use sanctioned Atlas CLI commands instead.")
+        # Charter §2: shell writes/deletions inside brain/_atlas/ (read & atlas.py CLI remain allowed)
+        if _ptu_has_seg(s, "_atlas"):
+            if ">" in s:
+                for redir in s.split(">")[1:]:
+                    rt = redir.lstrip("> ").strip()
+                    if rt and not rt.startswith(("&1", "&2", "/dev/null")) and _ptu_has_seg(rt.split()[0], "_atlas"):
+                        return ("Charter §2 Guard: Direct shell write to brain/_atlas/ is blocked. "
+                                "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            if prog in ("rm", "rmdir", "mv", "touch", "truncate", "dd", "tee", "chmod", "chown", "install", "patch"):
+                if any(_ptu_has_seg(a, "_atlas") for a in args):
+                    return ("Charter §2 Guard: Direct modification of brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            if prog in ("cp", "ln") and len(args) >= 2 and _ptu_has_seg(args[-1], "_atlas"):
+                return ("Charter §2 Guard: Copying/linking into brain/_atlas/ is blocked. "
+                        "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            if prog in ("sed", "perl") and any(a == "-i" or a.startswith("-i") for a in args):
+                return ("Charter §2 Guard: In-place edit of brain/_atlas/ is blocked. "
+                        "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            if prog in ("python", "python3", "py", "node", "bash", "sh") and ("-c" in args or "-e" in args):
+                if any(w in s for w in ("open(", "write_text", "write_bytes", "unlink", "rmtree", "shutil.", "os.remove", "fs.write")):
+                    return ("Charter §2 Guard: Inline script write to brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+    return None
+
+
+def check_pre_tool_use(agent, data, brain_dir=None):
+    """Evaluate PreToolUse payload against Charter §2, Charter §4, and Calendar mass-deletion guards.
+
+    Returns `None` to allow, or a short denial reason string to block. Uses only `os`/`sys`/`json`.
+    """
+    bdir = brain_dir or _FAST_BRAIN
+    if not isinstance(data, dict):
+        return None
+    if agent == "antigravity":
+        tc = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+        tool_name = str(tc.get("name") or "").strip()
+        tool_args = tc.get("args")
+        if isinstance(tool_args, str):
+            try:
+                import json as _j_arg
+                tool_args = _j_arg.loads(tool_args)
+            except Exception:
+                tool_args = {}
+        if not isinstance(tool_args, dict):
+            tool_args = {}
+        wpaths = data.get("workspacePaths") or []
+        cwd = str(wpaths[0]) if (isinstance(wpaths, list) and wpaths) else os.getcwd()
+    else:
+        tool_name = str(data.get("tool_name") or "").strip()
+        tool_args = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+        cwd = str(data.get("cwd") or "") or os.getcwd()
+
+    tl = tool_name.lower()
+    is_write = tl in ("write", "write_file", "write_to_file")
+    is_edit = tl in ("edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content")
+    is_read = tl in ("read", "read_file", "view_file")
+    is_shell = tl in ("bash", "run_command", "run_shell_command")
+
+    if is_shell:
+        return _ptu_check_shell(str(tool_args.get("command") or tool_args.get("CommandLine") or ""))
+    if not (is_write or is_edit or is_read):
+        return None
+
+    raw_p = (tool_args.get("file_path") or tool_args.get("path") or tool_args.get("Path")
+             or tool_args.get("TargetFile") or tool_args.get("AbsolutePath") or "")
+    if not isinstance(raw_p, str) or not raw_p.strip():
+        return None
+    exp_p = os.path.expanduser(raw_p.strip())
+    abs_p = exp_p if os.path.isabs(exp_p) else os.path.join(cwd, exp_p)
+    cands = (
+        os.path.normcase(os.path.normpath(abs_p)),
+        os.path.normcase(os.path.realpath(abs_p)),
+    )
+    brain_real = os.path.normcase(os.path.realpath(bdir))
+    brain_norm = os.path.normcase(os.path.normpath(bdir))
+    atlas_roots = (os.path.join(brain_real, "_atlas"), os.path.join(brain_norm, "_atlas"))
+    secret_roots = (os.path.join(brain_real, "_secrets"), os.path.join(brain_norm, "_secrets"))
+    cal_roots = (os.path.join(brain_real, "calendar"), os.path.join(brain_norm, "calendar"))
+    home_real = os.path.normcase(os.path.realpath(os.path.expanduser("~")))
+    cred_roots = tuple(os.path.join(home_real, d) for d in (".ssh", ".aws", ".gnupg", ".password-store", ".netrc"))
+    browser_dbs = ("login data", "logins.json", "key4.db", "key3.db")
+
+    for cand in cands:
+        if any(_ptu_is_under(cand, sr) for sr in secret_roots):
+            return ("Charter §4 Guard: Direct access to brain/_secrets/ is blocked. "
+                    "Use sanctioned Atlas CLI commands (e.g. `atlas.py mail|cal|coach`) instead.")
+        if any(_ptu_is_under(cand, cr) for cr in cred_roots) or os.path.basename(cand).lower() in browser_dbs:
+            return "Charter §4 Guard: Direct access to OS/browser credential stores is blocked."
+        if (is_write or is_edit) and any(_ptu_is_under(cand, ar) for ar in atlas_roots):
+            return ("Charter §2 Guard: Direct modification of brain/_atlas/ is blocked. "
+                    "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+
+    if is_write and cands[0].endswith(".md") and any(_ptu_is_under(c, cr) for c in cands for cr in cal_roots):
+        if os.path.isfile(abs_p):
+            try:
+                if os.path.getsize(abs_p) <= 524288:
+                    with open(abs_p, encoding="utf-8", errors="replace") as fh:
+                        old_txt = fh.read()
+                    if "cal_mode: read-only" not in old_txt[:1500].lower():
+                        new_txt = str(tool_args.get("content") or tool_args.get("Content")
+                                      or tool_args.get("CodeContent") or "")
+                        old_open, old_closed = _ptu_count_cal_boxes(old_txt)
+                        new_open, new_closed = _ptu_count_cal_boxes(new_txt)
+                        unaccounted_drop = (old_open - new_open) - max(0, new_closed - old_closed)
+                        if old_open >= 2 and unaccounted_drop >= 2:
+                            return (f"Calendar Guard: Overwriting {os.path.basename(abs_p)} would delete "
+                                    f"{unaccounted_drop} open task(s) without marking them [x]/[-]. "
+                                    "Mark tasks [x]/[-] or use `atlas.py todo done|skip|move|unschedule`.")
+            except OSError:
+                pass
+    return None
+
+
+def _fast_json_loads(s):
+    """Zero-import JSON decoder using C `_json.scanstring` (saves ~4.6 ms on PreToolUse)."""
+    try:
+        import _json as _cj
+    except ImportError:
+        import json as _j
+        return _j.loads(s)
+    scanstr, n, ws = _cj.scanstring, len(s), " \t\r\n"
+
+    def skip(i):
+        while i < n and s[i] in ws:
+            i += 1
+        return i
+
+    def parse(i):
+        i = skip(i)
+        if i >= n:
+            raise ValueError("Unexpected end of JSON")
+        ch = s[i]
+        if ch == '"':
+            return scanstr(s, i + 1, True)
+        if ch == "{":
+            obj, i = {}, skip(i + 1)
+            if i < n and s[i] == "}":
+                return obj, i + 1
+            while True:
+                i = skip(i)
+                if i >= n or s[i] != '"':
+                    raise ValueError("Expected object key")
+                k, i = scanstr(s, i + 1, True)
+                i = skip(i)
+                if i >= n or s[i] != ":":
+                    raise ValueError("Expected ':'")
+                v, i = parse(i + 1)
+                obj[k] = v
+                i = skip(i)
+                if i < n and s[i] == ",":
+                    i += 1
+                    continue
+                if i < n and s[i] == "}":
+                    return obj, i + 1
+                raise ValueError("Expected ',' or '}'")
+        if ch == "[":
+            arr, i = [], skip(i + 1)
+            if i < n and s[i] == "]":
+                return arr, i + 1
+            while True:
+                v, i = parse(i)
+                arr.append(v)
+                i = skip(i)
+                if i < n and s[i] == ",":
+                    i += 1
+                    continue
+                if i < n and s[i] == "]":
+                    return arr, i + 1
+                raise ValueError("Expected ',' or ']'")
+        if ch == "t" and s.startswith("true", i):
+            return True, i + 4
+        if ch == "f" and s.startswith("false", i):
+            return False, i + 5
+        if ch == "n" and s.startswith("null", i):
+            return None, i + 4
+        if ch == "-" or ("0" <= ch <= "9"):
+            j = i + (1 if ch == "-" else 0)
+            while j < n and s[j] in "0123456789.eE+-":
+                j += 1
+            tok = s[i:j]
+            return (float(tok) if ("." in tok or "e" in tok or "E" in tok) else int(tok)), j
+        raise ValueError(f"Invalid JSON at {i}")
+
+    val, end = parse(0)
+    if skip(end) != n:
+        raise ValueError("Trailing data in JSON")
+    return val
+
+
+def _emit_pre_tool_use(agent, reason):
+    if not reason:
+        sys.stdout.write('{"decision": "allow"}' if agent == "antigravity" else "{}")
+        return
+    try:
+        import _json as _cj
+        q = _cj.encode_basestring(str(reason))
+    except ImportError:
+        import json as _j
+        q = _j.dumps(str(reason))
+    if agent == "antigravity":
+        sys.stdout.write('{"decision": "deny", "reason": ' + q + "}")
+    else:
+        sys.stdout.write(
+            '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", '
+            '"permissionDecisionReason": ' + q + "}}"
+        )
+
+
+def _run_pre_tool_use_cli(agent):
+    probe_mode = bool(os.environ.get("ATLAS_PROBE"))
+    try:
+        if sys.stdin.isatty():
+            raw = ""
+        else:
+            buf = getattr(sys.stdin, "buffer", None)
+            raw = buf.read().decode("utf-8", errors="replace") if buf is not None else sys.stdin.read()
+        data = _fast_json_loads(raw or "{}")
+        if not isinstance(data, dict):
+            raise ValueError("PreToolUse payload must be a JSON object")
+        reason = check_pre_tool_use(agent, data, _FAST_BRAIN)
+        _emit_pre_tool_use(agent, reason)
+        return 0
+    except Exception as exc:
+        if probe_mode:
+            sys.stderr.write(f"pre_tool_use error: {exc}\n")
+            return 1
+        try:
+            _emit_pre_tool_use(agent, None)
+        except Exception:
+            pass
+        return 0
+
+
+# Ultra-fast early exit (< 25 ms) BEFORE heavy stdlib & `atlas_lib` imports on `pre_tool_use` and
+# non-first Antigravity `PreInvocation` calls (`invocationNum != 0`).
+if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[2] == "pre_tool_use":
+    if sys.argv[1] in ("claude", "antigravity"):
+        sys.exit(_run_pre_tool_use_cli(sys.argv[1]))
+
 if __name__ == "__main__" and not os.environ.get("ATLAS_PROBE") and len(sys.argv) >= 3 and sys.argv[2] == "prompt":
     _ag_fast = sys.argv[1]
     if _ag_fast in ("claude", "antigravity"):
@@ -116,7 +447,8 @@ NAG_MINUTES = 15
 LEARN_SUGGEST_TURNS = 20
 MAINT_CHANGES = 50
 DEFAULTS = {"briefing": "daily", "questions": "per-briefing", "maintenance_days": "7", "reminder": "signals",
-            "deadline_days": "30", "overdue_todo_policy": "brief_propose", "daily_log": "on",
+            "deadline_days": "30", "overdue_todo_policy": "brief_propose", "require_todo_date": "false",
+            "briefing_user_markdown": "false", "daily_log": "on",
             "inbox_cloud": "", "calendar_ics": "", "evening_hour": "18"}
 MARKER = re.compile(r"(?mi)^[\s>*_`-]*atlas[\s*_`]*:")
 MARKER_LINE = re.compile(r"(?mi)^[\s>*_`-]*atlas[\s*_`]*:[\s*_`]*(.+?)\s*$")
@@ -333,54 +665,7 @@ def _log_hook_error(where, exc):
 
 def _parse_hook_error_groups(max_age_days=1.0, newer_than="", log_path=None):
     """Aggregate hook error log entries within `max_age_days` (and > `newer_than`) by `(where, exc_type)`."""
-    path = log_path or ERR_LOG
-    if not os.path.isfile(path):
-        return []
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            lines = fh.read().splitlines()
-    except OSError:
-        return []
-    groups = {}
-    for line in lines:
-        m = re.match(r"^\[([^\]]+)\]\s+(.+)$", line)
-        if not m:
-            continue
-        iso, rest = m.group(1).strip(), m.group(2).strip()
-        age = _age_days(iso)
-        if age is None or age >= max_age_days:
-            continue
-        if newer_than and iso <= newer_than:
-            continue
-        m_det = re.match(r"^([^:\s]+):\s*([^:\s]+)(?::\s*(.*))?$", rest)
-        if m_det:
-            where, exc_type, msg = m_det.group(1).strip(), m_det.group(2).strip(), (m_det.group(3) or "").strip()
-        else:
-            where, exc_type, msg = "hook", "Error", rest
-        is_timeout = (
-            exc_type == "TimeoutExpired"
-            or "timeout" in exc_type.lower()
-            or "timed out" in msg.lower()
-        )
-        key = (where, exc_type)
-        g = groups.get(key)
-        if g is None:
-            groups[key] = {
-                "where": where,
-                "exc_type": exc_type,
-                "msg": msg,
-                "count": 1,
-                "latest_iso": iso,
-                "is_timeout": is_timeout,
-            }
-        else:
-            g["count"] += 1
-            if iso > g["latest_iso"]:
-                g["latest_iso"] = iso
-                if msg:
-                    g["msg"] = msg
-            g["is_timeout"] = g["is_timeout"] and is_timeout
-    return sorted(groups.values(), key=lambda g: (1 if g["is_timeout"] else 0, -g["count"], g["where"], g["exc_type"]))
+    return _mod("cli_core").hook_parse_error_groups(log_path or ERR_LOG, _age_days, max_age_days=max_age_days, newer_than=newer_than)
 
 
 def _err_log_mtime():
@@ -449,7 +734,7 @@ def _show(rel, cwd):
 
 def frontmatter(text):
     """Small YAML subset: `key: value`, `key: [a, b]` and `key:` followed by `- item` lines."""
-    return _mod("graph_engine").parse_frontmatter(text)
+    return _mod("frontmatter").parse_frontmatter(text)
 
 
 def _as_list(v):
@@ -499,15 +784,30 @@ def load_index(budget=None):
 
 # ---------------------------------------------------------------- output per agent
 
-def emit_context(agent, event, text, persistent=None):
+def emit_context(agent, event, text, persistent=None, user_markdown=None):
     if not text:
         return
     if agent == "claude":
         name = "SessionStart" if event == "session" else "UserPromptSubmit"
         out = {"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}}
     else:
-        out = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+        msg_obj = {"systemMessage": text}
+        if user_markdown:
+            msg_obj["metadata"] = {"user_markdown": user_markdown}
+        out = {"injectSteps": [{"systemMessage": msg_obj}]}
     sys.stdout.write(json.dumps(out))
+
+
+def _build_user_markdown_briefing(session_str):
+    """Compact user-facing Markdown card for opt-in Antigravity `briefing_user_markdown: true`."""
+    raw_lines = [ln.rstrip() for ln in (session_str or "").splitlines() if ln.strip()]
+    if not raw_lines:
+        return ""
+    body = [ln for ln in raw_lines if ln.strip() != "Atlas · ok"]
+    if not body:
+        return "**Atlas · ok**"
+    card = "**Atlas · Briefing**\n\n" + "\n".join(body)
+    return (card[:1197].rstrip() + "...") if len(card) > 1200 else card
 
 
 def emit_continue(agent, reason):
@@ -701,41 +1001,7 @@ def pull():
 
 def foreign_items(root, user_home=None):
     """Rules, skills and text that Antigravity's /learn (or anyone) put outside Atlas. Charter: one brain."""
-    out = []
-    skills = set()
-    for base in (os.path.join(BRAIN, "_atlas", "skills"), os.path.join(BRAIN, "skills")):
-        if os.path.isdir(base):
-            skills |= set(os.listdir(base))
-    places = [(os.path.join(root, ".agents", "rules"), "rule", False),
-              (os.path.join(root, ".agents", "skills"), "skill", False)]
-    files = [(os.path.join(root, "GEMINI.md"), False), (os.path.join(root, "AGENTS.md"), False)]
-    if user_home:
-        g = os.path.join(user_home, ".gemini")
-        places += [(os.path.join(g, "config", "rules"), "rule", True), (os.path.join(g, "config", "skills"), "skill", True)]
-        files += [(os.path.join(g, "AGENTS.md"), True), (os.path.join(g, "GEMINI.md"), True)]
-    for folder, kind, glob in places:
-        if not os.path.isdir(folder):
-            continue
-        for name in sorted(os.listdir(folder)):
-            if kind == "rule" and name.endswith(".md") and not name.startswith("atlas-"):
-                out.append({"kind": "rule", "path": os.path.join(folder, name), "global": glob})
-            elif kind == "skill" and os.path.isdir(os.path.join(folder, name)) and name not in skills:
-                out.append({"kind": "skill", "path": os.path.join(folder, name), "global": glob})
-    for path, glob in files:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
-            continue
-        a, b = "<!-- atlas:start -->", "<!-- atlas:end -->"
-        rest = (text[: text.index(a)] + text[text.index(b) + len(b):]) if a in text and b in text else text
-        if rest.strip():
-            out.append({"kind": "text", "path": path, "global": glob})
-    st = _state()
-    ignored = set(st.get("adopt_ignored", []))
-    snapshot = set(st.get("gemini_snapshot", []))
-    return [i for i in out if os.path.normcase(i["path"]) not in ignored
-            and not (i["global"] and os.path.normcase(i["path"]) in snapshot)]
+    return _mod("cli_core").hook_foreign_items(BRAIN, _state(), root, user_home)
 
 
 def _spawn_detached_coach_sync(root_dir):
@@ -852,14 +1118,19 @@ def session_text(cwd, session, skip_pull=False):
         set_briefing = today
         parts = []
         todo_policy = str(s.get("overdue_todo_policy", "brief_propose") or "brief_propose").strip().lower()
-        if todo_policy == "rollover_today" and not PROBE:
+        if todo_policy in ("rollover_today", "rollover_next_free") and not PROBE:
             try:
-                rr = _mod("cal_engine").rollover_overdue_todos_in_brain(BRAIN)
+                ce_m = _mod("cal_engine")
+                try:
+                    rr = ce_m.rollover_overdue_todos_in_brain(BRAIN, policy=todo_policy)
+                except TypeError:
+                    rr = ce_m.rollover_overdue_todos_in_brain(BRAIN)
                 if rr.get("moved"):
                     idx = load_index(budget=INDEX_BUDGET_S)
                     due = deadlines(idx, days=horizon_days)
+                    target_lbl = today if todo_policy == "rollover_today" else "next free slot(s)"
                     parts.append(
-                        f"Overdue rollover (policy=rollover_today): moved {len(rr['moved'])} open [todo](s) to {today} "
+                        f"Overdue rollover (policy={todo_policy}): moved {len(rr['moved'])} open [todo](s) to {target_lbl} "
                         "(original dates kept as `(orig YYYY-MM-DD)`; hard [deadline]s untouched)."
                     )
                     try:
@@ -886,9 +1157,9 @@ def session_text(cwd, session, skip_pull=False):
             has_overdue_todo = any(t["kind"] == "todo" and t.get("overdue_days", 0) > 0 for t in top_tasks)
             has_stale = any(t.get("stale") for t in top_tasks)
             has_overdue_dead = any(t["kind"] == "deadline" and t.get("overdue_days", 0) > 0 for t in top_tasks)
-            if todo_policy == "manual":
+            if todo_policy in ("manual", "off"):
                 triage_hint = (
-                    f"once today — list numbered in the user's language (policy=manual; apply replies via "
+                    f"once today — list numbered in the user's language (policy={todo_policy}; apply replies via "
                     f"`{py} -I {tools_py} todo done|move|unschedule|skip ...`)"
                 )
             else:
@@ -935,18 +1206,25 @@ def session_text(cwd, session, skip_pull=False):
                 break
         if cal_upcoming:
             parts.append("Calendar & deadlines:\n" + "\n".join(cal_upcoming))
+        cs_bits = []
         try:
             cs_ui = _mod("cal_sync").get_sync_ui_summary(BRAIN)
             if cs_ui.get("enabled"):
-                cs_bits = []
                 if cs_ui.get("open_conflicts"):
                     cs_bits.append(f"{cs_ui['open_conflicts']} open conflict(s) (`atlas.py cal conflicts`)")
                 if cs_ui.get("auth_warnings"):
                     cs_bits.append(f"auth renew needed: {', '.join(cs_ui['auth_warnings'])} (`atlas.py cal auth`)")
-                if cs_bits:
-                    parts.append("Calendar sync notice: " + " | ".join(cs_bits))
         except Exception as exc:
             _log_hook_error("session.cal_sync_status", exc)
+        try:
+            oauth_warns = _mod("gcal_provider").check_oauth_expiry_warnings(BRAIN, warn_after_days=5, max_days=7)
+            for ow in oauth_warns or ():
+                if ow and ow not in cs_bits:
+                    cs_bits.append(ow)
+        except Exception as exc:
+            _log_hook_error("session.gcal_oauth_warn", exc)
+        if cs_bits:
+            parts.append("Calendar sync notice: " + " | ".join(cs_bits))
         try:
             if "coach" in st.get("modules", []) or os.path.isdir(os.path.join(BRAIN, "coach")):
                 c_state = load_coach_state()
@@ -983,11 +1261,13 @@ def session_text(cwd, session, skip_pull=False):
         inbox = os.path.join(BRAIN, "inbox")
         waiting = [f for f in os.listdir(inbox) if not f.startswith(".") and f.lower() != "readme.md"] \
             if os.path.isdir(inbox) else []
+        ics_waiting = [f for f in waiting if f.lower().endswith((".ics", ".ics.md"))]
         cloud = s.get("inbox_cloud", "").strip()
         cloud_waiting = [f for f in os.listdir(os.path.expanduser(cloud)) if not f.startswith(".")] \
             if cloud and os.path.isdir(os.path.expanduser(cloud)) else []
         if waiting or cloud_waiting:
-            parts.append(f"Inbox: {len(waiting)} item(s) in brain/inbox"
+            ics_note = f" ({len(ics_waiting)} calendar invite(s) -> `atlas.py mail triage`)" if ics_waiting else ""
+            parts.append(f"Inbox: {len(waiting)} item(s) in brain/inbox{ics_note}"
                          + (f", {len(cloud_waiting)} in the cloud inbox {cloud}" if cloud_waiting else "")
                          + ". Offer /atlas-sort.")
         mdue, mage, mchanged = maintenance_due(s)
@@ -1570,285 +1850,28 @@ def _auto_heal_dirty_brain_pages():
     return _mod("graph_engine").auto_heal_dirty_pages(BRAIN, dirty, tag_vocab_map=tag_vocab(), db_path=CACHE)
 
 
-READONLY_AG_TOOLS = {
-    "read_file", "view_file", "view_file_outline", "view_code_item", "grep_search", "find_by_name",
-    "list_dir", "list_resources", "read_resource", "read_url", "read_url_content", "search_web",
-    "ask_question", "list_plugin_accounts", "search_marketplace", "manage_task", "manage_subagents",
-    "update_focus", "update_steps", "read_board", "swarm_wait",
-}
-_BENIGN_REDIRECT_RX = re.compile(
-    r"(?i)(?:\b\d+>&\d+|\b[12]>\s*(?:/dev/null|\$null|NUL)\b)"
-)
-_MUTATING_SHELL_RX = re.compile(
-    r"(?i)(?:(?<!-)--(?:execute|fix)\b|\btodo\s+(?:done|move|unschedule|skip|reopen|add)\b|"
-    r"\bcal\s+(?:create|update|delete|rsvp|sync|push|auth|resolve|init)\b|"
-    r"\bcoach\s+(?:note|sync|zwo|auth-strava)\b|\bstate\s+--set\b|"
-    r"\bmail\s+(?:init|ingest|move|copy|trash|delete|flags|labels|mkdir)\b|"
-    r"\bgit(?:\.exe)?\s+(?:commit|push|add|tag|checkout|switch|merge|rebase|reset|stash|clean|rm|mv)\b|"
-    r"\bfind\b[^\n]*\s-(?:delete|exec|execdir|ok|okdir)\b|"
-    r"\b(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|tee|install|dd|truncate|"
-    r"del|erase|ren|copy|move|icacls|attrib|"
-    r"Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Clear-Content)\b|"
-    r"\bsed\s+-i\b|\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z0-9.]+\s+)*-c\b)"
-)
-_READONLY_CMD_HEAD_RX = re.compile(
-    r"(?i)^(?:ls|dir|cat|head|tail|more|grep|egrep|fgrep|rg|find|findstr|wc|stat|file|pwd|whoami|id|uname|date|echo|ps|"
-    r"which|where(?:\.exe)?|type|true|diff|sort|uniq|cut|tr|"
-    r"Get-ChildItem|Get-Content|Get-Item|Get-ItemProperty|Get-Location|Select-String|Test-Path|"
-    r"Where-Object|Select-Object|Measure-Object|Sort-Object|Format-Table|Format-List|Out-String|Write-Output|"
-    r"git(?:\.exe)?\s+(?:-C\s+(?:\"[^\"]+\"|'[^']+'|\S+)\s+)?(?:status|log|diff|show|branch|rev-parse|ls-remote|remote)|"
-    r"(?:[\"']?(?:[A-Za-z]:[\\/][^\"']+?|/[^\"'\s]+?)[\\/])?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?[\"']?"
-    r"(?:\s+-\d+(?:\.\d+)?)?(?:\s+-[IBu]+)*\s+(?:[\"'][^\"']*atlas(?:_mail)?\.py[\"']|\S*atlas(?:_mail)?\.py))(?=$|\s)"
-)
-
-
 def _split_shell_segments(cmd):
-    """Quote-aware splitter on unquoted `&&`, `||`, `;`, `|`.
+    return _mod("cli_core").hook_split_shell_segments(cmd)
 
-    Returns None (fail-closed -> treated as mutating) on any unquoted `>` / `&`,
-    process substitution (`<(` / `>(`), unterminated quote, or command substitution
-    (`$(` or backtick, both unquoted and inside double quotes).
-    """
-    segs, buf = [], []
-    quote = None
-    i, n = 0, len(cmd)
-    while i < n:
-        ch = cmd[i]
-        nxt = cmd[i + 1] if i + 1 < n else ""
-        if quote == "'":
-            if ch == "'":
-                quote = None
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            buf.append(ch)
-            buf.append(nxt)
-            i += 2
-            continue
-        if quote == '"':
-            if ch == "`" or (ch == "$" and nxt == "("):
-                return None
-            if ch == '"':
-                quote = None
-            buf.append(ch)
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "`" or (ch in ("$", "<", ">") and nxt == "(") or ch == ">":
-            return None
-        if (ch == "&" and nxt == "&") or (ch == "|" and nxt == "|"):
-            seg = "".join(buf).strip()
-            if seg:
-                segs.append(seg)
-            buf = []
-            i += 2
-            continue
-        if ch == "&":
-            return None
-        if ch in (";", "|"):
-            seg = "".join(buf).strip()
-            if seg:
-                segs.append(seg)
-            buf = []
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    if quote is not None:
-        return None
-    seg = "".join(buf).strip()
-    if seg:
-        segs.append(seg)
-    return segs
+
+def __getattr__(name):
+    if name == "READONLY_AG_TOOLS":
+        return _mod("cli_core").HOOK_READONLY_AG_TOOLS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _is_readonly_shell_cmd(cmd_raw):
-    cmd = _BENIGN_REDIRECT_RX.sub(" ", str(cmd_raw or "")).strip()
-    if not cmd:
-        return True
-    if _MUTATING_SHELL_RX.search(cmd):
-        return False
-    parts = _split_shell_segments(cmd)
-    if parts is None:
-        return False
-    if not parts:
-        return True
-    for seg in parts:
-        seg_clean = seg.strip()
-        if not seg_clean:
-            continue
-        if not _READONLY_CMD_HEAD_RX.match(seg_clean):
-            return False
-    return True
+    return _mod("cli_core").hook_is_readonly_shell_cmd(cmd_raw)
 
 
 def _parse_antigravity_turn(transcript_path):
-    """Parse Antigravity `transcript.jsonl` from the last `USER_INPUT` onward.
-
-    Returns `(assistant_content_only, did_mutating_work)` so model `thinking` and tool outputs
-    never leak into `daily_log`, and pure read-only lookups (`read_file`, `ls`, `atlas.py find`)
-    never trigger false `Stop hook blocked termination` nudges.
-    """
-    if not transcript_path or not os.path.isfile(transcript_path):
-        return "", False
-    try:
-        size = os.path.getsize(transcript_path)
-        offset = max(0, size - 600_000)
-        with open(transcript_path, "rb") as fh:
-            fh.seek(offset)
-            tail = fh.read().decode("utf-8", errors="replace")
-    except OSError:
-        return "", False
-
-    raw_lines = tail.splitlines()
-    if offset > 0 and raw_lines:
-        raw_lines = raw_lines[1:]
-
-    rows = []
-    for ln in raw_lines:
-        ln_s = ln.strip()
-        if not ln_s:
-            continue
-        try:
-            obj = json.loads(ln_s)
-            if isinstance(obj, dict):
-                rows.append(obj)
-        except ValueError:
-            continue
-
-    if not rows:
-        return "", bool(AG_WORK.search(tail[-60_000:]))
-
-    last_user_idx = -1
-    for i, r in enumerate(rows):
-        if r.get("type") == "USER_INPUT":
-            last_user_idx = i
-    turn_rows = rows[last_user_idx + 1:] if last_user_idx >= 0 else rows
-
-    contents = []
-    did_work = False
-    for r in turn_rows:
-        if r.get("type") != "PLANNER_RESPONSE":
-            continue
-        c = r.get("content")
-        if isinstance(c, str) and c.strip():
-            contents.append(c)
-        for tc in (r.get("tool_calls") or []):
-            if not isinstance(tc, dict):
-                continue
-            tname = str(tc.get("name") or "").strip()
-            tlow = tname.lower()
-            if not tlow or IGNORED_TOOLS.search(tlow) or tlow in READONLY_AG_TOOLS:
-                continue
-            if tlow == "run_command":
-                args_obj = tc.get("args") or {}
-                raw_cmd = args_obj.get("CommandLine", "") if isinstance(args_obj, dict) else ""
-                if isinstance(raw_cmd, str) and raw_cmd.startswith('"') and raw_cmd.endswith('"'):
-                    try:
-                        raw_cmd = json.loads(raw_cmd)
-                    except ValueError:
-                        pass
-                if _is_readonly_shell_cmd(raw_cmd):
-                    continue
-            did_work = True
-
-    return "\n\n".join(contents), did_work
+    return _mod("cli_core").hook_parse_antigravity_turn(transcript_path, AG_WORK, IGNORED_TOOLS)
 
 
 def _detect_deleted_open_calendar_tasks():
-    """Return open non-workout tasks present in `HEAD:calendar/*.md` that vanished completely from disk.
-
-    Covers `calendar/README.md` and all extra `calendar/*.md` layer files whose frontmatter
-    `cal_mode` is not `read-only`. Marking a task `[x]` or `[-]`, rescheduling its date/time,
-    promoting an undated task into `## Timeline`, or slightly rewording it are all recognized
-    as preserved (zero false positives).
-    """
-    if not os.path.isdir(os.path.join(BRAIN, ".git")):
-        return []
-    st_res = _git("status", "--porcelain", "--", "calendar")
-    if st_res.returncode != 0 or not (st_res.stdout or "").strip():
-        return []
-    dirty_rels = []
-    for raw_ln in st_res.stdout.splitlines():
-        if len(raw_ln) < 4:
-            continue
-        p_part = raw_ln[3:].strip()
-        if " -> " in p_part:
-            p_part = p_part.split(" -> ", 1)[1].strip()
-        p_part = p_part.strip('"')
-        if p_part.startswith("calendar/") and p_part.lower().endswith(".md") and p_part not in dirty_rels:
-            dirty_rels.append(p_part)
-    if not dirty_rels:
-        return []
-
-    deleted = []
-    for rel in dirty_rels:
-        head_res = _git("show", f"HEAD:{rel}")
-        if head_res.returncode != 0 or not head_res.stdout:
-            continue
-        head_fm = frontmatter(head_res.stdout)
-        if str(head_fm.get("cal_mode") or "").strip().lower() == "read-only":
-            continue
-        head_lines = head_res.stdout.splitlines()
-        cal_path = os.path.join(BRAIN, rel)
-        if os.path.isfile(cal_path):
-            try:
-                with open(cal_path, encoding="utf-8", errors="replace") as fh:
-                    cur_text = fh.read()
-            except OSError:
-                continue
-            cur_fm = frontmatter(cur_text)
-            if str(cur_fm.get("cal_mode") or "").strip().lower() == "read-only":
-                continue
-            cur_lines = cur_text.splitlines()
-        else:
-            cur_lines = []
-
-        cur_all = []
-        cur_sync_ids = set()
-        ce = _mod("cal_engine")
-        cs = _mod("cal_sync")
-        for _idx, _box, rest in ce.find_checkbox_lines(cur_lines):
-            clean_r, cur_uid = cs.strip_sync_comment(rest)
-            if cur_uid:
-                cur_sync_ids.add(cur_uid)
-            n = ce._norm_todo_compare(clean_r)
-            if n:
-                cur_all.append((n, _cal_tokens(n)))
-
-        for _idx, box, rest in ce.find_checkbox_lines(head_lines):
-            if box != " ":
-                continue
-            if "[workout" in rest.lower():
-                continue
-            head_clean, head_uid = cs.strip_sync_comment(rest)
-            if head_uid and head_uid in cur_sync_ids:
-                continue
-            old_norm = ce._norm_todo_compare(head_clean)
-            if len(old_norm) < 3:
-                continue
-            old_toks = _cal_tokens(old_norm)
-            found = False
-            for c_norm, c_toks in cur_all:
-                if old_norm == c_norm or old_norm in c_norm or c_norm in old_norm:
-                    found = True
-                    break
-                if old_toks and c_toks:
-                    ov = len(old_toks & c_toks)
-                    if ov >= 2 and ov / max(min(len(old_toks), len(c_toks)), 1) >= 0.6:
-                        found = True
-                        break
-            if not found:
-                label = head_clean.strip()[:120]
-                if rel != "calendar/README.md":
-                    label = f"{label} ({rel})"
-                deleted.append(label)
-    return deleted
+    return _mod("cli_core").hook_detect_deleted_open_calendar_tasks(
+        BRAIN, _git, frontmatter, _cal_tokens, _mod("cal_engine"), _mod("cal_sync"),
+    )
 
 
 def stop(agent, data):
@@ -1951,7 +1974,7 @@ def stop(agent, data):
 def main():
     agent = sys.argv[1] if len(sys.argv) > 1 else ""
     event = sys.argv[2] if len(sys.argv) > 2 else ""
-    if agent not in ("claude", "antigravity") or event not in ("session", "prompt", "stop"):
+    if agent not in ("claude", "antigravity") or event not in ("session", "prompt", "pre_tool_use", "stop"):
         return
     if _PRE_PARSED_DATA is not None:
         data = _PRE_PARSED_DATA
@@ -1964,6 +1987,9 @@ def main():
             buf = getattr(sys.stdin, "buffer", None)
             raw = buf.read().decode("utf-8", errors="replace") if buf is not None else sys.stdin.read()
         data = json.loads(raw or "{}")
+    if event == "pre_tool_use":
+        _emit_pre_tool_use(agent, check_pre_tool_use(agent, data, BRAIN))
+        return
     if agent == "antigravity":
         paths = data.get("workspacePaths") or []
         cwd, session = (paths[0] if paths else os.getcwd()), str(data.get("conversationId") or "")
@@ -1994,7 +2020,11 @@ def main():
                 # and never collides with a concurrent `SessionStart` on `.git/index.lock`.
                 s_out = session_text(cwd, session, skip_pull=True)
             p_out = prompt_text(prompt, cwd, session)
-            emit_context(agent, event, "\n".join(x for x in (s_out, p_out) if x), persistent=need_session)
+            um_brief = None
+            if need_session and s_out and str(settings().get("briefing_user_markdown", "false")).strip().lower() == "true":
+                um_brief = _build_user_markdown_briefing(s_out)
+            emit_context(agent, event, "\n".join(x for x in (s_out, p_out) if x),
+                         persistent=need_session, user_markdown=um_brief)
             return
         emit_context(agent, event, prompt_text(prompt, cwd, session))
     else:

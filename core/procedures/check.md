@@ -10,12 +10,17 @@
    - **structure & wiki graph**: broken links and `#section` anchors (outside code blocks), uncompiled or ambiguous
      `[[wikilinks]]`, pages not reachable from `INDEX.md`, horizontally isolated pages (`atlas.py link --scan`),
      missing local files in `sources:`, stale `verified:` dates (`> 365` days), identical pages;
-   - **safety**: credentials outside `_secrets/` (across all tracked text files), `_secrets/` tracked by Git, Git remote and last push;
-   - **wiring**: agents wired, hooks registered, hook interpreter present; update age; overdue deadlines.
+   - **safety & connector health**: credentials outside `_secrets/` (across all tracked text files), `_secrets/` tracked
+     by Git, Git remote and last push, plus proactive Day-5/6 Google Calendar OAuth refresh-token expiry warnings
+     (`REFRESH_ISSUED_AT` in `brain/_secrets/gcal.env`);
+   - **bi-temporal fact consistency**: run `atlas.py conflicts --scan` to surface diverging typed metrics (amounts,
+     Watt/CP, profiles/plans, notice periods) across 1-hop neighbors while ignoring pages already marked `superseded_by:`;
+   - **wiring**: agents wired, hooks registered (including `PreToolUse`), hook interpreter present; update age; overdue deadlines.
 2. For each agent the user uses, run `atlas.py probe --diagnose` (or `--agent claude` / `--agent antigravity`): verifies
-   all hooks (`session`, `prompt`, `stop` dry-run) with fail-fast runtime checks, measures `invocationNum=0` vs. `1`
-   fast-path latency, reports Git-sync status, `.base/` integrity, and summarizes `hook_errors.log`. To debug why a
-   specific prompt routed or matched leads, run `atlas.py trace "<prompt>"` (0-token read-only).
+   all hooks (`session`, `prompt`, `pre_tool_use`, `stop` dry-run) with fail-fast runtime checks, measures
+   `invocationNum=0` vs. `1` and `pre_tool_use` fast-path latency (`< 25 ms`), reports Git-sync status, `.base/`
+   integrity, and summarizes `hook_errors.log`. To debug why a specific prompt routed or matched leads, run
+   `atlas.py trace "<prompt>"` (0-token read-only).
 3. Fix what belongs to the grown layer right away (`atlas.py check --fix` compiles `[[wikilinks]]`, fixes moved-page
    links, and normalises tag synonyms): links; orphans (link them from their area or `INDEX.md`); duplicates (merge into
    one page and link); ambiguous project names (add distinct `aliases:`); a router personal part or `INDEX.md` that grew

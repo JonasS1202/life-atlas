@@ -890,6 +890,86 @@ class UiCalUnit(unittest.TestCase):
         self.assertEqual(sugg[0]["date"], "2026-11-18")
         self.assertEqual(sugg[0]["busy_count"], 0)
 
+    def test_v200_smart_scheduling_rollover_next_free_auto_date_and_weekly_review(self):
+        """v2.0.0: `rollover_next_free`, `pick_auto_todo_date`, `add_todo_in_brain(..., target_date='auto')`, and 0-token `build_todo_review`."""
+        base_mon = dt.date(2026, 11, 16)  # Monday
+        # sync.yaml marks `partner.md` as `freebusy: false` so its `[blocked]` day MUST NOT block Atlas slots
+        _write_file(
+            os.path.join(self.brain, "calendar", "sync.yaml"),
+            "enabled: true\nlayers:\n"
+            "  - id: personal\n    file: README.md\n    mode: bidirectional\n    freebusy: true\n"
+            "  - id: partner\n    file: partner.md\n    mode: read-only\n    freebusy: false\n",
+        )
+        _write_file(
+            os.path.join(self.brain, "calendar", "partner.md"),
+            "---\nsummary: Partner\ntags: [calendar]\ncal_mode: read-only\n---\n# Partner\n\n## Timeline\n"
+            "- [ ] 2026-11-18 [blocked] Partner Dienstreise\n",
+        )
+        _write_file(
+            os.path.join(self.brain, "calendar", "README.md"),
+            "---\nsummary: Cal\ntags: [calendar]\n---\n# Cal\n\n## Timeline\n"
+            "- [x] 2026-11-12 [todo] Erledigte Aufgabe 1\n"
+            "- [x] 2026-11-14 [todo] Erledigte Aufgabe 2\n"
+            "- [ ] 2026-11-05 [todo] Uralter Prokrastinator\n"
+            "- [ ] 2026-11-13 [todo] Aufgabe A\n"
+            "- [ ] 2026-11-14 [todo] Aufgabe B\n"
+            "- [ ] 2026-11-15 [deadline] Harte Vertragsfrist\n"
+            "- [ ] 2026-11-16..2026-11-17 [blocked] Konferenz Berlin\n"
+            "\n## Open To-Dos\n- [ ] [med] Undatiertes Backlog\n",
+        )
+
+        # 1. `policy="prompt"` and `policy="off"` are strict no-ops
+        self.assertEqual(cal_engine.rollover_overdue_todos_in_brain(self.brain, today=base_mon, policy="prompt")["moved"], [])
+        self.assertEqual(cal_engine.rollover_overdue_todos_in_brain(self.brain, today=base_mon, policy="off")["moved"], [])
+
+        # 2. `policy="rollover_next_free"` with daily_cap=2:
+        #    Nov 16..17 are [blocked] -> skipped!
+        #    Nov 18 has only partner.md (`freebusy: false`) -> FREE, takes 2 todos!
+        #    Nov 19 takes the 3rd overflow todo! `[deadline]` stays untouched!
+        r_nf = cal_engine.rollover_overdue_todos_in_brain(
+            self.brain, today=base_mon, policy="rollover_next_free", daily_cap=2
+        )
+        self.assertTrue(r_nf["ok"])
+        self.assertEqual(r_nf["policy"], "rollover_next_free")
+        self.assertEqual(len(r_nf["moved"]), 3)
+        moved_dates = [m["date"] for m in r_nf["moved"]]
+        self.assertNotIn("2026-11-16", moved_dates)
+        self.assertNotIn("2026-11-17", moved_dates)
+        self.assertEqual(moved_dates.count("2026-11-18"), 2)
+        self.assertEqual(moved_dates.count("2026-11-19"), 1)
+        with open(os.path.join(self.brain, "calendar", "README.md"), encoding="utf-8") as fh:
+            cal_txt = fh.read()
+        self.assertIn("- [ ] 2026-11-15 [deadline] Harte Vertragsfrist", cal_txt)
+        self.assertIn("(orig 2026-11-05)", cal_txt)
+
+        # 3. `pick_auto_todo_date` & `add_todo_in_brain(..., target_date="auto")`
+        #    Nov 16..17 blocked, Nov 18 has 2 todos, Nov 19 has 1 todo, Nov 20 is completely empty!
+        auto_med = cal_engine.pick_auto_todo_date(self.brain, today=base_mon, priority="med", daily_cap=2)
+        self.assertEqual(auto_med, "2026-11-20")
+        auto_high = cal_engine.pick_auto_todo_date(self.brain, today=base_mon, priority="high", daily_cap=2)
+        self.assertEqual(auto_high, "2026-11-19")  # Earliest non-blocked day under cap=2!
+
+        res_add = cal_engine.add_todo_in_brain(
+            self.brain, "Auto-geplante Steueraufgabe", target_date="auto", prio="med", today=base_mon
+        )
+        self.assertTrue(res_add["ok"])
+        self.assertTrue(res_add.get("auto_scheduled"))
+        self.assertNotIn(res_add["date"], ("2026-11-16", "2026-11-17"))
+
+        # 4. Add a blocked-day collision manually & verify `build_todo_review` + `format_todo_review_md`
+        cal_engine.add_todo_in_brain(self.brain, "Kollisions-Task", target_date="2026-11-16", today=base_mon)
+        rev = cal_engine.build_todo_review(self.brain, days=7, today=base_mon)
+        self.assertEqual(rev["done_count"], 2)
+        self.assertEqual(rev["overdue_count"], 1)  # Harte Vertragsfrist
+        self.assertEqual(rev["undated_count"], 1)
+        self.assertGreaterEqual(rev["stale_count"], 1)  # orig 2026-11-05 -> 11d old STALE!
+        self.assertEqual(rev["max_age_days"], 11)
+        self.assertEqual(rev["blocked_collisions_count"], 1)
+        md = cal_engine.format_todo_review_md(rev)
+        self.assertIn("Wochenrückblick Aufgaben", md)
+        self.assertIn("[STALE]", md)
+        self.assertIn("Kollision mit `[blocked]`-Tagen", md)
+
 
 if __name__ == "__main__":
     unittest.main()
