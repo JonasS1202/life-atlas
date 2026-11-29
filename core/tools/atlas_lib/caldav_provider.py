@@ -17,7 +17,9 @@ import datetime as dt
 import http.client
 import os
 import re
+import secrets
 import ssl
+import threading
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -29,6 +31,7 @@ try:
 except ImportError:  # pragma: no cover — Python 3.8 fallback
     ZoneInfo = None  # type: ignore[assignment]
 
+from . import cal_engine
 from . import gcal_provider
 
 DAV_NS = "DAV:"
@@ -169,41 +172,43 @@ def load_caldav_env(brain: str) -> dict[str, str]:
                 if not s or s.startswith("#") or "=" not in s:
                     continue
                 k, v = s.split("=", 1)
-                val = v.strip()
-                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-                    val = val[1:-1]
-                out[k.strip()] = val
+                out[k.strip()] = gcal_provider._unquote_env_value(v)
     except OSError:
         pass
     return out
 
 
 def save_caldav_env(brain: str, env_dict: dict[str, str]) -> str:
-    sec_dir = os.path.join(brain, "_secrets")
-    os.makedirs(sec_dir, exist_ok=True)
-    p = caldav_secret_path(brain)
-    lines = ["# Managed by Atlas Calendar Sync (CalDAV / Apple iCloud) — local only, never committed"]
-    for k in sorted(env_dict):
-        v = str(env_dict[k] or "").replace("\n", " ").strip()
-        if v:
-            lines.append(f"{k}={v}")
-    content = "\n".join(lines) + "\n"
-    tmp = f"{p}.{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, content.encode("utf-8"))
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, p)
-    try:
-        os.chmod(p, 0o600)
-    except OSError:
-        pass
-    return p
+    with cal_engine.brain_write_lock(brain):
+        sec_dir = os.path.join(brain, "_secrets")
+        os.makedirs(sec_dir, exist_ok=True)
+        p = caldav_secret_path(brain)
+        lines = ["# Managed by Atlas Calendar Sync (CalDAV / Apple iCloud) — local only, never committed"]
+        for k in sorted(env_dict):
+            v = gcal_provider._quote_env_value(env_dict[k])
+            if v:
+                lines.append(f"{k}={v}")
+        content = "\n".join(lines) + "\n"
+        tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, content.encode("utf-8"))
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, p)
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+        return p
 
 
 def _register_account_in_env(env: dict[str, str], account_id: str) -> None:
@@ -360,7 +365,7 @@ def list_configured_accounts(brain: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def _same_credential_domain(old_host: str, new_host: str) -> bool:
-    """Allow Authorization across redirects only on identical host or same trusted root domain."""
+    """Allow Authorization across redirects only on identical host or same trusted registrable domain."""
     oh = (old_host or "").strip().lower().rstrip(".")
     nh = (new_host or "").strip().lower().rstrip(".")
     if not oh or not nh:
@@ -368,13 +373,14 @@ def _same_credential_domain(old_host: str, new_host: str) -> bool:
     if oh == nh:
         return True
     # Allow Apple iCloud partition redirects (`caldav.icloud.com` -> `p42-caldav.icloud.com`)
-    # and same-domain CalDAV clusters (`dav.example.com` -> `cal1.example.com`).
+    # and same-domain CalDAV clusters (`dav.example.com` -> `cal1.example.com`, `dav.org.co.uk` -> `cal.org.co.uk`).
     op = oh.split(".")
     np = nh.split(".")
+    multi_sld = ("co", "com", "org", "net", "gov", "ac", "edu", "ne", "or", "go")
+    if len(op) >= 2 and len(np) >= 2 and op[-2] in multi_sld and len(op[-1]) == 2:
+        return len(op) >= 3 and len(np) >= 3 and op[-3:] == np[-3:]
     if len(op) >= 2 and len(np) >= 2 and op[-2:] == np[-2:]:
-        # Avoid broad public multi-label TLDs like co.uk
-        if op[-2] not in ("co", "com", "org", "net", "gov", "ac", "edu"):
-            return True
+        return True
     return False
 
 
@@ -477,6 +483,10 @@ def _parse_multistatus(xml_bytes: bytes) -> tuple[list[dict[str, Any]], str]:
     """Parse a WebDAV `<multistatus>` payload into `(responses, root_sync_token)`."""
     if not xml_bytes or not xml_bytes.strip():
         return [], ""
+    if re.search(rb"<!(?:DOCTYPE|ENTITY)\b", xml_bytes, re.I):
+        raise gcal_provider.CalendarProviderError(
+            "Unsafe XML DTD/ENTITY declaration rejected in CalDAV response", status=400, code="xml_dtd_rejected"
+        )
     try:
         root = ET.fromstring(xml_bytes)
     except ET.ParseError as exc:
@@ -618,7 +628,144 @@ def _parse_ics_prop_line(line: str) -> tuple[str, dict[str, str], str] | None:
     return name, params, value
 
 
-def _resolve_tzinfo(tzid: str, vtz_offsets: dict[str, dt.timezone] | None = None) -> dt.tzinfo:
+class _VTimezone(dt.tzinfo):
+    """Pure-stdlib RFC 5545 `VTIMEZONE` evaluator supporting `STANDARD` and `DAYLIGHT` transitions."""
+
+    def __init__(self, tzid: str, rules: list[dict[str, Any]]):
+        self.key = tzid
+        self._rules = [r for r in rules if r.get("offset_to") is not None]
+        self._cache_year: dict[int, list[tuple[dt.datetime, dt.timedelta, bool]]] = {}
+
+    def _transitions_for_year(self, year: int) -> list[tuple[dt.datetime, dt.timedelta, bool]]:
+        cached = self._cache_year.get(year)
+        if cached is not None:
+            return cached
+        win_s = dt.datetime(year - 1, 1, 1, tzinfo=dt.timezone.utc)
+        win_e = dt.datetime(year + 1, 12, 31, 23, 59, 59, tzinfo=dt.timezone.utc)
+        trans: list[tuple[dt.datetime, dt.timedelta, bool]] = []
+        for rule in self._rules:
+            off_to: dt.timedelta = rule["offset_to"]
+            is_dst = rule.get("kind") == "DAYLIGHT"
+            dtstart: dt.datetime | None = rule.get("dtstart")
+            rrule = str(rule.get("rrule") or "").strip()
+            if dtstart is None:
+                continue
+            if rrule:
+                base_utc = dtstart.replace(tzinfo=dt.timezone.utc)
+                occs = _expand_rrule(base_utc, False, rrule, win_s, win_e, max_occurrences=16)
+                for o in occs:
+                    if isinstance(o, dt.datetime):
+                        trans.append((o.replace(tzinfo=None), off_to, is_dst))
+            else:
+                trans.append((dtstart.replace(tzinfo=None), off_to, is_dst))
+        trans.sort(key=lambda x: x[0])
+        self._cache_year[year] = trans
+        return trans
+
+    def _pick(self, dt_val: dt.datetime | None) -> tuple[dt.timedelta, bool]:
+        if not self._rules:
+            return dt.timedelta(0), False
+        if dt_val is None:
+            std = next((r for r in self._rules if r.get("kind") == "STANDARD"), self._rules[0])
+            return std["offset_to"], std.get("kind") == "DAYLIGHT"
+        naive = dt_val.replace(tzinfo=None)
+        trans = self._transitions_for_year(naive.year)
+        chosen: tuple[dt.timedelta, bool] | None = None
+        for t_dt, off_to, is_dst in trans:
+            if t_dt <= naive:
+                chosen = (off_to, is_dst)
+            else:
+                break
+        if chosen is not None:
+            return chosen
+        std = next((r for r in self._rules if r.get("kind") == "STANDARD"), self._rules[0])
+        return std["offset_to"], std.get("kind") == "DAYLIGHT"
+
+    def utcoffset(self, dt_val: dt.datetime | None) -> dt.timedelta:
+        return self._pick(dt_val)[0]
+
+    def dst(self, dt_val: dt.datetime | None) -> dt.timedelta:
+        off, is_dst = self._pick(dt_val)
+        if not is_dst:
+            return dt.timedelta(0)
+        std = next((r["offset_to"] for r in self._rules if r.get("kind") == "STANDARD"), dt.timedelta(0))
+        diff = off - std
+        return diff if diff > dt.timedelta(0) else dt.timedelta(hours=1)
+
+    def tzname(self, dt_val: dt.datetime | None) -> str:
+        return self.key
+
+
+def _fmt_ics_offset(td: dt.timedelta | None) -> str:
+    total_s = int((td or dt.timedelta(0)).total_seconds())
+    sign = "+" if total_s >= 0 else "-"
+    total_s = abs(total_s)
+    hh, rem = divmod(total_s, 3600)
+    mm = rem // 60
+    return f"{sign}{hh:02d}{mm:02d}"
+
+
+def _build_vtimezone_lines(tz_name: str, ref_year: int = 2026) -> list[str]:
+    """Generate a minimal RFC 5545 `VTIMEZONE` block from stdlib `ZoneInfo` for recurring `TZID` events."""
+    if ZoneInfo is None or not tz_name or tz_name.upper() in ("UTC", "GMT", "Z"):
+        return []
+    try:
+        zi = ZoneInfo(tz_name)
+    except Exception:
+        return []
+    # Scan year day-by-day to detect DST transitions accurately using stdlib ZoneInfo
+    yr = max(1970, int(ref_year))
+    cur = dt.date(yr, 1, 1)
+    end_d = dt.date(yr, 12, 31)
+    prev_off = dt.datetime(cur.year, cur.month, cur.day, 12, 0, tzinfo=zi).utcoffset() or dt.timedelta(0)
+    transitions: list[tuple[dt.datetime, dt.timedelta, dt.timedelta, bool]] = []
+    d = cur + dt.timedelta(days=1)
+    while d <= end_d:
+        noon = dt.datetime(d.year, d.month, d.day, 12, 0, tzinfo=zi)
+        off = noon.utcoffset() or dt.timedelta(0)
+        if off != prev_off:
+            # Narrow down to hour of transition on day `d` (or day `d-1`)
+            t_dt = dt.datetime(d.year, d.month, d.day, 2, 0)
+            for h in range(0, 24):
+                probe = dt.datetime(d.year, d.month, d.day, h, 0, tzinfo=zi)
+                if (probe.utcoffset() or dt.timedelta(0)) == off:
+                    t_dt = dt.datetime(d.year, d.month, d.day, h, 0)
+                    break
+            is_dst = bool((noon.dst() or dt.timedelta(0)) > dt.timedelta(0))
+            transitions.append((t_dt, prev_off, off, is_dst))
+            prev_off = off
+        d += dt.timedelta(days=1)
+
+    lines = ["BEGIN:VTIMEZONE", f"TZID:{tz_name}"]
+    if not transitions:
+        lines.extend([
+            "BEGIN:STANDARD",
+            f"DTSTART:{yr}0101T000000",
+            f"TZOFFSETFROM:{_fmt_ics_offset(prev_off)}",
+            f"TZOFFSETTO:{_fmt_ics_offset(prev_off)}",
+            "END:STANDARD",
+        ])
+    else:
+        for t_dt, off_from, off_to, is_dst in transitions:
+            comp = "DAYLIGHT" if is_dst else "STANDARD"
+            # Compute RFC 5545 BYDAY ordinal for annual transition recurrence (e.g. -1SU or 2SU)
+            wd_codes = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+            wd_c = wd_codes[t_dt.weekday()]
+            dim = pycal.monthrange(t_dt.year, t_dt.month)[1]
+            ord_str = f"-1{wd_c}" if (t_dt.day + 7 > dim) else f"{((t_dt.day - 1) // 7) + 1}{wd_c}"
+            lines.extend([
+                f"BEGIN:{comp}",
+                f"DTSTART:{t_dt.strftime('%Y%m%dT%H%M%S')}",
+                f"RRULE:FREQ=YEARLY;BYMONTH={t_dt.month};BYDAY={ord_str}",
+                f"TZOFFSETFROM:{_fmt_ics_offset(off_from)}",
+                f"TZOFFSETTO:{_fmt_ics_offset(off_to)}",
+                f"END:{comp}",
+            ])
+    lines.append("END:VTIMEZONE")
+    return lines
+
+
+def _resolve_tzinfo(tzid: str, vtz_offsets: dict[str, dt.tzinfo] | None = None) -> dt.tzinfo:
     clean = str(tzid or "").strip().strip('"')
     if not clean:
         return dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
@@ -652,7 +799,7 @@ def _parse_ics_offset(raw: str) -> dt.timezone | None:
 def _parse_ics_datetime(
     val: str,
     params: dict[str, str],
-    vtz_offsets: dict[str, dt.timezone] | None = None,
+    vtz_offsets: dict[str, dt.tzinfo] | None = None,
 ) -> tuple[dt.datetime | dt.date | None, bool]:
     """Parse an iCalendar DATE or DATE-TIME value -> `(dt_or_date, is_all_day)`."""
     s = str(val or "").strip()
@@ -724,11 +871,12 @@ def _extract_mailto(raw: str) -> str:
 
 
 def parse_ics_vevents(ics_text: str) -> list[dict[str, Any]]:
-    """Parse top-level `VEVENT` components from a `VCALENDAR` string (safely ignoring nested `VALARM` props)."""
+    """Parse top-level `VEVENT` components from a `VCALENDAR` string (DST-aware `VTIMEZONE`, ignores nested `VALARM`)."""
     lines = _ics_unfold(ics_text)
     stack: list[str] = []
-    vtz_offsets: dict[str, dt.timezone] = {}
+    vtz_rules_map: dict[str, list[dict[str, Any]]] = {}
     cur_tzid = ""
+    cur_tz_rule: dict[str, Any] | None = None
     cur_ev: dict[str, Any] | None = None
     events: list[dict[str, Any]] = []
 
@@ -742,12 +890,19 @@ def parse_ics_vevents(ics_text: str) -> list[dict[str, Any]]:
             stack.append(comp)
             if comp == "VTIMEZONE":
                 cur_tzid = ""
+                cur_tz_rule = None
+            elif comp in ("STANDARD", "DAYLIGHT") and "VTIMEZONE" in stack:
+                cur_tz_rule = {"kind": comp, "dtstart": None, "offset_from": None, "offset_to": None, "rrule": ""}
             elif comp == "VEVENT":
                 cur_ev = {"props": {}, "multi": {}}
             continue
         if up.startswith("END:"):
             comp = up.split(":", 1)[1].strip()
-            if comp == "VEVENT" and cur_ev is not None:
+            if comp in ("STANDARD", "DAYLIGHT") and cur_tz_rule is not None and cur_tzid:
+                if cur_tz_rule.get("offset_to") is not None:
+                    vtz_rules_map.setdefault(cur_tzid, []).append(cur_tz_rule)
+                cur_tz_rule = None
+            elif comp == "VEVENT" and cur_ev is not None:
                 events.append(cur_ev)
                 cur_ev = None
             if stack and stack[-1] == comp:
@@ -759,14 +914,31 @@ def parse_ics_vevents(ics_text: str) -> list[dict[str, Any]]:
             continue
         name, params, val = parsed
 
-        # Capture VTIMEZONE fallback offsets
+        # Capture full VTIMEZONE STANDARD/DAYLIGHT transition rules
         if "VTIMEZONE" in stack:
             if name == "TZID" and stack[-1] == "VTIMEZONE":
-                cur_tzid = val.strip()
-            elif name == "TZOFFSETTO" and cur_tzid and cur_tzid not in vtz_offsets:
-                off = _parse_ics_offset(val)
-                if off is not None:
-                    vtz_offsets[cur_tzid] = off
+                cur_tzid = val.strip().strip('"')
+            elif cur_tz_rule is not None and stack[-1] in ("STANDARD", "DAYLIGHT"):
+                if name == "TZOFFSETTO":
+                    off = _parse_ics_offset(val)
+                    if off is not None:
+                        cur_tz_rule["offset_to"] = off.utcoffset(None)
+                elif name == "TZOFFSETFROM":
+                    off = _parse_ics_offset(val)
+                    if off is not None:
+                        cur_tz_rule["offset_from"] = off.utcoffset(None)
+                elif name == "DTSTART":
+                    m_ds = re.match(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?", val.strip())
+                    if m_ds:
+                        try:
+                            cur_tz_rule["dtstart"] = dt.datetime(
+                                int(m_ds.group(1)), int(m_ds.group(2)), int(m_ds.group(3)),
+                                int(m_ds.group(4)), int(m_ds.group(5)), int(m_ds.group(6) or 0),
+                            )
+                        except ValueError:
+                            pass
+                elif name == "RRULE":
+                    cur_tz_rule["rrule"] = val.strip()
             continue
 
         # Only record properties directly on VEVENT (skip nested VALARM!)
@@ -776,9 +948,66 @@ def parse_ics_vevents(ics_text: str) -> list[dict[str, Any]]:
             else:
                 cur_ev["props"][name] = (params, val)
 
+    vtz_offsets: dict[str, dt.tzinfo] = {
+        tzid: _VTimezone(tzid, rules) for tzid, rules in vtz_rules_map.items() if rules
+    }
     for ev in events:
         ev["vtz_offsets"] = vtz_offsets
     return events
+
+
+def _apply_bysetpos(cands: list[dt.date], bysetpos: list[int]) -> list[dt.date]:
+    if not bysetpos or not cands:
+        return cands
+    ordered = sorted(set(cands))
+    n = len(ordered)
+    picked: list[dt.date] = []
+    for pos in bysetpos:
+        idx = (pos - 1) if pos > 0 else (n + pos)
+        if 0 <= idx < n:
+            picked.append(ordered[idx])
+    return sorted(set(picked))
+
+
+def _resolve_byday_in_month(yr: int, mo: int, byday_raw: list[str], wd_map: dict[str, int]) -> list[dt.date]:
+    days_in_mo = pycal.monthrange(yr, mo)[1]
+    out: list[dt.date] = []
+    for tok in byday_raw:
+        m_bd = re.match(r"^([+-]?\d+)?(MO|TU|WE|TH|FR|SA|SU)$", tok)
+        if not m_bd:
+            continue
+        ord_n = int(m_bd.group(1)) if m_bd.group(1) else 0
+        wd_i = wd_map[m_bd.group(2)]
+        matching = [dt.date(yr, mo, dy) for dy in range(1, days_in_mo + 1) if dt.date(yr, mo, dy).weekday() == wd_i]
+        if ord_n == 0:
+            out.extend(matching)
+        elif ord_n > 0 and ord_n <= len(matching):
+            out.append(matching[ord_n - 1])
+        elif ord_n < 0 and abs(ord_n) <= len(matching):
+            out.append(matching[ord_n])
+    return out
+
+
+def _resolve_byday_in_year(yr: int, byday_raw: list[str], wd_map: dict[str, int]) -> list[dt.date]:
+    out: list[dt.date] = []
+    jan1 = dt.date(yr, 1, 1)
+    dec31 = dt.date(yr, 12, 31)
+    n_days = (dec31 - jan1).days + 1
+    for tok in byday_raw:
+        m_bd = re.match(r"^([+-]?\d+)?(MO|TU|WE|TH|FR|SA|SU)$", tok)
+        if not m_bd:
+            continue
+        ord_n = int(m_bd.group(1)) if m_bd.group(1) else 0
+        wd_i = wd_map[m_bd.group(2)]
+        first_off = (wd_i - jan1.weekday()) % 7
+        matching = [jan1 + dt.timedelta(days=d) for d in range(first_off, n_days, 7)]
+        if ord_n == 0:
+            out.extend(matching)
+        elif ord_n > 0 and ord_n <= len(matching):
+            out.append(matching[ord_n - 1])
+        elif ord_n < 0 and abs(ord_n) <= len(matching):
+            out.append(matching[ord_n])
+    return out
 
 
 def _expand_rrule(
@@ -789,7 +1018,7 @@ def _expand_rrule(
     win_end_utc: dt.datetime,
     max_occurrences: int = 2000,
 ) -> list[dt.datetime | dt.date]:
-    """Pure-stdlib RFC 5545 RRULE expander (`DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY`)."""
+    """Pure-stdlib RFC 5545 RRULE expander (`DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY`, `BYDAY`, `BYSETPOS`, `WKST`)."""
     parts: dict[str, str] = {}
     for seg in str(rrule_str or "").replace("RRULE:", "").split(";"):
         if "=" in seg:
@@ -818,9 +1047,11 @@ def _expand_rrule(
                 until_utc = _to_aware_utc(u_dt)
 
     wd_map = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+    wkst_i = wd_map.get(parts.get("WKST", "MO"), 0)
     byday_raw = [x.strip() for x in parts.get("BYDAY", "").split(",") if x.strip()]
     bymonthday = [int(x) for x in parts.get("BYMONTHDAY", "").split(",") if re.match(r"^-?\d+$", x.strip())]
-    bymonth = [int(x) for x in parts.get("BYMONTH", "").split(",") if x.strip().isdigit()]
+    bymonth = [int(x) for x in parts.get("BYMONTH", "").split(",") if x.strip().isdigit() and 1 <= int(x.strip()) <= 12]
+    bysetpos = [int(x) for x in parts.get("BYSETPOS", "").split(",") if re.match(r"^-?\d+$", x.strip())]
 
     def _make_inst(d: dt.date) -> dt.datetime | dt.date:
         if is_all_day or not isinstance(dtstart, dt.datetime):
@@ -830,10 +1061,15 @@ def _expand_rrule(
     start_d = dtstart.date() if isinstance(dtstart, dt.datetime) else dtstart
     hard_end_d = (min(until_utc, win_end_utc) if until_utc else win_end_utc).date() + dt.timedelta(days=2)
     emitted_total = 0
+    iterations = 0
+    max_iterations = 200000
     results: list[dt.datetime | dt.date] = []
 
     def _accept(d: dt.date) -> bool:
-        nonlocal emitted_total
+        nonlocal emitted_total, iterations
+        iterations += 1
+        if iterations > max_iterations:
+            return False
         if d < start_d:
             return True
         inst = _make_inst(d)
@@ -845,15 +1081,14 @@ def _expand_rrule(
         emitted_total += 1
         if inst_utc >= win_start_utc and inst_utc <= win_end_utc:
             results.append(inst)
+            if len(results) >= max_occurrences:
+                return False
         if count is not None and emitted_total >= count:
-            return False
-        if emitted_total >= max_occurrences:
             return False
         return True
 
     if freq == "DAILY":
         cur = start_d
-        # Fast-forward only when COUNT is not specified (COUNT must count from DTSTART!)
         if count is None and (win_start_utc.date() - start_d).days > interval * 2:
             skip_steps = ((win_start_utc.date() - start_d).days - 2) // interval
             cur = start_d + dt.timedelta(days=skip_steps * interval)
@@ -863,15 +1098,18 @@ def _expand_rrule(
             cur += dt.timedelta(days=interval)
 
     elif freq == "WEEKLY":
-        target_wds = sorted({wd_map[x[-2:]] for x in byday_raw if x[-2:] in wd_map}) or [start_d.weekday()]
-        week_mon = start_d - dt.timedelta(days=start_d.weekday())
-        if count is None and (win_start_utc.date() - week_mon).days > 14 * interval:
-            skip_w = ((win_start_utc.date() - week_mon).days - 14) // (7 * interval)
-            week_mon = week_mon + dt.timedelta(weeks=skip_w * interval)
-        while week_mon <= hard_end_d:
+        raw_wds = {wd_map[x[-2:]] for x in byday_raw if x[-2:] in wd_map} or {start_d.weekday()}
+        ordered_wds = sorted(raw_wds, key=lambda w: (w - wkst_i) % 7)
+        week_start = start_d - dt.timedelta(days=(start_d.weekday() - wkst_i) % 7)
+        if count is None and (win_start_utc.date() - week_start).days > 14 * interval:
+            skip_w = ((win_start_utc.date() - week_start).days - 14) // (7 * interval)
+            week_start = week_start + dt.timedelta(weeks=skip_w * interval)
+        while week_start <= hard_end_d:
+            cands_w = [week_start + dt.timedelta(days=(wd - wkst_i) % 7) for wd in ordered_wds]
+            if bysetpos:
+                cands_w = _apply_bysetpos(cands_w, bysetpos)
             stop = False
-            for wd in target_wds:
-                cand = week_mon + dt.timedelta(days=wd)
+            for cand in cands_w:
                 if cand < start_d:
                     continue
                 if not _accept(cand):
@@ -879,35 +1117,31 @@ def _expand_rrule(
                     break
             if stop:
                 break
-            week_mon += dt.timedelta(weeks=interval)
+            week_start += dt.timedelta(weeks=interval)
 
     elif freq == "MONTHLY":
         yr, mo = start_d.year, start_d.month
+        if count is None and (win_start_utc.year * 12 + win_start_utc.month) - (yr * 12 + mo) > interval * 2:
+            diff_m = ((win_start_utc.year * 12 + win_start_utc.month) - (yr * 12 + mo) - 2) // interval
+            total_mo0 = yr * 12 + (mo - 1) + diff_m * interval
+            yr, mo = total_mo0 // 12, (total_mo0 % 12) + 1
         while dt.date(yr, mo, 1) <= hard_end_d:
             days_in_mo = pycal.monthrange(yr, mo)[1]
             cands: list[dt.date] = []
             if byday_raw:
-                for tok in byday_raw:
-                    m_bd = re.match(r"^([+-]?\d+)?(MO|TU|WE|TH|FR|SA|SU)$", tok)
-                    if not m_bd:
-                        continue
-                    ord_n = int(m_bd.group(1)) if m_bd.group(1) else 0
-                    wd_i = wd_map[m_bd.group(2)]
-                    matching = [dt.date(yr, mo, dy) for dy in range(1, days_in_mo + 1) if dt.date(yr, mo, dy).weekday() == wd_i]
-                    if ord_n == 0:
-                        cands.extend(matching)
-                    elif ord_n > 0 and ord_n <= len(matching):
-                        cands.append(matching[ord_n - 1])
-                    elif ord_n < 0 and abs(ord_n) <= len(matching):
-                        cands.append(matching[ord_n])
+                cands = _resolve_byday_in_month(yr, mo, byday_raw, wd_map)
+                if bymonthday:
+                    eff_md = {(td if td > 0 else days_in_mo + 1 + td) for td in bymonthday}
+                    cands = [c for c in cands if c.day in eff_md]
             else:
                 target_days = bymonthday or [start_d.day]
                 for td in target_days:
                     eff = td if td > 0 else (days_in_mo + 1 + td)
                     if 1 <= eff <= days_in_mo:
                         cands.append(dt.date(yr, mo, eff))
+            cands = _apply_bysetpos(cands, bysetpos) if bysetpos else sorted(set(cands))
             stop = False
-            for cand in sorted(set(cands)):
+            for cand in cands:
                 if cand < start_d:
                     continue
                 if not _accept(cand):
@@ -920,22 +1154,38 @@ def _expand_rrule(
 
     elif freq == "YEARLY":
         yr = start_d.year
-        target_mos = sorted(set(bymonth)) or [start_d.month]
+        if count is None and (win_start_utc.year - yr) > interval * 2:
+            skip_y = ((win_start_utc.year - yr) - 2) // interval
+            yr += skip_y * interval
         while dt.date(yr, 1, 1) <= hard_end_d:
+            cands_y: list[dt.date] = []
+            if byday_raw:
+                if bymonth:
+                    for mo in sorted(set(bymonth)):
+                        cands_y.extend(_resolve_byday_in_month(yr, mo, byday_raw, wd_map))
+                else:
+                    cands_y = _resolve_byday_in_year(yr, byday_raw, wd_map)
+                if bymonthday:
+                    cands_y = [
+                        c for c in cands_y
+                        if c.day in {(td if td > 0 else pycal.monthrange(yr, c.month)[1] + 1 + td) for td in bymonthday}
+                    ]
+            else:
+                target_mos = sorted(set(bymonth)) or [start_d.month]
+                for mo in target_mos:
+                    days_in_mo = pycal.monthrange(yr, mo)[1]
+                    target_days = bymonthday or [start_d.day]
+                    for td in target_days:
+                        eff = td if td > 0 else (days_in_mo + 1 + td)
+                        if 1 <= eff <= days_in_mo:
+                            cands_y.append(dt.date(yr, mo, eff))
+            cands_y = _apply_bysetpos(cands_y, bysetpos) if bysetpos else sorted(set(cands_y))
             stop = False
-            for mo in target_mos:
-                days_in_mo = pycal.monthrange(yr, mo)[1]
-                target_days = bymonthday or [start_d.day]
-                for td in target_days:
-                    eff = td if td > 0 else (days_in_mo + 1 + td)
-                    if 1 <= eff <= days_in_mo:
-                        cand = dt.date(yr, mo, eff)
-                        if cand < start_d:
-                            continue
-                        if not _accept(cand):
-                            stop = True
-                            break
-                if stop:
+            for cand in cands_y:
+                if cand < start_d:
+                    continue
+                if not _accept(cand):
+                    stop = True
                     break
             if stop:
                 break
@@ -1185,10 +1435,30 @@ def expand_ics_to_provider_events(
                     )
                 )
 
-    # Include any moved RECURRENCE-ID overrides whose actual DTSTART falls inside the window
+    # Include any moved RECURRENCE-ID overrides whose actual DTSTART/DTEND intersects `[time_min_utc, time_max_utc]`
     for rk, ov in overrides.items():
         if rk in used_overrides:
             continue
+        ov_vtz = ov.get("vtz_offsets") or {}
+        ds_p = ov["props"].get("DTSTART")
+        de_p = ov["props"].get("DTEND")
+        du_p = ov["props"].get("DURATION")
+        if ds_p:
+            ov_s, ov_all = _parse_ics_datetime(ds_p[1], ds_p[0], ov_vtz)
+            if ov_s is not None:
+                ov_s_utc = _to_aware_utc(ov_s)
+                ov_e = None
+                if de_p:
+                    ov_e, _ = _parse_ics_datetime(de_p[1], de_p[0], ov_vtz)
+                elif du_p:
+                    td_ov = _parse_ics_duration(du_p[1])
+                    if td_ov is not None:
+                        ov_e = ov_s + td_ov
+                ov_e_utc = _to_aware_utc(ov_e) if ov_e is not None else (
+                    ov_s_utc + dt.timedelta(days=1 if ov_all else 0, hours=0 if ov_all else 1)
+                )
+                if ov_e_utc < time_min_utc or ov_s_utc > time_max_utc:
+                    continue
         inst_id = f"{item_id}#{rk}"
         ev_dict = _vevent_to_provider_dict(
             ov, inst_id, etag, account_email=account_email, recurring_event_id=item_id
@@ -1351,6 +1621,16 @@ def _patch_vevent_lines(
         else:
             new_props.append(f"RECURRENCE-ID:{recurrence_id}")
 
+    use_tzid = ""
+    if event_body.get("recurrence") and not recurrence_id and isinstance(event_body.get("start"), dict):
+        cand_tz = str(event_body["start"].get("timeZone") or "").strip()
+        if cand_tz and cand_tz.upper() not in ("UTC", "GMT", "Z") and ZoneInfo is not None:
+            try:
+                ZoneInfo(cand_tz)
+                use_tzid = cand_tz
+            except Exception:
+                use_tzid = ""
+
     if "start" in event_body and isinstance(event_body["start"], dict):
         st = event_body["start"]
         if st.get("date"):
@@ -1358,7 +1638,11 @@ def _patch_vevent_lines(
         elif st.get("dateTime"):
             s_dt = gcal_provider.parse_rfc3339(str(st["dateTime"]))
             if s_dt:
-                new_props.append(f"DTSTART:{_fmt_utc_ical(s_dt)}")
+                if use_tzid and ZoneInfo is not None:
+                    s_loc = s_dt.astimezone(ZoneInfo(use_tzid))
+                    new_props.append(f"DTSTART;TZID={use_tzid}:{s_loc.strftime('%Y%m%dT%H%M%S')}")
+                else:
+                    new_props.append(f"DTSTART:{_fmt_utc_ical(s_dt)}")
 
     if "end" in event_body and isinstance(event_body["end"], dict):
         en = event_body["end"]
@@ -1367,7 +1651,11 @@ def _patch_vevent_lines(
         elif en.get("dateTime"):
             e_dt = gcal_provider.parse_rfc3339(str(en["dateTime"]))
             if e_dt:
-                new_props.append(f"DTEND:{_fmt_utc_ical(e_dt)}")
+                if use_tzid and ZoneInfo is not None:
+                    e_loc = e_dt.astimezone(ZoneInfo(use_tzid))
+                    new_props.append(f"DTEND;TZID={use_tzid}:{e_loc.strftime('%Y%m%dT%H%M%S')}")
+                else:
+                    new_props.append(f"DTEND:{_fmt_utc_ical(e_dt)}")
 
     if "summary" in event_body:
         new_props.append(f"SUMMARY:{_ics_escape(str(event_body['summary'] or ''))}")
@@ -1399,9 +1687,10 @@ def _patch_vevent_lines(
         for att in (event_body.get("attendees") or []):
             if not isinstance(att, dict) or not att.get("email"):
                 continue
-            a_em = str(att["email"]).strip()
+            a_em = re.sub(r"[\r\n]+", "", str(att["email"])).strip()
             pstat = _GCAL_TO_PARTSTAT.get(str(att.get("responseStatus") or "needsAction").lower(), "NEEDS-ACTION")
-            cn_bit = f';CN="{str(att["displayName"]).replace(chr(34), "")}"' if att.get("displayName") else ""
+            clean_cn = re.sub(r'[\r\n"]+', " ", str(att.get("displayName") or "")).strip()
+            cn_bit = f';CN="{clean_cn}"' if clean_cn else ""
             new_props.append(f"ATTENDEE;PARTSTAT={pstat};RSVP=TRUE{cn_bit}:mailto:{a_em}")
 
     if isinstance(priv, dict):
@@ -1420,6 +1709,26 @@ def _patch_vevent_lines(
     return new_props
 
 
+def _ensure_vtimezone_in_header(header: list[str], event_body: dict[str, Any], recurrence_id: str = "") -> list[str]:
+    """Ensure `header` includes a `VTIMEZONE` block when serializing a recurring `TZID` timed event."""
+    if recurrence_id or not event_body.get("recurrence"):
+        return header
+    st = event_body.get("start") if isinstance(event_body.get("start"), dict) else {}
+    tz_name = str(st.get("timeZone") or "").strip() if st.get("dateTime") else ""
+    if not tz_name or tz_name.upper() in ("UTC", "GMT", "Z"):
+        return header
+    if any(ln.strip().upper() == f"TZID:{tz_name.upper()}" for ln in header):
+        return header
+    ref_year = dt.date.today().year
+    s_dt = gcal_provider.parse_rfc3339(str(st.get("dateTime") or ""))
+    if s_dt is not None:
+        ref_year = s_dt.year
+    vtz_lines = _build_vtimezone_lines(tz_name, ref_year=ref_year)
+    if not vtz_lines:
+        return header
+    return [*header, *vtz_lines]
+
+
 def build_ics_payload(
     event_body: dict[str, Any],
     uid: str = "",
@@ -1430,17 +1739,21 @@ def build_ics_payload(
     """Build or patch a complete RFC 5545 `VCALENDAR` document ready for CalDAV `PUT`."""
     if not existing_ics.strip():
         vev_lines = _patch_vevent_lines([], event_body, uid=uid, account_email=account_email, recurrence_id=recurrence_id)
-        all_lines = [
-            "BEGIN:VCALENDAR",
-            "VERSION:2.0",
-            "PRODID:-//life-atlas//CalDAV 1.8//EN",
-            "CALSCALE:GREGORIAN",
-            *vev_lines,
-            "END:VCALENDAR",
-        ]
+        hdr = _ensure_vtimezone_in_header(
+            [
+                "BEGIN:VCALENDAR",
+                "VERSION:2.0",
+                "PRODID:-//life-atlas//CalDAV 1.9//EN",
+                "CALSCALE:GREGORIAN",
+            ],
+            event_body,
+            recurrence_id=recurrence_id,
+        )
+        all_lines = [*hdr, *vev_lines, "END:VCALENDAR"]
         return "\r\n".join(_ics_fold_line(ln) for ln in all_lines) + "\r\n"
 
     header, vevents, trailer = _extract_vevent_blocks(existing_ics)
+    header = _ensure_vtimezone_in_header(header, event_body, recurrence_id=recurrence_id)
     if not recurrence_id:
         # Patch master VEVENT (first VEVENT without RECURRENCE-ID)
         patched = False
@@ -1529,6 +1842,151 @@ def build_ics_payload(
             new_vevents.append(
                 _patch_vevent_lines(seed_blk, eff_body, uid=master_uid, account_email=account_email, recurrence_id=recurrence_id)
             )
+
+    flat: list[str] = [*header]
+    for blk in new_vevents:
+        flat.extend(blk)
+    flat.extend(trailer)
+    return "\r\n".join(_ics_fold_line(ln) for ln in flat) + "\r\n"
+
+
+def _patch_attendee_partstat_line(line: str, new_partstat: str) -> str:
+    """Patch only `PARTSTAT=...` on an existing `ATTENDEE` line while preserving ROLE/CUTYPE/CN/SCHEDULE-STATUS."""
+    in_q = False
+    colon_idx = -1
+    for i, ch in enumerate(line):
+        if ch == '"':
+            in_q = not in_q
+        elif ch == ":" and not in_q:
+            colon_idx = i
+            break
+    if colon_idx <= 0:
+        return line
+    lhs = line[:colon_idx]
+    val = line[colon_idx + 1:]
+    parts: list[str] = []
+    buf: list[str] = []
+    in_q = False
+    for ch in lhs:
+        if ch == '"':
+            in_q = not in_q
+            buf.append(ch)
+        elif ch == ";" and not in_q:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    replaced = False
+    new_parts: list[str] = [parts[0]]
+    for p in parts[1:]:
+        if "=" in p and p.split("=", 1)[0].strip().upper() == "PARTSTAT":
+            new_parts.append(f"PARTSTAT={new_partstat}")
+            replaced = True
+        else:
+            new_parts.append(p)
+    if not replaced:
+        new_parts.insert(1, f"PARTSTAT={new_partstat}")
+    return ";".join(new_parts) + ":" + val
+
+
+def _patch_rsvp_in_ics(existing_ics: str, acct_email: str, new_partstat: str, recurrence_id: str = "") -> str:
+    """In-place patch of only the authenticated attendee's `PARTSTAT` on the target VEVENT (master or RECURRENCE-ID)."""
+    clean_email = re.sub(r"[\r\n]+", "", acct_email).strip()
+    target_ics = existing_ics
+    if recurrence_id:
+        # Ensure matching RECURRENCE-ID override block exists before patching its ATTENDEE in place
+        parsed_all = parse_ics_vevents(existing_ics)
+        vtz_map = parsed_all[0].get("vtz_offsets") or {} if parsed_all else {}
+        has_ov = False
+        for v in parsed_all:
+            rp = v["props"].get("RECURRENCE-ID")
+            if rp:
+                r_dt, r_all = _parse_ics_datetime(rp[1], rp[0], vtz_map)
+                if r_dt is not None and _rec_id_key(r_dt, r_all) == recurrence_id:
+                    has_ov = True
+                    break
+        if not has_ov:
+            target_ics = build_ics_payload({}, existing_ics=existing_ics, recurrence_id=recurrence_id, account_email=clean_email)
+
+    header, vevents, trailer = _extract_vevent_blocks(target_ics)
+    parsed_all = parse_ics_vevents(target_ics)
+    vtz_map = parsed_all[0].get("vtz_offsets") or {} if parsed_all else {}
+    now_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    acct_low = clean_email.lower()
+
+    def _is_target_block(blk: list[str]) -> bool:
+        rid_ln = next((ln for ln in blk if ln.upper().startswith("RECURRENCE-ID")), "")
+        if not recurrence_id:
+            return not bool(rid_ln)
+        if not rid_ln:
+            return False
+        p = _parse_ics_prop_line(rid_ln)
+        if not p:
+            return False
+        r_dt, r_all = _parse_ics_datetime(p[2], p[1], vtz_map)
+        return r_dt is not None and _rec_id_key(r_dt, r_all) == recurrence_id
+
+    patched_any = False
+    new_vevents: list[list[str]] = []
+    for blk in vevents:
+        if not patched_any and _is_target_block(blk):
+            patched_any = True
+            updated_blk: list[str] = []
+            matched_att = False
+            saw_dtstamp = False
+            saw_lastmod = False
+            depth = 0
+            for ln in blk:
+                up = ln.strip().upper()
+                if up == "BEGIN:VEVENT" and depth == 0:
+                    depth = 1
+                    updated_blk.append(ln)
+                    continue
+                if up == "END:VEVENT" and depth == 1:
+                    if not matched_att:
+                        updated_blk.append(f"ATTENDEE;PARTSTAT={new_partstat};RSVP=TRUE:mailto:{clean_email}")
+                    if not saw_dtstamp:
+                        updated_blk.append(f"DTSTAMP:{now_stamp}")
+                    if not saw_lastmod:
+                        updated_blk.append(f"LAST-MODIFIED:{now_stamp}")
+                    depth = 0
+                    updated_blk.append(ln)
+                    continue
+                if up.startswith("BEGIN:"):
+                    depth += 1
+                    updated_blk.append(ln)
+                    continue
+                if up.startswith("END:"):
+                    depth = max(1, depth - 1)
+                    updated_blk.append(ln)
+                    continue
+                if depth == 1:
+                    parsed = _parse_ics_prop_line(ln)
+                    if parsed:
+                        pname, _pparams, pval = parsed
+                        if pname == "ATTENDEE" and _extract_mailto(pval).lower() == acct_low:
+                            updated_blk.append(_patch_attendee_partstat_line(ln, new_partstat))
+                            matched_att = True
+                            continue
+                        if pname == "DTSTAMP":
+                            updated_blk.append(f"DTSTAMP:{now_stamp}")
+                            saw_dtstamp = True
+                            continue
+                        if pname == "LAST-MODIFIED":
+                            updated_blk.append(f"LAST-MODIFIED:{now_stamp}")
+                            saw_lastmod = True
+                            continue
+                        if pname == "SEQUENCE":
+                            try:
+                                updated_blk.append(f"SEQUENCE:{int(pval.strip()) + 1}")
+                                continue
+                            except ValueError:
+                                pass
+                updated_blk.append(ln)
+            new_vevents.append(updated_blk)
+        else:
+            new_vevents.append(blk)
 
     flat: list[str] = [*header]
     for blk in new_vevents:
@@ -1993,36 +2451,40 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
         account_id: str,
         cal_url: str,
         hrefs: list[str],
+        batch_size: int = 50,
     ) -> list[tuple[str, str, str]]:
-        """Batch-fetch `(item_id, etag, ics_text)` for changed hrefs via RFC 4791 `calendar-multiget`."""
+        """Batch-fetch `(item_id, etag, ics_text)` for changed hrefs in chunks of 50 via RFC 4791 `calendar-multiget`."""
         if not hrefs:
             return []
-        href_xml = "".join(f"<d:href>{xml_escape(h)}</d:href>" for h in hrefs)
-        q = (
-            '<?xml version="1.0" encoding="utf-8"?>'
-            '<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
-            "<d:prop><d:getetag/><c:calendar-data/></d:prop>"
-            f"{href_xml}"
-            "</c:calendar-multiget>"
-        )
-        st, _hdrs, raw = self._dav_request(
-            account_id, "REPORT", cal_url, body=q,
-            content_type="application/xml; charset=utf-8", depth="1",
-        )
-        if st >= 400:
-            raise gcal_provider.CalendarProviderError(
-                f"CalDAV calendar-multiget failed (HTTP {st})", status=st, code="api_error"
-            )
-        resps, _ = _parse_multistatus(raw)
+        step = max(1, int(batch_size or 50))
         out: list[tuple[str, str, str]] = []
-        for r in resps:
-            if r["status"] >= 400:
-                continue
-            ics_el = r["props"].get("calendar-data")
-            if ics_el is None or not (ics_el.text or "").strip():
-                continue
-            etag = (r["props"]["getetag"].text or "").strip() if "getetag" in r["props"] else ""
-            out.append((self._item_id_from_href(r["href"], cal_url), etag, ics_el.text))
+        for idx in range(0, len(hrefs), step):
+            chunk = hrefs[idx : idx + step]
+            href_xml = "".join(f"<d:href>{xml_escape(h)}</d:href>" for h in chunk)
+            q = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                "<d:prop><d:getetag/><c:calendar-data/></d:prop>"
+                f"{href_xml}"
+                "</c:calendar-multiget>"
+            )
+            st, _hdrs, raw = self._dav_request(
+                account_id, "REPORT", cal_url, body=q,
+                content_type="application/xml; charset=utf-8", depth="1",
+            )
+            if st >= 400:
+                raise gcal_provider.CalendarProviderError(
+                    f"CalDAV calendar-multiget failed (HTTP {st})", status=st, code="api_error"
+                )
+            resps, _ = _parse_multistatus(raw)
+            for r in resps:
+                if r["status"] >= 400:
+                    continue
+                ics_el = r["props"].get("calendar-data")
+                if ics_el is None or not (ics_el.text or "").strip():
+                    continue
+                etag = (r["props"]["getetag"].text or "").strip() if "getetag" in r["props"] else ""
+                out.append((self._item_id_from_href(r["href"], cal_url), etag, ics_el.text))
         return out
 
     def pull_events(
@@ -2082,7 +2544,11 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
                         changed_hrefs.append(r["href"])
                     elif r["status"] < 400 and item_id and not item_id.endswith("/"):
                         changed_hrefs.append(r["href"])
+                expanded_masters: set[str] = set()
                 for item_id, etag, ics_txt in self._multiget(account_id, cal_url, changed_hrefs):
+                    vevs_chk = parse_ics_vevents(ics_txt)
+                    if any(v["multi"].get("RRULE") or v["multi"].get("EXDATE") for v in vevs_chk):
+                        expanded_masters.add(item_id)
                     events.extend(
                         expand_ics_to_provider_events(
                             ics_txt, item_id, etag, t_min_utc, t_max_utc,
@@ -2090,7 +2556,12 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
                         )
                     )
                 next_cursor = self._encode_cursor(new_st or cur_st, cur_ctag)
-                return {"events": events, "next_sync_token": next_cursor, "full_sync": False}
+                return {
+                    "events": events,
+                    "next_sync_token": next_cursor,
+                    "full_sync": False,
+                    "expanded_recurring_masters": sorted(expanded_masters),
+                }
             # On 400/403/410/412/501 (expired or unsupported sync-token): transparently fall back to full query!
 
         # 3. Full window pull via RFC 4791 `calendar-query` (time-range filter)
@@ -2197,12 +2668,10 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
 
         existing_ics = ""
         recurrence_id = ""
+        existing_etag = ""
         if event_id:
             item_id, recurrence_id = self._split_event_id(event_id)
             item_url = urllib.parse.urljoin(cal_url, item_id)
-            st_get, _hdr_get, raw_get = self._dav_request(account_id, "GET", item_url)
-            if 200 <= st_get < 300 and raw_get:
-                existing_ics = raw_get.decode("utf-8", errors="replace")
             uid = ""
         else:
             slug = f"atlas-{atlas_uid}" if atlas_uid else f"atlas-{uuid.uuid4().hex[:12]}"
@@ -2210,22 +2679,48 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
             item_url = urllib.parse.urljoin(cal_url, item_id)
             uid = f"{slug}@life-atlas"
 
-        ics_payload = build_ics_payload(
-            event_body,
-            uid=uid,
-            existing_ics=existing_ics,
-            recurrence_id=recurrence_id,
-            account_email=creds["email"],
-        )
-        st, hdrs, _raw = self._dav_request(
-            account_id, "PUT", item_url, body=ics_payload,
-            content_type="text/calendar; charset=utf-8",
-        )
-        if st >= 400:
-            raise gcal_provider.CalendarProviderError(
-                f"CalDAV PUT failed for {account_id}/{calendar_id}/{item_id} (HTTP {st})",
-                status=st, code="api_error",
+        ics_payload = ""
+        hdrs: dict[str, str] = {}
+        for attempt in range(2):
+            extra_hdrs: dict[str, str] = {}
+            if event_id:
+                st_get, hdr_get, raw_get = self._dav_request(account_id, "GET", item_url)
+                if 200 <= st_get < 300 and raw_get:
+                    existing_ics = raw_get.decode("utf-8", errors="replace")
+                    existing_etag = hdr_get.get("etag", "")
+                    if existing_etag:
+                        extra_hdrs["If-Match"] = existing_etag
+                else:
+                    existing_ics = ""
+                    existing_etag = ""
+            else:
+                extra_hdrs["If-None-Match"] = "*"
+
+            ics_payload = build_ics_payload(
+                event_body,
+                uid=uid,
+                existing_ics=existing_ics,
+                recurrence_id=recurrence_id,
+                account_email=creds["email"],
             )
+            st, hdrs, _raw = self._dav_request(
+                account_id, "PUT", item_url, body=ics_payload,
+                content_type="text/calendar; charset=utf-8",
+                extra_headers=extra_hdrs,
+            )
+            if st == 412 and event_id and attempt == 0:
+                continue
+            if st == 412:
+                raise gcal_provider.CalendarProviderError(
+                    f"CalDAV PUT conflict (HTTP 412 Precondition Failed) for {account_id}/{calendar_id}/{item_id}",
+                    status=412, code="precondition_failed",
+                )
+            if st >= 400:
+                raise gcal_provider.CalendarProviderError(
+                    f"CalDAV PUT failed for {account_id}/{calendar_id}/{item_id} (HTTP {st})",
+                    status=st, code="api_error",
+                )
+            break
         new_etag = hdrs.get("etag", "")
         vevs = parse_ics_vevents(ics_payload)
         target_vev = vevs[0] if vevs else None
@@ -2252,33 +2747,50 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
         calendar_id: str,
         event_id: str,
         send_updates: str = "none",
+        etag: str = "",
     ) -> bool:
-        """Delete an `.ics` resource (or add `EXDATE` when deleting a single recurring occurrence)."""
+        """Delete an `.ics` resource (or add `EXDATE` when deleting a single recurring occurrence) with `If-Match`."""
         cal_url = self._resolve_cal_url(account_id, calendar_id)
         item_id, recurrence_id = self._split_event_id(event_id)
         item_url = urllib.parse.urljoin(cal_url, item_id)
 
         if recurrence_id:
-            st_get, _h, raw_get = self._dav_request(account_id, "GET", item_url)
-            if st_get in (404, 410):
-                return True
-            if st_get >= 400:
-                raise gcal_provider.CalendarProviderError(
-                    f"CalDAV GET for recurrence delete failed (HTTP {st_get})", status=st_get, code="api_error"
+            for attempt in range(2):
+                st_get, hdr_get, raw_get = self._dav_request(account_id, "GET", item_url)
+                if st_get in (404, 410):
+                    return True
+                if st_get >= 400:
+                    raise gcal_provider.CalendarProviderError(
+                        f"CalDAV GET for recurrence delete failed (HTTP {st_get})", status=st_get, code="api_error"
+                    )
+                cur_etag = hdr_get.get("etag", "")
+                patched = add_exdate_to_ics(raw_get.decode("utf-8", errors="replace"), recurrence_id)
+                st_put, _hp, _rp = self._dav_request(
+                    account_id, "PUT", item_url, body=patched, content_type="text/calendar; charset=utf-8",
+                    extra_headers=({"If-Match": cur_etag} if cur_etag else None),
                 )
-            patched = add_exdate_to_ics(raw_get.decode("utf-8", errors="replace"), recurrence_id)
-            st_put, _hp, _rp = self._dav_request(
-                account_id, "PUT", item_url, body=patched, content_type="text/calendar; charset=utf-8"
-            )
-            if st_put < 400:
-                return True
-            raise gcal_provider.CalendarProviderError(
-                f"CalDAV PUT EXDATE failed (HTTP {st_put})", status=st_put, code="api_error"
-            )
+                if st_put == 412 and attempt == 0:
+                    continue
+                if st_put == 412:
+                    raise gcal_provider.CalendarProviderError(
+                        f"CalDAV PUT EXDATE conflict (HTTP 412) for {account_id}/{calendar_id}/{item_id}",
+                        status=412, code="precondition_failed",
+                    )
+                if st_put < 400:
+                    return True
+                raise gcal_provider.CalendarProviderError(
+                    f"CalDAV PUT EXDATE failed (HTTP {st_put})", status=st_put, code="api_error"
+                )
 
-        st, _hdrs, _raw = self._dav_request(account_id, "DELETE", item_url)
+        del_hdrs = {"If-Match": etag} if etag else None
+        st, _hdrs, _raw = self._dav_request(account_id, "DELETE", item_url, extra_headers=del_hdrs)
         if st in (200, 204, 404, 410):
             return True
+        if st == 412:
+            raise gcal_provider.CalendarProviderError(
+                f"CalDAV DELETE conflict (HTTP 412) for {account_id}/{calendar_id}/{item_id}",
+                status=412, code="precondition_failed",
+            )
         raise gcal_provider.CalendarProviderError(
             f"CalDAV DELETE failed for {account_id}/{calendar_id}/{item_id} (HTTP {st})",
             status=st, code="api_error",
@@ -2292,46 +2804,72 @@ class CalDAVProvider(gcal_provider.CalendarProvider):
         response_status: str,
         send_updates: str = "all",
     ) -> dict[str, Any]:
-        """Update the user's `PARTSTAT` (`ACCEPTED`, `DECLINED`, `TENTATIVE`) on a CalDAV invite and `PUT` back."""
+        """In-place update of only the user's `PARTSTAT` on a CalDAV invite (master or `RECURRENCE-ID`) with `If-Match`."""
         valid = {"accepted", "declined", "tentative"}
         resp_s = str(response_status or "").strip().lower()
         if resp_s not in valid:
             raise ValueError(f"Invalid RSVP status '{response_status}'; expected one of {sorted(valid)}")
 
         creds = self._account_creds(account_id)
-        acct_email = (creds["email"] or creds["username"]).strip().lower()
+        acct_email = (creds["email"] or creds["username"]).strip()
+        if not acct_email:
+            raise gcal_provider.CalendarProviderError(
+                "Could not identify user email for CalDAV RSVP.", status=400, code="self_attendee_missing"
+            )
+        new_partstat = _GCAL_TO_PARTSTAT.get(resp_s, "NEEDS-ACTION")
         cal_url = self._resolve_cal_url(account_id, calendar_id)
         item_id, recurrence_id = self._split_event_id(event_id)
         item_url = urllib.parse.urljoin(cal_url, item_id)
 
-        st_get, hdr_get, raw_get = self._dav_request(account_id, "GET", item_url)
-        if st_get >= 400 or not raw_get:
-            raise gcal_provider.CalendarProviderError(
-                f"CalDAV rsvp_event lookup failed (HTTP {st_get})", status=st_get, code="api_error"
-            )
-        ics_txt = raw_get.decode("utf-8", errors="replace")
-        vevs = parse_ics_vevents(ics_txt)
-        if not vevs:
-            raise gcal_provider.CalendarProviderError("CalDAV RSVP target has no VEVENT.", status=400, code="invalid_ics")
-
-        parsed_ev = _vevent_to_provider_dict(vevs[0], event_id, hdr_get.get("etag", ""), account_email=acct_email)
-        attendees = list(parsed_ev.get("attendees") or [])
-        updated = False
-        for att in attendees:
-            if att.get("self") or (acct_email and str(att.get("email") or "").strip().lower() == acct_email):
-                att["responseStatus"] = resp_s
-                updated = True
-                break
-        if not updated:
-            if acct_email:
-                attendees.append({"email": acct_email, "self": True, "responseStatus": resp_s})
-            else:
+        patched_ics = ""
+        put_hdrs: dict[str, str] = {}
+        for attempt in range(2):
+            st_get, hdr_get, raw_get = self._dav_request(account_id, "GET", item_url)
+            if st_get >= 400 or not raw_get:
                 raise gcal_provider.CalendarProviderError(
-                    "Could not identify user email for CalDAV RSVP.", status=400, code="self_attendee_missing"
+                    f"CalDAV rsvp_event lookup failed (HTTP {st_get})", status=st_get, code="api_error"
                 )
-        return self.upsert_event(
-            account_id, calendar_id, {"attendees": attendees},
-            event_id=event_id, send_updates=send_updates,
+            ics_txt = raw_get.decode("utf-8", errors="replace")
+            if not parse_ics_vevents(ics_txt):
+                raise gcal_provider.CalendarProviderError("CalDAV RSVP target has no VEVENT.", status=400, code="invalid_ics")
+            cur_etag = hdr_get.get("etag", "")
+            patched_ics = _patch_rsvp_in_ics(ics_txt, acct_email, new_partstat, recurrence_id=recurrence_id)
+            st_put, put_hdrs, _raw_p = self._dav_request(
+                account_id, "PUT", item_url, body=patched_ics,
+                content_type="text/calendar; charset=utf-8",
+                extra_headers=({"If-Match": cur_etag} if cur_etag else None),
+            )
+            if st_put == 412 and attempt == 0:
+                continue
+            if st_put == 412:
+                raise gcal_provider.CalendarProviderError(
+                    f"CalDAV RSVP PUT conflict (HTTP 412) for {account_id}/{calendar_id}/{item_id}",
+                    status=412, code="precondition_failed",
+                )
+            if st_put >= 400:
+                raise gcal_provider.CalendarProviderError(
+                    f"CalDAV RSVP PUT failed (HTTP {st_put})", status=st_put, code="api_error"
+                )
+            break
+
+        new_etag = put_hdrs.get("etag", "")
+        vevs = parse_ics_vevents(patched_ics)
+        target_vev = vevs[0] if vevs else None
+        if recurrence_id and vevs:
+            for v in vevs:
+                rp = v["props"].get("RECURRENCE-ID")
+                if rp:
+                    r_dt, r_all = _parse_ics_datetime(rp[1], rp[0], v.get("vtz_offsets"))
+                    if r_dt is not None and _rec_id_key(r_dt, r_all) == recurrence_id:
+                        target_vev = v
+                        break
+        out_id = f"{item_id}#{recurrence_id}" if recurrence_id else item_id
+        if target_vev is None:
+            return {"id": out_id, "etag": new_etag, "status": "confirmed"}
+        return _vevent_to_provider_dict(
+            target_vev, out_id, new_etag,
+            account_email=acct_email,
+            recurring_event_id=(item_id if recurrence_id else ""),
         )
 
     def freebusy(

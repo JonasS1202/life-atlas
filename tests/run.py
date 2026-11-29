@@ -963,7 +963,7 @@ class Mail(AtlasCase):
             self.assertIn("MAIL_WORK_*", init_out)
             env_file = os.path.join(self.brain, "_secrets", "mail.env")
             with open(env_file, "a", encoding="utf-8") as fh:
-                fh.write('MAIL_WORK_SSL="false"\n')
+                fh.write('MAIL_WORK_SSL="plain"\n')
 
             # 2. Test Read-Only `accounts`, `folders` (UTF-7 decoding), header-only `list`, server-side `search`, and 0-token `ingest`
             acc_out = self.atlas("mail", "accounts").stdout
@@ -2512,7 +2512,7 @@ class CoreV182SafetyAndRegressions(AtlasCase):
             fh.write("9.8.1\n")
         hk_b = os.path.join(up_b, "core", "hooks", "atlas_hook.py")
         hk_b_txt = self.read(hk_b).replace(
-            'open_conf = graph_engine.open_conflicts(BRAIN, CONFLICTS_FILE)',
+            'open_conf = _mod("graph_engine").open_conflicts(BRAIN, CONFLICTS_FILE)',
             'raise KeyError("simulated_inner_hook_bug")',
             1,
         )
@@ -2863,6 +2863,380 @@ class CoreV182SafetyAndRegressions(AtlasCase):
                 if m:
                     hits.append(f"{rel}:{lineno} ({m.group(0)})")
         self.assertEqual(hits, [], "Private data found in tracked public-repo files:\n  " + "\n  ".join(hits[:20]))
+
+    def test_v190_no_legacy_calendar_html_references(self):
+        """Recursive guard: zero legacy HTML calendar filename literals in tracked `*.md` (excluding CHANGELOG & upgrades)."""
+        forbidden = "calendar" + ".html"
+        res = self._git_cmd(REPO, "ls-files")
+        self.assertEqual(res.returncode, 0)
+        hits = []
+        for rel in res.stdout.splitlines():
+            rel = rel.strip()
+            if not rel or not rel.lower().endswith(".md"):
+                continue
+            if rel == "CHANGELOG.md" or rel.startswith("core/upgrades/"):
+                continue
+            full = os.path.join(REPO, rel)
+            if not os.path.isfile(full):
+                continue
+            txt = self.read(full)
+            for lineno, line in enumerate(txt.splitlines(), 1):
+                if forbidden in line.lower():
+                    hits.append(f"{rel}:{lineno}")
+        self.assertEqual(hits, [], "Legacy HTML calendar references found in docs:\n  " + "\n  ".join(hits))
+
+    def test_v190_hook_fast_path_latency_lazy_import_f6a_and_domain_unstick(self):
+        """Hook fast-path < 25ms, F8 lazy ImportError logged & caught by probe, F6a Turn-2 mtime check, and Domain-Unstick."""
+        # 1. Fast-Path latency on invocationNum=1 (strictly < 25ms median across 7 runs)
+        payload_inv1 = json.dumps({"conversationId": "fp-bench", "invocationNum": 1, "lastUserInput": "hi"})
+        times_ms = []
+        for _ in range(7):
+            t0 = time.perf_counter()
+            r = subprocess.run([sys.executable, "-I", self.hookf, "antigravity", "prompt"],
+                               input=payload_inv1, capture_output=True, text=True)
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(r.stdout, "")
+            self.assertEqual(r.stderr, "")
+        times_ms.sort()
+        med_ms = times_ms[len(times_ms) // 2]
+        self.assertLess(med_ms, 25.0, f"Hook fast-path median {med_ms:.1f}ms exceeded 25ms ({times_ms})")
+
+        # 2. F8: Missing lazy module (`workout_dsl.py`) does NOT affect fast-path, logs in prod, and fails under ATLAS_PROBE=1
+        wdsl_p = os.path.join(self.brain, "_atlas", "tools", "atlas_lib", "workout_dsl.py")
+        wdsl_bak = wdsl_p + ".bak"
+        os.rename(wdsl_p, wdsl_bak)
+        try:
+            r_fp = subprocess.run([sys.executable, "-I", self.hookf, "antigravity", "prompt"],
+                                  input=payload_inv1, capture_output=True, text=True)
+            self.assertEqual(r_fp.returncode, 0)
+            payload_inv0 = json.dumps({"conversationId": "f8-test", "invocationNum": 0, "lastUserInput": "hi", "workspacePaths": [self.root]})
+            r_probe = subprocess.run([sys.executable, "-I", self.hookf, "antigravity", "prompt"],
+                                     input=payload_inv0, capture_output=True, text=True,
+                                     env=dict(os.environ, ATLAS_PROBE="1"))
+            self.assertNotEqual(r_probe.returncode, 0, "ATLAS_PROBE=1 must fail-fast on lazy ImportError")
+            self.assertIn("ModuleNotFoundError", r_probe.stderr)
+            r_prod = subprocess.run([sys.executable, "-I", self.hookf, "antigravity", "prompt"],
+                                    input=payload_inv0, capture_output=True, text=True)
+            self.assertEqual(r_prod.returncode, 0, "Production hook must stay fail-open")
+            err_log = os.path.join(self.brain, "_atlas", "cache", "hook_errors.log")
+            self.assertTrue(os.path.isfile(err_log))
+            self.assertIn("ModuleNotFoundError", self.read(err_log))
+            os.remove(err_log)
+        finally:
+            os.rename(wdsl_bak, wdsl_p)
+
+        # 3. F6a Turn-2 mtime hook-error check + Charter §1.5 timeout suppression inside projects
+        hk = self._load_bound_hook("atlas_hook_v190_f6a")
+        proj_dir = os.path.join(self.root, "code", "shop")
+        os.makedirs(proj_dir, exist_ok=True)
+        self.page(
+            "projects/shop/README.md",
+            "---\nsummary: Shop repo\ntags: [project]\naliases: [ShopApp]\npath: code/shop\n---\n# Project: Shop\n",
+        )
+        hk.load_index()
+        # Turn 1 sets baseline last_error_log_mtime
+        hk.session_text(self.root, "f6a-sess", skip_pull=True)
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        os.makedirs(os.path.dirname(hk.ERR_LOG), exist_ok=True)
+        with open(hk.ERR_LOG, "w", encoding="utf-8") as fh:
+            for k in range(3):
+                fh.write(f"[{(now + dt.timedelta(seconds=k+1)).isoformat()}] warmup.pull: TimeoutExpired: timed out\n")
+        # Bump mtime forward explicitly so mtime > last_error_log_mtime even on coarse filesystems
+        future_t = time.time() + 5.0
+        os.utime(hk.ERR_LOG, (future_t, future_t))
+        p_out = hk.prompt_text("Wie ist das Wetter?", self.root, "f6a-sess")
+        self.assertIn("Hook warning", p_out)
+        self.assertIn("TimeoutExpired", p_out)
+
+        # Enter project mode -> transient timeouts suppressed, code crashes STILL surfaced
+        p_route = hk.prompt_text("weiter in ShopApp", self.root, "f6a-sess")
+        self.assertIn("Atlas route -> project 'Shop'", p_route)
+        with open(hk.ERR_LOG, "a", encoding="utf-8") as fh:
+            for k in range(3):
+                fh.write(f"[{(now + dt.timedelta(seconds=10+k)).isoformat()}] warmup.pull: TimeoutExpired: timed out\n")
+        os.utime(hk.ERR_LOG, (future_t + 5.0, future_t + 5.0))
+        p_in_to = hk.prompt_text("refactor auth helper", self.root, "f6a-sess")
+        self.assertNotIn("TimeoutExpired", p_in_to)
+
+        with open(hk.ERR_LOG, "a", encoding="utf-8") as fh:
+            fh.write(f"[{(now + dt.timedelta(seconds=30)).isoformat()}] prompt.graph: RuntimeError: broken_query\n")
+        os.utime(hk.ERR_LOG, (future_t + 10.0, future_t + 10.0))
+        p_in_crash = hk.prompt_text("check build script", self.root, "f6a-sess")
+        self.assertIn("Hook warning", p_in_crash)
+        self.assertIn("RuntimeError", p_in_crash)
+
+        # 4. Domain-Unstick: strong life-domain prompt from ROOT clears sticky project; coach_mode decays after 3 idle turns & on domain switch
+        p_unstick = hk.prompt_text("Zeig mir meine offenen To-Dos", self.root, "f6a-sess")
+        self.assertIn("Atlas tasks/calendar ->", p_unstick)
+        st_after_u = json.loads(self.read(hk.STATE))
+        self.assertNotIn("project", st_after_u["sessions"]["f6a-sess"])
+
+        p_coach = hk.prompt_text("Was trainiere ich heute im Training?", self.root, "f6a-sess")
+        self.assertIn("Atlas coach ->", p_coach)
+        self.assertEqual(json.loads(self.read(hk.STATE))["sessions"]["f6a-sess"].get("coach_mode"), "daily")
+        # 2 idle turns keep follow-up, 3rd idle turn clears coach_mode
+        p_i1 = hk.prompt_text("Interessant, danke!", self.root, "f6a-sess")
+        self.assertIn("active session follow-up", p_i1)
+        p_i2 = hk.prompt_text("Klingt gut.", self.root, "f6a-sess")
+        self.assertIn("active session follow-up", p_i2)
+        p_i3 = hk.prompt_text("Was anderes bitte.", self.root, "f6a-sess")
+        self.assertNotIn("active session follow-up", p_i3)
+        self.assertNotIn("coach_mode", json.loads(self.read(hk.STATE))["sessions"]["f6a-sess"])
+
+        # Re-enter coach_mode and switch domain immediately via Mail -> clears coach_mode on turn 1
+        hk.prompt_text("Was trainiere ich heute im Training?", self.root, "f6a-sess")
+        p_mail = hk.prompt_text("Check meine E-Mails im Posteingang", self.root, "f6a-sess")
+        self.assertIn("Atlas mail ->", p_mail)
+        self.assertNotIn("coach_mode", json.loads(self.read(hk.STATE))["sessions"]["f6a-sess"])
+
+    def test_v190_cli_pulse_trace_probe_diagnose_check_tokens_and_yaml_skills(self):
+        """`atlas.py trace` (0 state writes), `pulse`, `probe --diagnose`, `check --tokens` & multiline/quoted YAML skill descriptions."""
+        self.page(
+            "areas/finanzen/solar.md",
+            "---\nsummary: Photovoltaik Ertrag und Einspeisevergütung\ntags: [finance]\naliases: [Solaranlage]\n---\n"
+            "# Photovoltaik\n\nDetails zur Solaranlage.\n",
+        )
+        # Custom skills exercising unquoted, single-quoted, escaped double-quoted, and multiline `>` / `|` descriptions
+        for sname, fm_desc in (
+            ("sk-unquoted", "description: Unquoted skill summary text"),
+            ("sk-single", "description: 'Single quoted summary with : colon'"),
+            ("sk-escaped", 'description: "Escaped \\"quotes\\" inside description"'),
+            ("sk-folded", "description: >-\n  Folded multiline\n  skill description"),
+        ):
+            sp = os.path.join(self.brain, "skills", sname, "SKILL.md")
+            os.makedirs(os.path.dirname(sp), exist_ok=True)
+            with open(sp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(f"---\nname: {sname}\n{fm_desc}\n---\n# {sname}\n")
+
+        self.atlas("wire", "--agent", "antigravity", "--execute")
+        self.atlas("index")
+
+        # 1. `trace` is strictly read-only on state.json and surfaces leads + FTS5 bm25
+        st_path = os.path.join(self.brain, "_atlas", "state.json")
+        st_before = self.read(st_path)
+        tr_json = self.atlas("trace", "Wie läuft meine Solaranlage Photovoltaik?", "--json").stdout
+        tr = json.loads(tr_json)
+        self.assertEqual(self.read(st_path), st_before, "atlas.py trace MUST NOT mutate state.json")
+        self.assertTrue(any(l["rel"] == "areas/finanzen/solar.md" for l in tr["entity_leads"]), tr)
+        self.assertTrue(any(f["rel"] == "areas/finanzen/solar.md" for f in tr["fts5_scores"]), tr)
+
+        # 2. `pulse --all` runs idempotently and removes warmup_coach_sync.lock
+        lock_p = os.path.join(self.brain, "_atlas", "cache", "warmup_coach_sync.lock")
+        os.makedirs(os.path.dirname(lock_p), exist_ok=True)
+        with open(lock_p, "w", encoding="utf-8") as fh:
+            fh.write("12345\n")
+        p_out = self.atlas("pulse", "--all").stdout
+        self.assertIn("pulse warmup:", p_out)
+        self.assertIn("pulse coach-sync:", p_out)
+        self.assertIn("pulse cal-sync:", p_out)
+        self.assertIn("pulse mail-ingest:", p_out)
+        self.assertIn("pulse health-check:", p_out)
+        self.assertFalse(os.path.exists(lock_p))
+
+        # 3. `probe --diagnose` prints latency, git sync, .base/ integrity, hook_errors.log
+        pr_out = self.atlas("probe", "--agent", "antigravity", "--diagnose").stdout
+        self.assertIn("=== PROBE DIAGNOSE ===", pr_out)
+        self.assertIn("Hook latency", pr_out)
+        self.assertIn("Git sync:", pr_out)
+        self.assertIn(".base/ integrity:", pr_out)
+        self.assertIn("hook_errors.log (7d):", pr_out)
+
+        # 4. `check --tokens` accurately measures all YAML skill description styles & excludes `skills/` from orphans
+        chk_out = self.atlas("check", "--tokens", check=False).stdout
+        self.assertIn("=== TOKEN BUDGET BREAKDOWN", chk_out)
+        self.assertIn("ROUTER.md:", chk_out)
+        self.assertIn("Skill descriptions", chk_out)
+        self.assertNotIn("skills/sk-unquoted/SKILL.md", chk_out)
+        # Ensure all 4 custom skills contributed non-zero description lengths
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("atlas_ge_chk", os.path.join(REPO, "core", "tools", "atlas_lib", "graph_engine.py"))
+        ge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ge)
+        for sname in ("sk-unquoted", "sk-single", "sk-escaped", "sk-folded"):
+            fm = ge.parse_frontmatter(self.read(os.path.join(self.brain, "skills", sname, "SKILL.md")))
+            self.assertGreater(len(str(fm.get("description") or "")), 15, (sname, fm))
+
+    def test_v190_coach_cli_working_cp_sick_backfill_and_power_curve_180d(self):
+        """Coach v1.9.0 CLI: `set-profile --working-cp ...`, `note --sick`, `sync --backfill-peaks`, `power-curve.md` 180d + Capability Envelope."""
+        self.atlas("coach", "--init", "--execute")
+        self.atlas(
+            "coach", "set-profile",
+            "--working-cp", "295",
+            "--working-w-prime", "26.5",
+            "--working-cp-source", "field_test",
+            "--working-cp-ttl", "42",
+            "--working-cp-note", "Unit 2a: clean test",
+            "--indoor-cp-offset", "-18",
+            "--cda-drops", "0.265",
+            "--bike-weight", "7.6",
+            "--hr-max", "190",
+            "--auto-accept-field-tests", "yes",
+            "--execute",
+        )
+        prof_txt = self.read(os.path.join(self.brain, "coach", "profile.md"))
+        sys.path.insert(0, os.path.join(REPO, "core", "tools"))
+        from atlas_lib import coach_engine
+        p_info = coach_engine.parse_athlete_profile(prof_txt)
+        self.assertEqual(p_info["working_cp_w"], 295)
+        self.assertAlmostEqual(p_info["working_w_prime_kj"], 26.5, places=1)
+        self.assertEqual(p_info["working_cp_source"], "field_test")
+        self.assertTrue(p_info["working_cp_expires"])
+        self.assertIn("Unit 2a", p_info["working_cp_note"])
+        self.assertEqual(p_info["indoor_cp_offset_w"], -18)
+        self.assertAlmostEqual(p_info["cda_drops"], 0.265, places=3)
+        self.assertAlmostEqual(p_info["bike_weight_kg"], 7.6, places=2)
+        self.assertTrue(p_info["auto_accept_field_tests"])
+
+        # `coach note --sick` records `[sick]` in readiness.md without creating a phantom workout
+        self.atlas("coach", "note", "--sick", "--text", "Erkältung", "--execute")
+        rdy_txt = self.read(os.path.join(self.brain, "coach", "readiness.md"))
+        self.assertIn("[sick] Erkältung", rdy_txt)
+
+        # Seed dna.md with managed capability envelope markers + user prose
+        dna_p = os.path.join(self.brain, "coach", "dna.md")
+        with open(dna_p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("---\nsummary: DNA\ntags: [sport]\n---\n# Rider DNA\n\nCustom user prose stays.\n\n"
+                     "<!-- atlas:capability:start -->\nold\n<!-- atlas:capability:end -->\n")
+
+        # Sync rides spanning 10d, 150d (in 180d horizon!), and 250d (backfill candidate without stream)
+        today = dt.date.today()
+        d_10 = (today - dt.timedelta(days=10)).isoformat()
+        d_150 = (today - dt.timedelta(days=150)).isoformat()
+        d_250 = (today - dt.timedelta(days=250)).isoformat()
+        mock_f = os.path.join(self.tmp, "strava_v190.json")
+        with open(mock_f, "w", encoding="utf-8") as fh:
+            json.dump([
+                {"id": "88001", "start_date_local": f"{d_10}T17:00:00Z", "name": "Z2 Endurance",
+                 "sport_type": "Ride", "moving_time": 3600, "device_watts": True,
+                 "streams": {"watts": [210] * 3600, "heartrate": [138] * 3600}},
+                {"id": "88002", "start_date_local": f"{d_150}T10:00:00Z", "name": "Field-Test 3m + 12m All-Out",
+                 "sport_type": "Ride", "moving_time": 1800, "device_watts": True,
+                 "streams": {"watts": [410] * 180 + [150] * 600 + [320] * 720 + [150] * 300,
+                             "heartrate": [182] * 180 + [135] * 600 + [180] * 720 + [135] * 300}},
+                {"id": "88003", "start_date_local": f"{d_250}T10:00:00Z", "name": "Old Race No Stream",
+                 "sport_type": "Ride", "moving_time": 3600, "device_watts": True,
+                 "weighted_average_watts": 315, "average_watts": 285, "kilojoules": 1026},
+                {"id": "88004", "start_date_local": f"{d_10}T08:00:00Z", "name": "LSCT Warmup + Base",
+                 "sport_type": "Ride", "moving_time": 1020, "device_watts": True,
+                 "streams": {
+                     "watts": [160] * 360 + [220] * 360 + [265] * 180 + [0] * 120,
+                     "heartrate": [115] * 360 + [152] * 360 + [171] * 180 + [135] * 120,
+                 }},
+            ], fh)
+        sync_out = self.atlas("coach", "sync", "--mock-file", mock_f, "--days", "400", "--backfill-peaks", "--execute").stdout
+        self.assertIn("0/1 historical peak stream(s) backfilled", sync_out)
+        acts_v190 = json.loads(self.read(os.path.join(self.brain, "coach", "activities.json")))
+        a_lsct = next(a for a in acts_v190 if str(a.get("id")) == "88004")
+        self.assertIsInstance(a_lsct.get("lsct"), dict, f"coach sync must forward hr_max so LSCT detects: {a_lsct}")
+        self.assertEqual(a_lsct["lsct"].get("stage2_80pct_w"), 220)
+        self.assertEqual(a_lsct["lsct"].get("hrr_60s_bpm"), 36)
+        pc_txt = self.read(os.path.join(self.brain, "coach", "power-curve.md"))
+        self.assertIn("180d (Half-Yr)", pc_txt)
+        self.assertIn("Peak Provenance", pc_txt)
+        self.assertIn("Capability Envelope", pc_txt)
+        dna_after = self.read(dna_p)
+        self.assertIn("Custom user prose stays.", dna_after)
+        self.assertIn("Capability Envelope", dna_after)
+
+    def test_v190_update_wiring_optout_adopt_ics_and_todo_polish(self):
+        """Coach opt-out respected on `core-apply`, `charter.md` 3-way merge, orphan skill cleanup, `adopt` YAML/dedup, RFC-5545 ICS, and recurring todo earliest-open match."""
+        # 1. Coach opt-out: remove brain/coach and "coach" module -> core-apply MUST NOT recreate brain/coach/
+        coach_dir = os.path.join(self.brain, "coach")
+        if os.path.isdir(coach_dir):
+            shutil.rmtree(coach_dir)
+        st_p = os.path.join(self.brain, "_atlas", "state.json")
+        st_d = json.loads(self.read(st_p))
+        st_d["modules"] = [m for m in st_d.get("modules", []) if m != "coach"]
+        with open(st_p, "w", encoding="utf-8") as fh:
+            json.dump(st_d, fh)
+
+        up_dir = os.path.join(self.tmp, "up_v190_optout")
+        shutil.copytree(REPO, up_dir, ignore=shutil.ignore_patterns(".git", "__pycache__", "_atlas"))
+        with open(os.path.join(up_dir, "core", "VERSION"), "w", encoding="utf-8") as fh:
+            fh.write("9.9.0\n")
+        # Locally edit charter.md -> must be kept as `keep-local` in normal diff, forced only with `--hard`
+        ch_p = os.path.join(self.brain, "_atlas", "charter.md")
+        with open(ch_p, "a", encoding="utf-8") as fh:
+            fh.write("\n<!-- local charter note -->\n")
+        diff_norm = self.atlas("core-diff", "--source", up_dir).stdout
+        self.assertIn("kept: changed only in this Atlas: _atlas/charter.md", diff_norm)
+        diff_hard = self.atlas("core-diff", "--source", up_dir, "--hard").stdout
+        self.assertIn("update (forced --hard): _atlas/charter.md", diff_hard)
+
+        self.atlas("core-apply", "--source", up_dir, "--execute")
+        self.assertFalse(os.path.isdir(coach_dir), "core-apply MUST NOT recreate brain/coach/ after opt-out")
+
+        # 2. Wiring polish: user-scope Antigravity plugin distinct name + per-scope antigravity_router_copy + orphan skill & stale asset cleanup
+        tmp_home = os.path.join(self.tmp, "home_v190")
+        os.makedirs(tmp_home, exist_ok=True)
+        sk_tmp = os.path.join(self.brain, "skills", "temp-wired-skill")
+        os.makedirs(sk_tmp, exist_ok=True)
+        with open(os.path.join(sk_tmp, "SKILL.md"), "w", encoding="utf-8") as fh:
+            fh.write("---\nname: temp-wired-skill\ndescription: Temp skill\n---\n# Temp\n")
+        with open(os.path.join(sk_tmp, "extra.txt"), "w", encoding="utf-8") as fh:
+            fh.write("v1\n")
+        self.atlas("wire", "--agent", "antigravity", "--scope", "project", "--router-mode", "copy", "--user-home", tmp_home, "--execute")
+        self.atlas("wire", "--agent", "antigravity", "--scope", "user", "--router-mode", "copy", "--user-home", tmp_home, "--execute")
+        st_w = json.loads(self.read(st_p))
+        self.assertIsInstance(st_w.get("antigravity_router_copy"), dict)
+        self.assertIn("project", st_w["antigravity_router_copy"])
+        self.assertIn("user", st_w["antigravity_router_copy"])
+        user_plugins_dir = os.path.join(tmp_home, ".gemini", "config", "plugins")
+        user_plugs = os.listdir(user_plugins_dir)
+        self.assertTrue(any(p.endswith("-user") for p in user_plugs), user_plugs)
+
+        # Foreign user skill in .agents/skills MUST survive; deleted asset & removed Atlas skill MUST be cleaned up
+        foreign_sk = os.path.join(self.root, ".agents", "skills", "foreign-user-skill")
+        os.makedirs(foreign_sk, exist_ok=True)
+        with open(os.path.join(foreign_sk, "SKILL.md"), "w", encoding="utf-8") as fh:
+            fh.write("---\nname: foreign-user-skill\n---\n# Foreign\n")
+        os.remove(os.path.join(sk_tmp, "extra.txt"))
+        self.atlas("wire", "--agent", "antigravity", "--scope", "project", "--router-mode", "copy", "--user-home", tmp_home, "--execute")
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".agents", "skills", "temp-wired-skill", "extra.txt")))
+        shutil.rmtree(sk_tmp)
+        self.atlas("wire", "--agent", "antigravity", "--scope", "project", "--router-mode", "copy", "--user-home", tmp_home, "--execute")
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".agents", "skills", "temp-wired-skill")))
+        self.assertTrue(os.path.isdir(foreign_sk))
+
+        # 3. `adopt` safe YAML quoting + no silent overwrite of existing `learned-*.md`
+        rules_d = os.path.join(self.root, ".agents", "rules")
+        os.makedirs(rules_d, exist_ok=True)
+        r_file = os.path.join(rules_d, "my-rule.md")
+        with open(r_file, "w", encoding="utf-8") as fh:
+            fh.write("---\ntrigger: always_on\n---\n# Note: check #42 before deploy\n\nBody 1.\n")
+        self.atlas("adopt", "--execute")
+        first_dst = os.path.join(self.brain, "howto", "learned-my-rule.md")
+        self.assertTrue(os.path.isfile(first_dst))
+        # Second adopt with same rule filename -> writes learned-my-rule-2.md, keeping learned-my-rule.md intact!
+        with open(r_file, "w", encoding="utf-8") as fh:
+            fh.write("---\ntrigger: always_on\n---\n# Second rule: #99\n\nBody 2.\n")
+        self.atlas("adopt", "--execute")
+        second_dst = os.path.join(self.brain, "howto", "learned-my-rule-2.md")
+        self.assertTrue(os.path.isfile(second_dst))
+        self.assertIn("Body 1.", self.read(first_dst))
+        self.assertIn("Body 2.", self.read(second_dst))
+
+        # 4. `_write_ics` RFC-5545 escaping + `_resolve_todo_target` earliest-open recurring match
+        d_early = (dt.date.today() + dt.timedelta(days=1)).isoformat()
+        d_late = (dt.date.today() + dt.timedelta(days=8)).isoformat()
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Cal\ntags: [atlas, calendar]\n---\n# Calendar\n\n## Timeline\n\n"
+            f"- [ ] {d_early} [todo] Weekly review\n"
+            f"- [ ] {d_late} [todo] Weekly review\n"
+            f"- [ ] {d_early} [deadline] Tax, Q1; check\\file\n",
+        )
+        ics_out = os.path.join(self.tmp, "deadlines.ics")
+        self.atlas("deadlines", "--days", "30", "--ics", ics_out)
+        ics_txt = self.read(ics_out)
+        self.assertIn(r"Tax\, Q1\; check\\file", ics_txt)
+
+        # Marking recurring "Weekly review" done picks earliest open occurrence (`d_early`) without ambiguity failure!
+        self.atlas("todo", "done", "Weekly review")
+        cal_after = self.read(os.path.join(self.brain, "calendar", "README.md"))
+        self.assertIn(f"- [x] {d_early} [todo] Weekly review", cal_after)
+        self.assertIn(f"- [ ] {d_late} [todo] Weekly review", cal_after)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ when an area or rule appears or moves, this page changes in the same turn. Write
 1. **Pull the terms** out of the request, including screenshots: names, places, numbers (contract, customer, policy,
    plate, invoice), projects, devices, error texts, dates.
 2. **Search the headers first, open pages last.** Every page starts with `summary:` and `tags:`.
-   - `python -I _atlas/tools/atlas.py find <words>`: one line per page (path, summary, tags), best first;
+   - `python3 -I brain/_atlas/tools/atlas.py find <words>` (Windows: `python -I`): one line per page (path, summary, tags), best first;
    - or grep the headers directly: `^tags:.*versicherung`, `^summary:.*kfz`, `^aliases:.*lena`;
    - tag meanings and synonyms: `tags.md`. Then open only the two or three pages that fit.
 3. **Where to look**, if you know the kind of thing:

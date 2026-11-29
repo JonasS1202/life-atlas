@@ -1,16 +1,21 @@
 # Procedure: health check (`/atlas-check`)
 
-1. Run `python -I <ROOT>/brain/_atlas/tools/atlas.py index` (refreshes `_atlas/cache/index.sqlite`) and then
-   `atlas.py check`. It reports errors, warnings and info:
-   - **token budget**: router size (loads into every chat), memory notepad lines, `INDEX.md` size, total length of the
-     skill descriptions;
+1. Run `python3 -I <ROOT>/brain/_atlas/tools/atlas.py index` (Windows: `python -I`; refreshes `_atlas/cache/index.sqlite`)
+   and then `atlas.py check --tokens`. It reports errors, warnings, info, and exact token-budget telemetry:
+   - **token budget (`--tokens`)**: router size (core vs. personal, loads into every chat), YAML skill descriptions
+     total (quoted, unquoted, escaped, and multiline), `MEMORY.md` lines, `INDEX.md` size, and estimated Turn-1 hook cost;
+   - **hook health (`hook_errors.log`)**: inspects the last 7 days of `_atlas/cache/hook_errors.log` (code exceptions
+     and recurring timeouts `>= 3` surface as `WARN`);
    - **routing**: number of projects, ambiguous project names, project folders that no longer exist;
    - **structure & wiki graph**: broken links and `#section` anchors (outside code blocks), uncompiled or ambiguous
      `[[wikilinks]]`, pages not reachable from `INDEX.md`, horizontally isolated pages (`atlas.py link --scan`),
      missing local files in `sources:`, stale `verified:` dates (`> 365` days), identical pages;
-   - **safety**: credentials outside `_secrets/`, `_secrets/` tracked by Git, Git remote and last push;
+   - **safety**: credentials outside `_secrets/` (across all tracked text files), `_secrets/` tracked by Git, Git remote and last push;
    - **wiring**: agents wired, hooks registered, hook interpreter present; update age; overdue deadlines.
-2. For each agent the user uses, run `atlas.py probe --agent claude` / `--agent antigravity`: all three hooks must say OK.
+2. For each agent the user uses, run `atlas.py probe --diagnose` (or `--agent claude` / `--agent antigravity`): verifies
+   all hooks (`session`, `prompt`, `stop` dry-run) with fail-fast runtime checks, measures `invocationNum=0` vs. `1`
+   fast-path latency, reports Git-sync status, `.base/` integrity, and summarizes `hook_errors.log`. To debug why a
+   specific prompt routed or matched leads, run `atlas.py trace "<prompt>"` (0-token read-only).
 3. Fix what belongs to the grown layer right away (`atlas.py check --fix` compiles `[[wikilinks]]`, fixes moved-page
    links, and normalises tag synonyms): links; orphans (link them from their area or `INDEX.md`); duplicates (merge into
    one page and link); ambiguous project names (add distinct `aliases:`); a router personal part or `INDEX.md` that grew

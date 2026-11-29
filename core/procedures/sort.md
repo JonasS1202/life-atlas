@@ -19,7 +19,7 @@ Goal: everything in `inbox/` (or in a folder the user names) ends up where it be
      belong in Atlas; leave a pointer instead and ask the user where they want them.
    - **A dated event or conversation**: `journal/<year>/<YYYY-MM-DD>_<topic>.md`, plus the update on the area page.
    - **Credentials** in a document: copy them to `_secrets/` only if the user gave the document for that purpose;
-     otherwise ask once (charter §1.6).
+     otherwise ask once (charter §1.8).
 3. Move the item out of `inbox/` with Git (`git mv`) so history follows it. Nothing is deleted.
 4. Report in a short table: item → where it went → what changed (pages, `due:` dates). End with the `Atlas:` line.
 

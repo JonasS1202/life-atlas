@@ -573,8 +573,13 @@ def garmin_authenticate(
             if status == "needs_mfa":
                 import pickle
                 os.makedirs(os.path.dirname(state_file), exist_ok=True)
-                with open(state_file, "wb") as fh:
+                fd = os.open(state_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as fh:
                     pickle.dump(mfa_state, fh)
+                try:
+                    os.chmod(state_file, 0o600)
+                except OSError:
+                    pass
                 return False, "MFA_REQUIRED: Re-run with `--mfa-code <6-digit-code>` to finish Garmin login."
 
         dumped = client.garth.dumps() if hasattr(client, "garth") else client.client.dumps()
@@ -1432,32 +1437,48 @@ def parse_google_health_payloads(
         if hi_p is not None and 70.0 <= hi_p <= 100.0:
             _day(d_iso)["autonomic"]["spo2_max_pct"] = round(hi_p, 1)
 
-    # 7. Body Composition (`weight`, `body-fat`, `vo2-max`)
-    def _sample_date(st_obj: Any) -> str | None:
+    # 7. Body Composition (`weight`, `body-fat`, `vo2-max`) — chronologically earliest fasted morning sample per day wins
+    def _sample_date_and_ts(st_obj: Any) -> tuple[str | None, str]:
         if not isinstance(st_obj, dict):
-            return None
+            return None, ""
+        phys = str(st_obj.get("physicalTime") or "").strip()
         ct = st_obj.get("civilTime")
         if isinstance(ct, dict):
             d_c = health_engine.civil_date_dict_to_iso(ct.get("date"))
+            t_c = ct.get("time") if isinstance(ct.get("time"), dict) else {}
             if d_c:
-                return d_c
+                ts_k = phys or (
+                    f"{d_c}T{int(t_c.get('hours') or 0):02d}:{int(t_c.get('minutes') or 0):02d}:{int(t_c.get('seconds') or 0):02d}"
+                )
+                return d_c, ts_k
         off = health_engine.parse_utc_offset_seconds(st_obj.get("utcOffset") or eff_off_default)
-        loc = health_engine.utc_to_local_iso(st_obj.get("physicalTime"), off)
-        return loc[:10] if loc else None
+        loc = health_engine.utc_to_local_iso(phys, off)
+        return (loc[:10], phys or loc) if loc else (None, phys)
 
+    def _sample_date(st_obj: Any) -> str | None:
+        return _sample_date_and_ts(st_obj)[0]
+
+    weight_rows: list[tuple[str, str, float]] = []
     for dp in raw_bundle.get("weight") or []:
         obj = dp.get("weight") if isinstance(dp, dict) and isinstance(dp.get("weight"), dict) else {}
-        d_iso = _sample_date(obj.get("sampleTime"))
+        d_iso, ts_k = _sample_date_and_ts(obj.get("sampleTime"))
         wg = health_engine.safe_float(obj.get("weightGrams"))
         if d_iso and wg and 30000.0 <= wg <= 220000.0:
-            _day(d_iso)["body"].setdefault("weight_kg", round(wg / 1000.0, 2))
+            weight_rows.append((d_iso, ts_k, round(wg / 1000.0, 2)))
+    weight_rows.sort(key=lambda x: (x[0], x[1]))
+    for d_iso, _ts_k, w_kg in weight_rows:
+        _day(d_iso)["body"].setdefault("weight_kg", w_kg)
 
+    bf_rows: list[tuple[str, str, float]] = []
     for dp in raw_bundle.get("body_fat") or []:
         obj = dp.get("bodyFat") if isinstance(dp, dict) and isinstance(dp.get("bodyFat"), dict) else {}
-        d_iso = _sample_date(obj.get("sampleTime"))
+        d_iso, ts_k = _sample_date_and_ts(obj.get("sampleTime"))
         pct = health_engine.safe_float(obj.get("percentage"))
         if d_iso and pct is not None and 3.0 <= pct <= 55.0:
-            _day(d_iso)["body"].setdefault("body_fat_pct", round(pct, 1))
+            bf_rows.append((d_iso, ts_k, round(pct, 1)))
+    bf_rows.sort(key=lambda x: (x[0], x[1]))
+    for d_iso, _ts_k, pct in bf_rows:
+        _day(d_iso)["body"].setdefault("body_fat_pct", pct)
 
     for dp in raw_bundle.get("vo2_max") or []:
         obj = dp.get("vo2Max") if isinstance(dp, dict) and isinstance(dp.get("vo2Max"), dict) else {}
@@ -1465,6 +1486,38 @@ def parse_google_health_payloads(
         vm = health_engine.safe_float(obj.get("vo2Max"))
         if d_iso and vm is not None and 20.0 <= vm <= 100.0:
             _day(d_iso)["body"].setdefault("vo2max_watch", round(vm, 1))
+
+    # 7B. Optional Exercise DataPoints (`exercise` / `exercises`) when present in bundle
+    raw_exercises = list(raw_bundle.get("exercise") or []) + list(raw_bundle.get("exercises") or [])
+    for dp in raw_exercises:
+        obj = dp.get("exercise") if isinstance(dp, dict) and isinstance(dp.get("exercise"), dict) else (dp if isinstance(dp, dict) else {})
+        iv = obj.get("interval") if isinstance(obj.get("interval"), dict) else {}
+        st_u = iv.get("startTime") or obj.get("startTime")
+        en_u = iv.get("endTime") or obj.get("endTime")
+        off_s = health_engine.parse_utc_offset_seconds(iv.get("startUtcOffset") or eff_off_default)
+        loc_s = health_engine.utc_to_local_iso(st_u, off_s)
+        if not loc_s:
+            continue
+        d_iso = loc_s[:10]
+        t0 = health_engine.parse_iso_utc(st_u)
+        t1 = health_engine.parse_iso_utc(en_u)
+        dur_m = int(round((t1 - t0).total_seconds() / 60.0)) if (t0 and t1 and t1 > t0) else (health_engine.safe_int(obj.get("activeDurationMinutes")) or 0)
+        ex_type = str(obj.get("exerciseType") or obj.get("type") or obj.get("displayName") or "exercise").strip()
+        metrics = obj.get("metricsSummary") if isinstance(obj.get("metricsSummary"), dict) else {}
+        ex_item: dict[str, Any] = {
+            "type": ex_type,
+            "start_utc": st_u,
+            "end_utc": en_u,
+            "start_local": loc_s,
+            "duration_min": max(0, dur_m),
+        }
+        kcal = health_engine.safe_float(metrics.get("calories") or obj.get("calories"))
+        if kcal is not None and kcal > 0:
+            ex_item["calories"] = int(round(kcal))
+        avg_hr_ex = health_engine.safe_int(metrics.get("heartRateAvg") or obj.get("avgHeartRate"))
+        if avg_hr_ex is not None and avg_hr_ex > 30:
+            ex_item["avg_hr"] = avg_hr_ex
+        _day(d_iso).setdefault("exercises", []).append(ex_item)
 
     # 8. Daily Steps & Active Zone Minutes (`:dailyRollUp`)
     for dp in raw_bundle.get("steps_daily") or []:
@@ -1617,18 +1670,18 @@ def google_health_pull_biometrics(
     if not token:
         return {"ok": False, "source": "google_health", "days": [], "intraday": {}, "auth_error": auth_err or "refresh_expired"}
 
-    # 1. Reconciled daily & session streams (fast, paginated cleanly via AIP-160 filters)
-    max_p_daily = max(6, int(eff_days / 80) + 4)
+    # 1. Reconciled daily & session streams (fast, paginated cleanly via AIP-160 filters; up to 60 pages for 730d backfills)
+    max_p_daily = max(12, min(60, int(eff_days / 15) + 12))
     raw_bundle: dict[str, Any] = {
-        "sleep": _gh_reconcile_all(token, "sleep", f'sleep.interval.end_time >= "{start_iso}T00:00:00Z"', page_size=100, max_pages=max_p_daily),
+        "sleep": _gh_reconcile_all(token, "sleep", f'sleep.interval.end_time >= "{start_iso}T00:00:00Z"', page_size=100, max_pages=60),
         "daily_rhr": _gh_reconcile_all(token, "daily-resting-heart-rate", f'daily_resting_heart_rate.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
         "daily_hrv": _gh_reconcile_all(token, "daily-heart-rate-variability", f'daily_heart_rate_variability.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
         "daily_resp": _gh_reconcile_all(token, "daily-respiratory-rate", f'daily_respiratory_rate.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
         "daily_temp": _gh_reconcile_all(token, "daily-sleep-temperature-derivations", f'daily_sleep_temperature_derivations.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
         "daily_spo2": _gh_reconcile_all(token, "daily-oxygen-saturation", f'daily_oxygen_saturation.date >= "{start_iso}"', page_size=200, max_pages=max_p_daily),
-        "weight": _gh_reconcile_all(token, "weight", f'weight.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=200, max_pages=6),
-        "body_fat": _gh_reconcile_all(token, "body-fat", f'body_fat.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=200, max_pages=6),
-        "vo2_max": _gh_reconcile_all(token, "vo2-max", f'vo2_max.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=100, max_pages=4),
+        "weight": _gh_reconcile_all(token, "weight", f'weight.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=200, max_pages=60),
+        "body_fat": _gh_reconcile_all(token, "body-fat", f'body_fat.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=200, max_pages=60),
+        "vo2_max": _gh_reconcile_all(token, "vo2-max", f'vo2_max.sample_time.physical_time >= "{start_iso}T00:00:00Z"', page_size=100, max_pages=20),
         "steps_daily": [],
         "azm_daily": [],
         "steps_hourly": [],

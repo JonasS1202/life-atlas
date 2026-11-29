@@ -123,24 +123,30 @@ MAIL_ENV_TEMPLATE = """# Atlas Mail Credentials (brain/_secrets/mail.env)
 """
 
 
+_INVISIBLE_UNICODE_RX = re.compile(r"[\u034f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\xad]+")
+_IMAP_FLAG_ATOM_RX = re.compile(r"^\\?[A-Za-z0-9_.$&+-]+$")
+BULK_WRITE_THRESHOLD = 5
+
+
 class _HTMLStripper(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.parts: list[str] = []
-        self._skip = False
+        self._skip_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in ("style", "script", "head"):
-            self._skip = True
-        elif tag in ("p", "br", "div", "tr", "li", "h1", "h2", "h3", "h4"):
+        t = tag.lower()
+        if t in ("style", "script", "head"):
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and t in ("p", "br", "div", "tr", "li", "h1", "h2", "h3", "h4"):
             self.parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in ("style", "script", "head"):
-            self._skip = False
+        if tag.lower() in ("style", "script", "head"):
+            self._skip_depth = max(0, self._skip_depth - 1)
 
     def handle_data(self, data: str) -> None:
-        if not self._skip:
+        if self._skip_depth == 0:
             self.parts.append(data)
 
     def get_text(self) -> str:
@@ -217,18 +223,24 @@ def encode_imap_utf7(s: str) -> str:
 def decode_mime_header(value: str | None) -> str:
     if not value:
         return ""
-    parts = email.header.decode_header(value)
-    decoded: list[str] = []
-    for content, charset in parts:
-        if isinstance(content, bytes):
-            enc = charset or "utf-8"
-            try:
-                decoded.append(content.decode(enc, errors="replace"))
-            except LookupError:
-                decoded.append(content.decode("utf-8", errors="replace"))
-        else:
-            decoded.append(str(content))
-    return "".join(decoded).strip()
+    try:
+        parts = email.header.decode_header(value)
+    except Exception:
+        return str(value).strip()
+    try:
+        return str(email.header.make_header(parts)).strip()
+    except Exception:
+        decoded: list[str] = []
+        for content, charset in parts:
+            if isinstance(content, bytes):
+                enc = charset or "utf-8"
+                try:
+                    decoded.append(content.decode(enc, errors="replace"))
+                except LookupError:
+                    decoded.append(content.decode("utf-8", errors="replace"))
+            else:
+                decoded.append(str(content))
+        return "".join(decoded).strip()
 
 
 def load_accounts(env_path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -275,8 +287,32 @@ def load_accounts(env_path: Path | None = None) -> dict[str, dict[str, Any]]:
         allow_write_raw = str(acc.get("allow_write", "true")).strip().lower()
         acc["allow_write"] = allow_write_raw not in ("false", "0", "no", "off", "readonly")
         ssl_raw = str(acc.get("ssl", "true")).strip().lower()
-        acc["ssl"] = ssl_raw not in ("false", "0", "no", "off", "plain")
+        if ssl_raw in ("plain", "plaintext", "insecure"):
+            acc["ssl_mode"] = "plain"
+            acc["ssl"] = False
+        elif ssl_raw in ("false", "0", "no", "off", "starttls"):
+            acc["ssl_mode"] = "starttls"
+            acc["ssl"] = False
+        else:
+            acc["ssl_mode"] = "ssl"
+            acc["ssl"] = True
     return accounts
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True strictly for local loopback hosts (`127.0.0.1`, `::1`, `localhost`)."""
+    h = str(host or "").strip().lower().strip("[]")
+    return h in ("127.0.0.1", "::1", "localhost")
+
+
+def safe_logout(conn: imaplib.IMAP4 | None) -> None:
+    """Close an IMAP connection safely without masking earlier exceptions."""
+    if conn is None:
+        return
+    try:
+        conn.logout()
+    except Exception:
+        pass
 
 
 def connect_imap(acc: dict[str, Any]) -> imaplib.IMAP4:
@@ -292,11 +328,27 @@ def connect_imap(acc: dict[str, Any]) -> imaplib.IMAP4:
     if len(password.replace(" ", "")) == 16 and " " in password:
         password = password.replace(" ", "")
 
-    if acc.get("ssl", True):
-        ctx = ssl.create_default_context()
+    ssl_mode = str(acc.get("ssl_mode") or ("ssl" if acc.get("ssl", True) else "starttls")).strip().lower()
+    is_loopback = _is_loopback_host(host)
+    allow_plain_env = str(os.environ.get("ATLAS_MAIL_ALLOW_PLAINTEXT_LOCALHOST", "")).strip().lower() in ("1", "true", "yes")
+
+    ctx = ssl.create_default_context()
+    if ssl_mode == "ssl":
         conn: imaplib.IMAP4 = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=20)
+    elif ssl_mode == "plain":
+        if not is_loopback:
+            raise RuntimeError(
+                f"Klartext-IMAP (SSL='plain') ist aus Sicherheitsgründen nur für Loopback (127.0.0.1/::1/localhost) zulässig, nicht für '{host}'."
+            )
+        conn = imaplib.IMAP4(host, port, timeout=20)
     else:
         conn = imaplib.IMAP4(host, port, timeout=20)
+        if not (is_loopback and allow_plain_env):
+            try:
+                conn.starttls(ssl_context=ctx)
+            except Exception as exc:
+                safe_logout(conn)
+                raise RuntimeError(f"STARTTLS-Upgrade für {host}:{port} fehlgeschlagen: {exc}") from exc
     conn.login(user, password)
     return conn
 
@@ -325,18 +377,28 @@ def list_imap_folders(conn: imaplib.IMAP4) -> list[dict[str, str]]:
     if typ != "OK" or not data:
         return []
     folders: list[dict[str, str]] = []
-    pattern = re.compile(r'^\((?P<flags>[^)]*)\)\s+"?(?P<delim>[^"]+)"?\s+(?P<name>.+)$')
+    pat_line = re.compile(r'^\((?P<flags>[^)]*)\)\s+(?:"(?P<delim>[^"]*)"|NIL)\s+(?P<name>.+)$', re.I)
+    pat_lit = re.compile(r'^\((?P<flags>[^)]*)\)\s+(?:"(?P<delim>[^"]*)"|NIL)\s+\{\d+\}\s*$', re.I)
     for item in data:
         if not item:
             continue
-        line = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else str(item)
-        m = pattern.match(line)
-        if not m:
-            continue
-        flags = m.group("flags")
-        raw_name = m.group("name").strip()
-        if raw_name.startswith('"') and raw_name.endswith('"'):
-            raw_name = raw_name[1:-1]
+        if isinstance(item, tuple) and len(item) >= 2:
+            meta_b, lit_b = item[0], item[1]
+            meta_s = meta_b.decode("utf-8", errors="replace") if isinstance(meta_b, bytes) else str(meta_b)
+            m_lit = pat_lit.match(meta_s.strip())
+            if not m_lit:
+                continue
+            flags = m_lit.group("flags")
+            raw_name = lit_b.decode("utf-8", errors="replace") if isinstance(lit_b, bytes) else str(lit_b)
+        else:
+            line = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else str(item)
+            m = pat_line.match(line.strip())
+            if not m:
+                continue
+            flags = m.group("flags")
+            raw_name = m.group("name").strip()
+            if raw_name.startswith('"') and raw_name.endswith('"') and len(raw_name) >= 2:
+                raw_name = raw_name[1:-1].replace('\\"', '"').replace("\\\\", "\\")
         folders.append(
             {
                 "raw": raw_name,
@@ -431,28 +493,88 @@ def detect_trash_folder(conn: imaplib.IMAP4, acc: dict[str, Any]) -> tuple[str, 
     )
 
 
+def _extract_imap_paren_group(meta_text: str, keyword: str) -> str:
+    """Extract content inside `KEYWORD (...)` respecting quoted strings, escapes, and nested parens."""
+    m = re.search(rf"\b{re.escape(keyword)}\s*\(", meta_text, flags=re.IGNORECASE)
+    if not m:
+        return ""
+    start = m.end()
+    n = len(meta_text)
+    depth = 1
+    in_q = False
+    i = start
+    while i < n:
+        ch = meta_text[i]
+        if in_q:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_q = False
+        else:
+            if ch == '"':
+                in_q = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return meta_text[start:i]
+        i += 1
+    return meta_text[start:]
+
+
+def _tokenize_imap_list(raw_inner: str) -> list[str]:
+    """Split an IMAP parenthesized list into tokens, honoring quoted strings with spaces/parens/escapes."""
+    tokens: list[str] = []
+    n = len(raw_inner)
+    i = 0
+    while i < n:
+        while i < n and raw_inner[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if raw_inner[i] == '"':
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                ch = raw_inner[i]
+                if ch == "\\" and i + 1 < n:
+                    buf.append(raw_inner[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    i += 1
+                    break
+                buf.append(ch)
+                i += 1
+            tok = "".join(buf)
+            if tok:
+                tokens.append(tok)
+        else:
+            j = i
+            while j < n and not raw_inner[j].isspace():
+                j += 1
+            tok = raw_inner[i:j]
+            if tok:
+                tokens.append(tok)
+            i = j
+    return tokens
+
+
 def parse_imap_flags_and_labels(meta_text: str) -> tuple[list[str], list[str]]:
-    """Extract FLAGS and X-GM-LABELS lists from an IMAP FETCH response line."""
+    """Extract FLAGS and X-GM-LABELS lists from an IMAP FETCH response line (quote- & paren-safe)."""
     flags: list[str] = []
     labels: list[str] = []
 
-    m_flags = re.search(r"FLAGS\s*\(([^)]*)\)", meta_text, flags=re.IGNORECASE)
-    if m_flags:
-        raw_flags = m_flags.group(1).strip()
-        if raw_flags:
-            flags = [tok.strip() for tok in raw_flags.split() if tok.strip()]
+    raw_flags = _extract_imap_paren_group(meta_text, "FLAGS").strip()
+    if raw_flags:
+        flags = [tok.strip() for tok in raw_flags.split() if tok.strip()]
 
-    m_labels = re.search(r"X-GM-LABELS\s*\(([^)]*)\)", meta_text, flags=re.IGNORECASE)
-    if m_labels:
-        raw_labels = m_labels.group(1).strip()
-        if raw_labels:
-            try:
-                lex = shlex.shlex(raw_labels, posix=True)
-                lex.whitespace_split = True
-                tokens = list(lex)
-            except Exception:
-                tokens = raw_labels.split()
-            labels = [decode_imap_utf7(t) for t in tokens if t]
+    raw_labels = _extract_imap_paren_group(meta_text, "X-GM-LABELS").strip()
+    if raw_labels:
+        tokens = _tokenize_imap_list(raw_labels)
+        labels = [decode_imap_utf7(t) for t in tokens if t]
 
     return flags, labels
 
@@ -558,9 +680,8 @@ def _unique_attachment_path(save_dir: Path, safe_name: str, reserved: set[str] |
     return save_dir / cand_name
 
 
-def parse_ics_events(ics_bytes: bytes) -> list[dict[str, str]]:
-    """Parse top-level RFC 5545 VEVENT summaries (ignoring nested VALARM props) in 0 tokens."""
-    text = ics_bytes.decode("utf-8", errors="replace")
+def _parse_ics_events_fallback(text: str) -> list[dict[str, str]]:
+    """Standalone stack-based RFC 5545 VEVENT parser (fallback when `atlas_lib.caldav_provider` is unavailable)."""
     unfolded = re.sub(r"\r?\n[ \t]", "", text)
     events: list[dict[str, str]] = []
     stack: list[str] = []
@@ -594,6 +715,29 @@ def parse_ics_events(ics_bytes: bytes) -> list[dict[str, str]]:
         if prop in ("SUMMARY", "DTSTART", "DTEND", "LOCATION", "UID"):
             cur[prop.lower()] = _unescape_ics_val(val)
     return events
+
+
+def parse_ics_events(ics_bytes: bytes) -> list[dict[str, str]]:
+    """Parse top-level RFC 5545 VEVENT summaries via shared `caldav_provider` parser (standalone fallback included)."""
+    text = ics_bytes.decode("utf-8", errors="replace")
+    try:
+        from atlas_lib import caldav_provider as _cp  # type: ignore[import-not-found]
+
+        vevs = _cp.parse_ics_vevents(text)
+        out: list[dict[str, str]] = []
+        for vev in vevs:
+            props = vev.get("props") or {}
+            ev: dict[str, str] = {}
+            for prop in ("SUMMARY", "DTSTART", "DTEND", "LOCATION", "UID"):
+                pair = props.get(prop)
+                if pair:
+                    val_un = _cp._ics_unescape(pair[1])
+                    ev[prop.lower()] = re.sub(r"[\r\n]+", " ", val_un).strip()
+            if ev:
+                out.append(ev)
+        return out
+    except Exception:
+        return _parse_ics_events_fallback(text)
 
 
 def extract_body_and_attachments(
@@ -784,6 +928,82 @@ def _get_mailbox_uidvalidity(conn: imaplib.IMAP4, raw_folder: str) -> str:
     return "1"
 
 
+def _parse_batch_fetch_response(
+    msg_data: list[Any],
+    expected_uids: list[str],
+) -> dict[str, tuple[bytes, list[str], list[str]]]:
+    """Parse multi-message `imaplib` `UID FETCH` output into `{uid_str: (raw_bytes, flags, labels)}`."""
+    grouped: list[tuple[list[str], bytes]] = []
+    for item in msg_data or []:
+        if not item:
+            continue
+        if isinstance(item, tuple):
+            meta_s = item[0].decode("utf-8", errors="replace") if len(item) >= 1 and isinstance(item[0], bytes) else ""
+            raw_b = item[1] if len(item) >= 2 and isinstance(item[1], bytes) else None
+            if raw_b is not None:
+                grouped.append(([meta_s], raw_b))
+            elif meta_s and grouped:
+                grouped[-1][0].append(meta_s)
+        elif isinstance(item, bytes):
+            if grouped:
+                grouped[-1][0].append(item.decode("utf-8", errors="replace"))
+
+    out: dict[str, tuple[bytes, list[str], list[str]]] = {}
+    for idx_g, (meta_chunks, raw_b) in enumerate(grouped):
+        meta_text = " ".join(meta_chunks)
+        m_uid = re.search(r"\bUID\s+(\d+)\b", meta_text, re.I)
+        if m_uid:
+            u_str = m_uid.group(1)
+        elif len(expected_uids) == 1 and idx_g == 0:
+            u_str = str(expected_uids[0])
+        elif idx_g < len(expected_uids):
+            u_str = str(expected_uids[idx_g])
+        else:
+            continue
+        flags, labels = parse_imap_flags_and_labels(meta_text)
+        out[u_str] = (raw_b, flags, labels)
+    return out
+
+
+def _batch_uid_fetch(
+    conn: imaplib.IMAP4,
+    uids: list[str],
+    fetch_spec: str,
+    batch_size: int = 40,
+) -> dict[str, tuple[bytes, list[str], list[str]]]:
+    """Batch `UID FETCH` in 25–50er chunks instead of N+1 roundtrips (with safe per-UID fallback on partial miss)."""
+    if not uids:
+        return {}
+    step = max(1, min(50, int(batch_size or 40)))
+    fetched: dict[str, tuple[bytes, list[str], list[str]]] = {}
+    for i in range(0, len(uids), step):
+        chunk = [str(u) for u in uids[i : i + step]]
+        uid_set = ",".join(chunk)
+        chunk_parsed: dict[str, tuple[bytes, list[str], list[str]]] = {}
+        try:
+            typ, msg_data = conn.uid("fetch", uid_set, fetch_spec)
+            if typ == "OK" and msg_data:
+                chunk_parsed = _parse_batch_fetch_response(msg_data, chunk)
+                fetched.update(chunk_parsed)
+        except Exception:
+            chunk_parsed = {}
+
+        # Per-UID fallback only if server failed or dropped entries inside multi-UID chunk
+        if len(chunk) > 1 and len(chunk_parsed) < len(chunk):
+            for u_str in chunk:
+                if u_str in fetched:
+                    continue
+                try:
+                    t1, m1 = conn.uid("fetch", u_str, fetch_spec)
+                    if t1 == "OK" and m1:
+                        raw_b, flgs, lbls = _extract_fetch_parts(m1)
+                        if raw_b is not None:
+                            fetched[u_str] = (raw_b, flgs, lbls)
+                except Exception:
+                    continue
+    return fetched
+
+
 def fetch_messages_in_folder(
     conn: imaplib.IMAP4,
     folder: str,
@@ -793,10 +1013,13 @@ def fetch_messages_in_folder(
     flagged_only: bool = False,
     caps: set[str] | None = None,
     headers_only: bool = False,
+    must_exist: bool = True,
 ) -> list[dict[str, Any]]:
-    raw_folder, _ = resolve_folder_name(conn, folder, must_exist=False)
+    raw_folder, disp_folder = resolve_folder_name(conn, folder, must_exist=must_exist)
     typ, _ = conn.select(quote_folder(raw_folder), readonly=True)
     if typ != "OK":
+        if must_exist:
+            raise RuntimeError(f"Ordner '{disp_folder}' konnte nicht im Lesemodus geöffnet werden.")
         return []
 
     if caps is None:
@@ -822,23 +1045,25 @@ def fetch_messages_in_folder(
 
     if headers_only:
         body_spec = f"BODY.PEEK[HEADER.FIELDS ({HEADER_PEEK_FIELDS})]"
+        chunk_sz = 50
     else:
         body_spec = "BODY.PEEK[]"
+        chunk_sz = 25
     fetch_spec = f"(FLAGS X-GM-LABELS {body_spec})" if has_gm_labels else f"(FLAGS {body_spec})"
 
+    ordered_uids = list(reversed(uids))
+    batch_map = _batch_uid_fetch(conn, ordered_uids, fetch_spec, batch_size=chunk_sz)
     results: list[dict[str, Any]] = []
-    # Fetch in reverse chronological order (newest UID first)
-    for uid in reversed(uids):
-        typ, msg_data = conn.uid("fetch", uid, fetch_spec)
-        if typ != "OK" or not msg_data:
+    for uid in ordered_uids:
+        entry = batch_map.get(uid)
+        if not entry:
             continue
-        raw_bytes, flags, labels = _extract_fetch_parts(msg_data)
-        if raw_bytes is not None:
-            parsed = parse_message_bytes(uid, raw_folder, raw_bytes, flags=flags, labels=labels)
-            if headers_only:
-                msg_hdr = email.message_from_bytes(raw_bytes)
-                parsed["content_type"] = msg_hdr.get_content_type().lower()
-            results.append(parsed)
+        raw_bytes, flags, labels = entry
+        parsed = parse_message_bytes(uid, raw_folder, raw_bytes, flags=flags, labels=labels)
+        if headers_only:
+            msg_hdr = email.message_from_bytes(raw_bytes)
+            parsed["content_type"] = msg_hdr.get_content_type().lower()
+        results.append(parsed)
     return results
 
 
@@ -849,7 +1074,7 @@ def fetch_uid_previews(
     caps: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Fetch lightweight headers + FLAGS + X-GM-LABELS in readonly=True mode
+    Fetch lightweight headers + FLAGS + X-GM-LABELS in readonly=True mode via batched `UID FETCH`
     to display a safe Pre-Flight Preview before any write operation.
     """
     typ, _ = conn.select(quote_folder(raw_folder), readonly=True)
@@ -865,18 +1090,16 @@ def fetch_uid_previews(
         else "(FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID)])"
     )
 
+    str_uids = [str(u) for u in uids]
+    batch_map = _batch_uid_fetch(conn, str_uids, fetch_spec, batch_size=40)
     previews: list[dict[str, Any]] = []
-    for uid in uids:
-        typ, msg_data = conn.uid("fetch", str(uid), fetch_spec)
-        if typ != "OK" or not msg_data or msg_data == [None]:
+    for uid in str_uids:
+        entry = batch_map.get(uid)
+        if not entry:
             raise RuntimeError(
                 f"Nachricht mit UID {uid} wurde im Ordner '{decode_imap_utf7(raw_folder)}' nicht gefunden."
             )
-        raw_bytes, flags, labels = _extract_fetch_parts(msg_data)
-        if raw_bytes is None:
-            raise RuntimeError(
-                f"Nachricht mit UID {uid} existiert im Ordner '{decode_imap_utf7(raw_folder)}' nicht."
-            )
+        raw_bytes, flags, labels = entry
         msg = email.message_from_bytes(raw_bytes)
         subject = decode_mime_header(msg.get("Subject")) or "(Kein Betreff)"
         from_hdr = decode_mime_header(msg.get("From")) or "(Unbekannter Absender)"
@@ -885,7 +1108,7 @@ def fetch_uid_previews(
         msg_id = decode_mime_header(msg.get("Message-ID"))
         previews.append(
             {
-                "uid": str(uid),
+                "uid": uid,
                 "folder": decode_imap_utf7(raw_folder),
                 "date": date_hdr,
                 "from": from_hdr,
@@ -916,19 +1139,28 @@ def normalize_uids(raw_uids: list[str]) -> list[str]:
 
 
 def normalize_flag_list(raw_items: list[str] | str | None) -> list[str]:
-    """Normalize user-specified IMAP flags (resolving aliases like 'seen' -> '\\Seen')."""
+    """Normalize and RFC-3501-validate user-specified IMAP flags (resolving aliases like 'seen' -> '\\Seen')."""
     if not raw_items:
         return []
     items = [raw_items] if isinstance(raw_items, str) else list(raw_items)
     flags: list[str] = []
     for item in items:
-        for part in re.split(r"[,\s]+", item.strip()):
+        s_item = str(item)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in s_item):
+            raise ValueError(
+                f"Ungültiges IMAP-Flag/Keyword {s_item!r}: Steuerzeichen (CR/LF/NUL) sind nach RFC 3501 verboten."
+            )
+        for part in re.split(r"[, ]+", s_item.strip()):
             if not part:
                 continue
             low = part.lower().lstrip("\\")
             if low in STANDARD_FLAG_ALIASES:
                 canon = STANDARD_FLAG_ALIASES[low]
             else:
+                if not _IMAP_FLAG_ATOM_RX.fullmatch(part):
+                    raise ValueError(
+                        f"Ungültiges IMAP-Flag/Keyword: '{part}' (erlaubt sind nur RFC-3501-Atoms wie \\Seen oder $Important)."
+                    )
                 canon = part
             if canon not in flags:
                 flags.append(canon)
@@ -971,13 +1203,15 @@ def enforce_write_safety_gate(
     assume_yes: bool = False,
     json_mode: bool = False,
     interactive: bool = False,
+    allow_bulk: bool = False,
 ) -> bool:
     """
     Multi-stage Safety Gate for all write operations:
     1. Checks account-level write permission (MAIL_<ID>_ALLOW_WRITE).
     2. Prints a detailed Pre-Flight Preview of all affected messages.
     3. Stops if --dry-run is active.
-    4. Requires explicit confirmation (--yes flag after user approval in chat, or -i/--interactive prompt).
+    4. Enforces Bulk-Write-Guard (>5 UIDs require explicit --allow-bulk).
+    5. Requires explicit confirmation (--yes flag after user approval in chat, or -i/--interactive prompt).
     Returns True if execution is approved, False otherwise.
     """
     if not acc.get("allow_write", True):
@@ -1019,6 +1253,33 @@ def enforce_write_safety_gate(
             )
         else:
             print("ℹ️  [DRY-RUN] Vorschau beendet. Es wurden KEINE Änderungen am Postfach vorgenommen.")
+        return False
+
+    if len(previews) > BULK_WRITE_THRESHOLD and not allow_bulk:
+        bulk_msg = (
+            f"BULK-WRITE-GUARD: Diese Schreiboperation betrifft {len(previews)} E-Mails "
+            f"(Limit ohne Bestätigung: {BULK_WRITE_THRESHOLD}). "
+            f"Prüfe die Liste sorgfältig und übergib zusätzlich '--allow-bulk', um den Bulk-Eingriff freizugeben."
+        )
+        if json_mode:
+            print(
+                json.dumps(
+                    {
+                        "status": "BULK_GUARD_REQUIRED",
+                        "message": bulk_msg,
+                        "account": acc["id"],
+                        "action": action_title,
+                        "details": action_details,
+                        "affected_count": len(previews),
+                        "bulk_threshold": BULK_WRITE_THRESHOLD,
+                        "affected_messages": previews,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"🛑 {bulk_msg}", file=sys.stderr)
         return False
 
     if assume_yes:
@@ -1142,8 +1403,31 @@ def resolve_account(accounts: dict[str, dict[str, Any]], requested: str | None) 
     return next(iter(accounts.values()))
 
 
+def _write_secrets_0600_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
 def cmd_init(args: argparse.Namespace) -> int:
-    """Create or extend <ROOT>/brain/_secrets/mail.env with chmod 600."""
+    """Create or extend <ROOT>/brain/_secrets/mail.env atomically with chmod 600."""
     SECRETS_PATH.parent.mkdir(parents=True, exist_ok=True)
     acc_id = re.sub(r"[^A-Z0-9_]", "_", (args.account or "MAIN").upper()).strip("_") or "MAIN"
     block = (
@@ -1155,11 +1439,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         f"MAIL_{acc_id}_ALLOW_WRITE=\"true\"\n"
     )
     if not SECRETS_PATH.exists():
-        SECRETS_PATH.write_text(MAIL_ENV_TEMPLATE + block, encoding="utf-8")
-        try:
-            os.chmod(SECRETS_PATH, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:
-            pass
+        _write_secrets_0600_atomic(SECRETS_PATH, MAIL_ENV_TEMPLATE + block)
         print(f"✅ {SECRETS_PATH} angelegt (chmod 600) mit Account-Block MAIL_{acc_id}_*.")
         return 0
 
@@ -1168,11 +1448,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"ℹ️  {SECRETS_PATH} enthält bereits MAIL_{acc_id}_*. Nutze --account <NEUE_ID> für ein weiteres Konto.")
         return 0
 
-    SECRETS_PATH.write_text(existing.rstrip() + "\n" + block, encoding="utf-8")
-    try:
-        os.chmod(SECRETS_PATH, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
+    _write_secrets_0600_atomic(SECRETS_PATH, existing.rstrip() + "\n" + block)
     print(f"✅ Account-Block MAIL_{acc_id}_* zu {SECRETS_PATH} hinzugefügt.")
     return 0
 
@@ -1196,7 +1472,7 @@ def cmd_accounts(args: argparse.Namespace) -> int:
                 if typ == "OK" and data and data[0]:
                     inbox_count = data[0].decode("ascii", errors="replace")
                 status = "OK"
-                conn.logout()
+                safe_logout(conn)
             except Exception as e:
                 status = f"ERROR: {e}"
         write_mode = "WRITE_ENABLED (gated)" if acc.get("allow_write", True) else "STRICT_READONLY"
@@ -1224,7 +1500,7 @@ def cmd_folders(args: argparse.Namespace) -> int:
                     count = data[0].decode("ascii", errors="replace")
             print(f"{f['name']:<40} (raw: {f['raw']:<35}) | msgs: {count:<6} | flags: {f['flags']}")
     finally:
-        conn.logout()
+        safe_logout(conn)
     return 0
 
 
@@ -1275,7 +1551,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             if m["snippet"]:
                 print(f"  Auszug:  {m['snippet']}")
     finally:
-        conn.logout()
+        safe_logout(conn)
     return 0
 
 
@@ -1292,15 +1568,14 @@ def cmd_read(args: argparse.Namespace) -> int:
         fetch_spec = "(FLAGS X-GM-LABELS BODY.PEEK[])" if "X-GM-EXT-1" in caps else "(FLAGS BODY.PEEK[])"
         save_dir = Path(args.save_attachments) if args.save_attachments else None
         raw_uids = args.uid if isinstance(args.uid, list) else [args.uid]
-        uids = [str(u).strip() for part in raw_uids for u in str(part).split(",") if str(u).strip()]
+        uids = normalize_uids([str(u) for u in raw_uids])
+        batch_map = _batch_uid_fetch(conn, uids, fetch_spec, batch_size=25)
         parsed_items: list[dict[str, Any]] = []
         for u_str in uids:
-            typ, msg_data = conn.uid("fetch", u_str, fetch_spec)
-            if typ != "OK" or not msg_data:
+            entry = batch_map.get(u_str)
+            if not entry:
                 raise RuntimeError(f"Nachricht UID {u_str} nicht gefunden.")
-            raw_bytes, flags, labels = _extract_fetch_parts(msg_data)
-            if raw_bytes is None:
-                raise RuntimeError(f"Keine RFC822-Daten für UID {u_str} erhalten.")
+            raw_bytes, flags, labels = entry
             parsed_items.append(
                 parse_message_bytes(
                     u_str,
@@ -1338,7 +1613,7 @@ def cmd_read(args: argparse.Namespace) -> int:
             print(parsed["body"])
         return 0
     finally:
-        conn.logout()
+        safe_logout(conn)
 
 
 def _build_server_uid_search_criteria(query: str, since: str | None = None) -> str | None:
@@ -1367,6 +1642,27 @@ def _message_matches_query(m: dict[str, Any], q_low: str) -> bool:
     )
 
 
+def _message_sort_ts(m: dict[str, Any]) -> float:
+    """Parse message ISO/RFC2822 date into a comparable UTC epoch float for chronological sorting."""
+    raw = str(m.get("date") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        d = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return d.astimezone(dt.timezone.utc).timestamp()
+    except ValueError:
+        pass
+    try:
+        d2 = email.utils.parsedate_to_datetime(raw)
+        if d2.tzinfo is None:
+            d2 = d2.replace(tzinfo=dt.timezone.utc)
+        return d2.astimezone(dt.timezone.utc).timestamp()
+    except Exception:
+        return 0.0
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     accounts = load_accounts()
     acc = resolve_account(accounts, args.account)
@@ -1376,44 +1672,61 @@ def cmd_search(args: argparse.Namespace) -> int:
     try:
         caps = get_server_capabilities(conn)
         has_gm_labels = "X-GM-EXT-1" in caps
-        raw_folder, _ = resolve_folder_name(conn, args.folder, must_exist=False)
+        raw_folder, disp_folder = resolve_folder_name(conn, args.folder, must_exist=True)
 
         msgs: list[dict[str, Any]] | None = None
         server_crit = _build_server_uid_search_criteria(args.query, since=since_arg)
+        used_server_search = False
+        typ_sel, _ = conn.select(quote_folder(raw_folder), readonly=True)
+        if typ_sel != "OK":
+            raise RuntimeError(f"Ordner '{disp_folder}' konnte nicht im Lesemodus geöffnet werden.")
+
+        cand_uids: list[str] | None = None
         if server_crit is not None:
             try:
-                typ_sel, _ = conn.select(quote_folder(raw_folder), readonly=True)
-                if typ_sel == "OK":
-                    typ_s, s_data = conn.uid("search", None, server_crit)
+                typ_s, s_data = conn.uid("search", None, server_crit)
+                if typ_s == "OK" and s_data is not None:
+                    cand_uids = [u.decode("ascii") for u in (s_data[0] or b"").split()] if s_data else []
+                    used_server_search = True
+            except Exception:
+                cand_uids = None
+        else:
+            # Non-ASCII query: attempt RFC 3501 `CHARSET UTF-8` server search first, fall back cleanly on BAD/NO
+            q_clean = args.query.strip()
+            if q_clean and not any(ord(c) < 0x20 for c in q_clean):
+                esc_u = q_clean.replace("\\", "\\\\").replace('"', '\\"')
+                or_u = f'OR OR SUBJECT "{esc_u}" FROM "{esc_u}" OR TO "{esc_u}" TEXT "{esc_u}"'
+                crit_u = f"(SINCE {_format_imap_since(since_arg)} {or_u})" if since_arg else f"({or_u})"
+                try:
+                    typ_s, s_data = conn.uid("search", "UTF-8", crit_u.encode("utf-8"))  # type: ignore[arg-type]
                     if typ_s == "OK" and s_data is not None:
                         cand_uids = [u.decode("ascii") for u in (s_data[0] or b"").split()] if s_data else []
-                        if args.scan_limit > 0:
-                            cand_uids = cand_uids[-args.scan_limit:]
-                        fetch_spec = "(FLAGS X-GM-LABELS BODY.PEEK[])" if has_gm_labels else "(FLAGS BODY.PEEK[])"
-                        fetched: list[dict[str, Any]] = []
-                        for uid in reversed(cand_uids):
-                            t_f, m_data = conn.uid("fetch", uid, fetch_spec)
-                            if t_f != "OK" or not m_data:
-                                continue
-                            raw_b, flgs, lbls = _extract_fetch_parts(m_data)
-                            if raw_b is not None:
-                                fetched.append(parse_message_bytes(uid, raw_folder, raw_b, flags=flgs, labels=lbls))
-                        # If UID SEARCH returned 0 hits, check if user might be matching a label or attachment filename
-                        # on a small mailbox; only keep empty result directly unless X-GM-LABELS / filename fallback applies.
-                        msgs = fetched
-            except Exception:
-                msgs = None
+                        used_server_search = True
+                except Exception:
+                    cand_uids = None
+
+        if cand_uids is not None:
+            if args.scan_limit > 0:
+                cand_uids = cand_uids[-args.scan_limit:]
+            fetch_spec = "(FLAGS X-GM-LABELS BODY.PEEK[])" if has_gm_labels else "(FLAGS BODY.PEEK[])"
+            ordered_cands = list(reversed(cand_uids))
+            batch_map = _batch_uid_fetch(conn, ordered_cands, fetch_spec, batch_size=25)
+            msgs = [
+                parse_message_bytes(uid, raw_folder, batch_map[uid][0], flags=batch_map[uid][1], labels=batch_map[uid][2])
+                for uid in ordered_cands
+                if uid in batch_map
+            ]
 
         if msgs is None:
             msgs = fetch_messages_in_folder(
-                conn, folder=args.folder, limit=args.scan_limit, since=since_arg, caps=caps, headers_only=False
+                conn, folder=args.folder, limit=args.scan_limit, since=since_arg, caps=caps, headers_only=False, must_exist=True
             )
 
         matched = [m for m in msgs if _message_matches_query(m, q)]
-        # Fallback if server-side TEXT/SUBJECT/FROM/TO missed an attachment filename or Gmail label
-        if not matched and server_crit is not None and (has_gm_labels or "." in q):
+        # Fallback if server-side search missed decoded MIME headers, attachment filenames, or labels (works on non-Gmail too!)
+        if not matched and used_server_search:
             fallback_msgs = fetch_messages_in_folder(
-                conn, folder=args.folder, limit=min(args.scan_limit, 100), since=since_arg, caps=caps, headers_only=False
+                conn, folder=args.folder, limit=min(args.scan_limit, 100), since=since_arg, caps=caps, headers_only=False, must_exist=True
             )
             matched = [m for m in fallback_msgs if _message_matches_query(m, q)]
 
@@ -1429,7 +1742,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             print(f"- UID {m['uid']} | {m['date']} | Von: {m['from']} | Betreff: {m['subject']}{att_str}{lbl_str}")
             print(f"  Auszug: {m['snippet']}")
     finally:
-        conn.logout()
+        safe_logout(conn)
     return 0
 
 
@@ -1467,7 +1780,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         all_messages: list[dict[str, Any]] = []
         for raw_folder in target_folders:
             msgs = fetch_messages_in_folder(
-                conn, folder=raw_folder, limit=args.limit, since=args.since, caps=caps
+                conn, folder=raw_folder, limit=args.limit, since=args.since, caps=caps, must_exist=False
             )
             for m in msgs:
                 key = m["message_id"] or f"{m['folder']}:{m['uid']}"
@@ -1476,7 +1789,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 seen_msg_ids.add(key)
                 all_messages.append(m)
 
-        all_messages.sort(key=lambda x: x.get("date") or "", reverse=True)
+        all_messages.sort(key=_message_sort_ts, reverse=True)
         if args.out:
             out_path = Path(args.out)
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1497,7 +1810,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 print(f"Betreff: {m['subject']}{att_str}")
                 print(f"Auszug:  {m['snippet']}")
     finally:
-        conn.logout()
+        safe_logout(conn)
     return 0
 
 
@@ -1578,7 +1891,7 @@ def _yaml_quote(val: str) -> str:
 
 
 def cmd_ingest(args: argparse.Namespace) -> int:
-    """Deterministic 0-token read-only bridge from IMAP into brain/inbox/ with UIDVALIDITY cursor."""
+    """Deterministic 0-token read-only bridge from IMAP into brain/inbox/ with safe UIDVALIDITY cursor & batched FETCH."""
     accounts = load_accounts()
     if getattr(args, "all_accounts", False):
         target_accs = [a for a in accounts.values() if a.get("configured")]
@@ -1603,13 +1916,17 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     ingest_cursors: dict[str, Any] = dict(state_data.get("mail_ingest") or {})
     execute = bool(getattr(args, "execute", False))
     include_all = bool(getattr(args, "include_all", False))
+    reset_cursor = bool(getattr(args, "reset_cursor", False))
+    backfill = bool(getattr(args, "backfill", False))
     today_iso = dt.date.today().isoformat()
     ingested_items: list[dict[str, Any]] = []
+    account_errors: list[dict[str, str]] = []
     scanned_total = 0
 
     for acc in target_accs:
-        conn = connect_imap(acc)
+        conn: imaplib.IMAP4 | None = None
         try:
+            conn = connect_imap(acc)
             caps = get_server_capabilities(conn)
             has_gm_labels = "X-GM-EXT-1" in caps
             raw_folder, disp_folder = resolve_folder_name(conn, args.folder, must_exist=True)
@@ -1619,7 +1936,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
             cur_uv = _get_mailbox_uidvalidity(conn, raw_folder)
             cursor_key = f"{acc['id']}:{disp_folder}"
-            prev_cursor = dict(ingest_cursors.get(cursor_key) or {})
+            prev_cursor = {} if reset_cursor else dict(ingest_cursors.get(cursor_key) or {})
             prev_uv = str(prev_cursor.get("uidvalidity") or "")
             last_uid = int(prev_cursor.get("last_uid") or 0) if prev_uv == cur_uv else 0
             seen_ids: list[str] = list(prev_cursor.get("seen_message_ids") or [])
@@ -1635,7 +1952,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 for u in ((s_data[0] or b"").split() if (typ_s == "OK" and s_data) else [])
                 if u.decode("ascii", errors="ignore").isdigit()
             )
-            new_uids = [u for u in all_uids_int if u > last_uid]
+            new_uids = list(all_uids_int) if (backfill or reset_cursor) else [u for u in all_uids_int if u > last_uid]
             if args.limit > 0:
                 new_uids = new_uids[: args.limit]
 
@@ -1646,22 +1963,30 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             )
             full_spec = "(FLAGS X-GM-LABELS BODY.PEEK[])" if has_gm_labels else "(FLAGS BODY.PEEK[])"
 
-            max_processed_uid = last_uid
+            # Batch-fetch headers first in 40er chunks to pre-filter without N+1 roundtrips
+            hdr_map = _batch_uid_fetch(conn, [str(u) for u in new_uids], hdr_spec, batch_size=40)
+            failed_uids: list[int] = []
+            body_cand_uids: list[int] = []
+            scanned_uids: list[int] = []
+
             for uid_num in new_uids:
                 uid_str = str(uid_num)
                 scanned_total += 1
-                t_h, h_data = conn.uid("fetch", uid_str, hdr_spec)
-                if t_h != "OK" or not h_data:
+                hdr_entry = hdr_map.get(uid_str)
+                if not hdr_entry:
+                    failed_uids.append(uid_num)
                     continue
-                hdr_bytes, _flgs, _lbls = _extract_fetch_parts(h_data)
-                if hdr_bytes is None:
+                hdr_bytes = hdr_entry[0]
+                try:
+                    hdr_msg = email.message_from_bytes(hdr_bytes)
+                    msg_id = decode_mime_header(hdr_msg.get("Message-ID")).strip()
+                    ctype_top = hdr_msg.get_content_type().lower()
+                except Exception:
+                    failed_uids.append(uid_num)
                     continue
-                hdr_msg = email.message_from_bytes(hdr_bytes)
-                msg_id = decode_mime_header(hdr_msg.get("Message-ID")).strip()
-                ctype_top = hdr_msg.get_content_type().lower()
 
                 if msg_id and msg_id in seen_set:
-                    max_processed_uid = max(max_processed_uid, uid_num)
+                    scanned_uids.append(uid_num)
                     continue
 
                 # Fast header pre-filter: plain/html non-multipart messages cannot hold .ics/.pdf attachments
@@ -1671,146 +1996,192 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                     or include_all
                 )
                 if not can_have_att:
-                    max_processed_uid = max(max_processed_uid, uid_num)
+                    scanned_uids.append(uid_num)
                     continue
+                body_cand_uids.append(uid_num)
 
-                t_b, b_data = conn.uid("fetch", uid_str, full_spec)
-                if t_b != "OK" or not b_data:
+            # Batch-fetch full bodies only for candidates in 25er chunks
+            body_map = _batch_uid_fetch(conn, [str(u) for u in body_cand_uids], full_spec, batch_size=25)
+            for uid_num in body_cand_uids:
+                uid_str = str(uid_num)
+                body_entry = body_map.get(uid_str)
+                if not body_entry:
+                    failed_uids.append(uid_num)
                     continue
-                full_bytes, _f2, lbls = _extract_fetch_parts(b_data)
-                if full_bytes is None:
-                    continue
+                full_bytes, _f2, lbls = body_entry
+                try:
+                    full_msg = email.message_from_bytes(full_bytes)
+                    msg_id = decode_mime_header(full_msg.get("Message-ID")).strip()
+                    subject = decode_mime_header(full_msg.get("Subject")) or "(No Subject)"
+                    from_hdr = decode_mime_header(full_msg.get("From")) or "(Unknown Sender)"
+                    to_hdr = decode_mime_header(full_msg.get("To"))
+                    date_hdr = decode_mime_header(full_msg.get("Date"))
+                    parsed_dt: dt.datetime | None = None
+                    if date_hdr:
+                        try:
+                            parsed_dt = email.utils.parsedate_to_datetime(date_hdr)
+                        except Exception:
+                            parsed_dt = None
+                    msg_date_iso = parsed_dt.date().isoformat() if parsed_dt else today_iso
+                    full_iso_dt = parsed_dt.isoformat() if parsed_dt else date_hdr
 
-                full_msg = email.message_from_bytes(full_bytes)
-                subject = decode_mime_header(full_msg.get("Subject")) or "(No Subject)"
-                from_hdr = decode_mime_header(full_msg.get("From")) or "(Unknown Sender)"
-                to_hdr = decode_mime_header(full_msg.get("To"))
-                date_hdr = decode_mime_header(full_msg.get("Date"))
-                parsed_dt: dt.datetime | None = None
-                if date_hdr:
-                    try:
-                        parsed_dt = email.utils.parsedate_to_datetime(date_hdr)
-                    except Exception:
-                        parsed_dt = None
-                msg_date_iso = parsed_dt.date().isoformat() if parsed_dt else today_iso
-                full_iso_dt = parsed_dt.isoformat() if parsed_dt else date_hdr
+                    body_txt, atts = _extract_ingest_payloads(full_msg)
+                    if not atts and not include_all:
+                        scanned_uids.append(uid_num)
+                        continue
 
-                body_txt, atts = _extract_ingest_payloads(full_msg)
-                if not atts and not include_all:
-                    max_processed_uid = max(max_processed_uid, uid_num)
-                    continue
+                    slug = _slugify_stub(subject)
+                    stub_name = f"{msg_date_iso}_mail_{acc['id']}_{uid_str}_{slug}.md"
+                    stub_rel = f"inbox/{stub_name}"
+                    if backfill and (inbox_dir / stub_name).exists():
+                        scanned_uids.append(uid_num)
+                        continue
+                    saved_files_rel: list[str] = []
+                    saved_att_Links: list[str] = []
+                    ics_summaries: list[str] = []
 
-                slug = _slugify_stub(subject)
-                stub_name = f"{msg_date_iso}_mail_{acc['id']}_{uid_str}_{slug}.md"
-                stub_rel = f"inbox/{stub_name}"
-                saved_files_rel: list[str] = []
-                saved_att_Links: list[str] = []
-                ics_summaries: list[str] = []
-
-                if execute:
-                    inbox_dir.mkdir(parents=True, exist_ok=True)
-
-                used_att_names: set[str] = set()
-                for idx_a, att in enumerate(atts):
-                    safe_fn = sanitize_attachment_filename(
-                        att["filename"], fallback=f"att_{idx_a + 1}", allow_spaces=False
-                    )
-                    base_out_fn = f"{msg_date_iso}_{acc['id']}_{uid_str}_{safe_fn}"
-                    out_target = _unique_attachment_path(inbox_dir, base_out_fn, reserved=used_att_names)
-                    out_fn = out_target.name
-                    out_rel = f"inbox/{out_fn}"
-                    saved_files_rel.append(out_rel)
-                    saved_att_Links.append(f"- [{out_fn}]({out_fn}) (`{att['content_type']}`, {att['size_bytes']} bytes)")
                     if execute:
-                        if out_target.resolve().parent != inbox_dir.resolve():
-                            raise RuntimeError(f"Unsafe attachment path rejected: {att['filename']!r}")
-                        out_target.write_bytes(att["bytes"])
-                    for ev in att.get("ics_events") or []:
-                        ev_sum = ev.get("summary") or "Calendar Event"
-                        ev_dt = ev.get("dtstart") or ""
-                        ev_end = f" -> {ev['dtend']}" if ev.get("dtend") else ""
-                        ev_loc = f" @ {ev['location']}" if ev.get("location") else ""
-                        ics_summaries.append(f"- **Event:** {ev_sum} (`{ev_dt}{ev_end}`{ev_loc})")
+                        inbox_dir.mkdir(parents=True, exist_ok=True)
 
-                from_short = re.sub(r"<[^>]+>", "", from_hdr).strip().strip('"') or from_hdr
-                sum_raw = f"Mail ({from_short[:30]}): {subject}"[:115]
-                imap_uri = f"imap://{acc['id']}/{disp_folder};uidvalidity={cur_uv};uid={uid_str}"
-                sources_list = [imap_uri]
-                if msg_id:
-                    sources_list.append(msg_id if msg_id.startswith("<") else f"msgid:{msg_id}")
-                sources_list.extend(saved_files_rel)
+                    used_att_names: set[str] = set()
+                    for idx_a, att in enumerate(atts):
+                        safe_fn = sanitize_attachment_filename(
+                            att["filename"], fallback=f"att_{idx_a + 1}", allow_spaces=False
+                        )
+                        base_out_fn = f"{msg_date_iso}_{acc['id']}_{uid_str}_{safe_fn}"
+                        out_target = _unique_attachment_path(inbox_dir, base_out_fn, reserved=used_att_names)
+                        out_fn = out_target.name
+                        out_rel = f"inbox/{out_fn}"
+                        saved_files_rel.append(out_rel)
+                        saved_att_Links.append(f"- [{out_fn}]({out_fn}) (`{att['content_type']}`, {att['size_bytes']} bytes)")
+                        if execute:
+                            if out_target.resolve().parent != inbox_dir.resolve():
+                                raise RuntimeError(f"Unsafe attachment path rejected: {att['filename']!r}")
+                            out_target.write_bytes(att["bytes"])
+                        for ev in att.get("ics_events") or []:
+                            ev_sum = ev.get("summary") or "Calendar Event"
+                            ev_dt = ev.get("dtstart") or ""
+                            ev_end = f" -> {ev['dtend']}" if ev.get("dtend") else ""
+                            ev_loc = f" @ {ev['location']}" if ev.get("location") else ""
+                            ics_summaries.append(f"- **Event:** {ev_sum} (`{ev_dt}{ev_end}`{ev_loc})")
 
-                fm_lines = [
-                    "---",
-                    f"summary: {_yaml_quote(sum_raw)}",
-                    "tags: [mail]",
-                    f"verified: {today_iso}",
-                    "sources:",
-                ]
-                for s_item in sources_list:
-                    fm_lines.append(f"  - {_yaml_quote(s_item)}")
-                fm_lines.append("---")
-
-                snippet_clean = re.sub(r"\s+", " ", body_txt).strip()[:600]
-                md_lines = fm_lines + [
-                    f"# Mail Ingest: {subject}",
-                    "",
-                    f"Stand: {today_iso}. Deterministically ingested via `atlas.py mail ingest` (read-only `BODY.PEEK`, 0 LLM tokens).",
-                    "",
-                    "## Provenance",
-                    "",
-                    f"- **Account / Folder:** `{acc['id']}` / `{disp_folder}` (`UID {uid_str}`, `UIDVALIDITY {cur_uv}`)",
-                    f"- **From:** {from_hdr}",
-                    f"- **To:** {to_hdr or '—'}",
-                    f"- **Date:** {full_iso_dt or '—'}",
-                    f"- **Message-ID:** `{msg_id or '—'}`",
-                ]
-                if lbls:
-                    md_lines.append(f"- **Labels:** {', '.join(lbls)}")
-                if saved_att_Links:
-                    md_lines += ["", "## Saved Attachments", ""] + saved_att_Links
-                if ics_summaries:
-                    md_lines += ["", "## Calendar Invite (`.ics`) Summary", ""] + ics_summaries
-                if snippet_clean:
-                    md_lines += ["", "## Body Excerpt", "", snippet_clean]
-
-                if execute:
-                    (inbox_dir / stub_name).write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+                    from_short = re.sub(r"<[^>]+>", "", from_hdr).strip().strip('"') or from_hdr
+                    sum_raw = f"Mail ({from_short[:30]}): {subject}"[:115]
+                    imap_uri = f"imap://{acc['id']}/{disp_folder};uidvalidity={cur_uv};uid={uid_str}"
+                    sources_list = [imap_uri]
                     if msg_id:
-                        seen_ids.append(msg_id)
-                        seen_set.add(msg_id)
+                        sources_list.append(msg_id if msg_id.startswith("<") else f"msgid:{msg_id}")
+                    sources_list.extend(saved_files_rel)
 
-                max_processed_uid = max(max_processed_uid, uid_num)
-                ingested_items.append({
-                    "account": acc["id"],
-                    "folder": disp_folder,
-                    "uid": uid_str,
-                    "uidvalidity": cur_uv,
-                    "message_id": msg_id,
-                    "subject": subject,
-                    "from": from_hdr,
-                    "date": msg_date_iso,
-                    "stub": stub_rel,
-                    "attachments": saved_files_rel,
-                    "ics_events_count": len(ics_summaries),
-                })
+                    fm_lines = [
+                        "---",
+                        f"summary: {_yaml_quote(sum_raw)}",
+                        "tags: [mail]",
+                        f"verified: {today_iso}",
+                        "sources:",
+                    ]
+                    for s_item in sources_list:
+                        fm_lines.append(f"  - {_yaml_quote(s_item)}")
+                    fm_lines.append("---")
 
-            if execute and (max_processed_uid != last_uid or prev_uv != cur_uv):
+                    body_clean_inv = _INVISIBLE_UNICODE_RX.sub(" ", body_txt)
+                    snippet_clean = re.sub(r"\s+", " ", body_clean_inv).strip()[:600]
+                    md_lines = fm_lines + [
+                        f"# Mail Ingest: {subject}",
+                        "",
+                        f"Stand: {today_iso}. Deterministically ingested via `atlas.py mail ingest` (read-only `BODY.PEEK`, 0 LLM tokens).",
+                        "",
+                        "## Provenance",
+                        "",
+                        f"- **Account / Folder:** `{acc['id']}` / `{disp_folder}` (`UID {uid_str}`, `UIDVALIDITY {cur_uv}`)",
+                        f"- **From:** {from_hdr}",
+                        f"- **To:** {to_hdr or '—'}",
+                        f"- **Date:** {full_iso_dt or '—'}",
+                        f"- **Message-ID:** `{msg_id or '—'}`",
+                    ]
+                    if lbls:
+                        md_lines.append(f"- **Labels:** {', '.join(lbls)}")
+                    if saved_att_Links:
+                        md_lines += ["", "## Saved Attachments", ""] + saved_att_Links
+                    if ics_summaries:
+                        md_lines += ["", "## Calendar Invite (`.ics`) Summary", ""] + ics_summaries
+                    if snippet_clean:
+                        md_lines += ["", "## Body Excerpt", "", snippet_clean]
+
+                    if execute:
+                        (inbox_dir / stub_name).write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+                        if msg_id:
+                            seen_ids.append(msg_id)
+                            seen_set.add(msg_id)
+
+                    scanned_uids.append(uid_num)
+                    ingested_items.append({
+                        "account": acc["id"],
+                        "folder": disp_folder,
+                        "uid": uid_str,
+                        "uidvalidity": cur_uv,
+                        "message_id": msg_id,
+                        "subject": subject,
+                        "from": from_hdr,
+                        "date": msg_date_iso,
+                        "stub": stub_rel,
+                        "attachments": saved_files_rel,
+                        "ics_events_count": len(ics_summaries),
+                    })
+                except Exception:
+                    failed_uids.append(uid_num)
+                    continue
+
+            # Advance cursor ONLY up to `min(failed_uids) - 1` so transiently failed UIDs are retried next run!
+            if failed_uids:
+                safe_cap = min(failed_uids) - 1
+                ok_below = [u for u in scanned_uids if u <= safe_cap]
+                max_processed_uid = max(last_uid, max(ok_below) if ok_below else last_uid)
+                if reset_cursor:
+                    max_processed_uid = max(ok_below) if ok_below else 0
+            else:
+                ok_max = max(scanned_uids) if scanned_uids else (0 if reset_cursor else last_uid)
+                max_processed_uid = max(last_uid, ok_max) if not reset_cursor else ok_max
+
+            if execute and (max_processed_uid != last_uid or prev_uv != cur_uv or reset_cursor):
                 ingest_cursors[cursor_key] = {
                     "uidvalidity": cur_uv,
                     "last_uid": max_processed_uid,
                     "seen_message_ids": seen_ids[-500:],
                     "updated": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
                 }
+        except Exception as exc:
+            account_errors.append({"account": acc["id"], "error": str(exc)})
+            if not getattr(args, "all_accounts", False):
+                raise
         finally:
-            conn.logout()
+            safe_logout(conn)
 
     if execute and ingest_cursors:
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_data["mail_ingest"] = ingest_cursors
-        tmp_st = state_path.with_name(f"state.json.{os.getpid()}.tmp")
-        tmp_st.write_text(json.dumps(state_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp_st, state_path)
+
+        def _commit_state() -> None:
+            fresh_st: dict[str, Any] = {}
+            if state_path.is_file():
+                try:
+                    loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        fresh_st = loaded
+                except Exception:
+                    fresh_st = {}
+            merged_cursors = dict(fresh_st.get("mail_ingest") or {})
+            merged_cursors.update(ingest_cursors)
+            fresh_st["mail_ingest"] = merged_cursors
+            tmp_st = state_path.with_name(f"state.json.{os.getpid()}.tmp")
+            tmp_st.write_text(json.dumps(fresh_st, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp_st, state_path)
+
+        try:
+            from atlas_lib import cal_engine as _ce  # type: ignore[import-not-found]
+            with _ce.brain_write_lock(str(brain_dir)):
+                _commit_state()
+        except Exception:
+            _commit_state()
 
     if getattr(args, "json", False):
         print(json.dumps({
@@ -1818,6 +2189,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             "scanned_new_uids": scanned_total,
             "ingested_count": len(ingested_items),
             "items": ingested_items,
+            "errors": account_errors,
         }, ensure_ascii=False, indent=2))
         return 0
 
@@ -1826,6 +2198,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     for it in ingested_items:
         atts_s = f" + {len(it['attachments'])} attachment(s) ({', '.join(Path(x).name for x in it['attachments'])})" if it["attachments"] else ""
         print(f"  - [{it['account']}] UID {it['uid']} '{it['subject']}' -> {it['stub']}{atts_s}")
+    for err in account_errors:
+        print(f"  ! [{err['account']}] Fehler: {err['error']}", file=sys.stderr)
     if not execute and ingested_items:
         print("Dry run. Add --execute to save files into brain/inbox/ and advance state.json cursor.")
     return 0
@@ -1862,6 +2236,8 @@ def cmd_move(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             assume_yes=args.yes,
             json_mode=args.json,
+            interactive=getattr(args, "interactive", False),
+            allow_bulk=getattr(args, "allow_bulk", False),
         ):
             return 0 if args.dry_run else 2
 
@@ -1882,7 +2258,7 @@ def cmd_move(args: argparse.Namespace) -> int:
             )
         return 0
     finally:
-        conn.logout()
+        safe_logout(conn)
 
 
 def cmd_copy(args: argparse.Namespace) -> int:
@@ -1908,6 +2284,8 @@ def cmd_copy(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             assume_yes=args.yes,
             json_mode=args.json,
+            interactive=getattr(args, "interactive", False),
+            allow_bulk=getattr(args, "allow_bulk", False),
         ):
             return 0 if args.dry_run else 2
 
@@ -1933,7 +2311,7 @@ def cmd_copy(args: argparse.Namespace) -> int:
             print(f"✅ {len(uids)} E-Mail(s) erfolgreich von '{disp_source}' nach '{disp_target}' kopiert.")
         return 0
     finally:
-        conn.logout()
+        safe_logout(conn)
 
 
 def cmd_trash(args: argparse.Namespace) -> int:
@@ -1973,6 +2351,8 @@ def cmd_trash(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             assume_yes=args.yes,
             json_mode=args.json,
+            interactive=getattr(args, "interactive", False),
+            allow_bulk=getattr(args, "allow_bulk", False),
         ):
             return 0 if args.dry_run else 2
 
@@ -1988,7 +2368,7 @@ def cmd_trash(args: argparse.Namespace) -> int:
             )
         return 0
     finally:
-        conn.logout()
+        safe_logout(conn)
 
 
 def cmd_delete(args: argparse.Namespace) -> int:
@@ -2025,6 +2405,8 @@ def cmd_delete(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             assume_yes=args.yes,
             json_mode=args.json,
+            interactive=getattr(args, "interactive", False),
+            allow_bulk=getattr(args, "allow_bulk", False),
         ):
             return 0 if args.dry_run else 2
 
@@ -2057,7 +2439,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
             print(f"✅ {len(uids)} E-Mail(s) in '{disp_source}' permanent gelöscht ({method}).")
         return 0
     finally:
-        conn.logout()
+        safe_logout(conn)
 
 
 def cmd_flags(args: argparse.Namespace) -> int:
@@ -2125,6 +2507,8 @@ def cmd_flags(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             assume_yes=args.yes,
             json_mode=args.json,
+            interactive=getattr(args, "interactive", False),
+            allow_bulk=getattr(args, "allow_bulk", False),
         ):
             return 0 if args.dry_run else 2
 
@@ -2169,7 +2553,7 @@ def cmd_flags(args: argparse.Namespace) -> int:
                 print(f"  • UID {u['uid']}: FLAGS = ({' '.join(u['flags'])}) | {u['subject']}")
         return 0
     finally:
-        conn.logout()
+        safe_logout(conn)
 
 
 def cmd_labels(args: argparse.Namespace) -> int:
@@ -2227,6 +2611,8 @@ def cmd_labels(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             assume_yes=args.yes,
             json_mode=args.json,
+            interactive=getattr(args, "interactive", False),
+            allow_bulk=getattr(args, "allow_bulk", False),
         ):
             return 0 if args.dry_run else 2
 
@@ -2271,7 +2657,7 @@ def cmd_labels(args: argparse.Namespace) -> int:
                 )
         return 0
     finally:
-        conn.logout()
+        safe_logout(conn)
 
 
 def cmd_mkdir(args: argparse.Namespace) -> int:
@@ -2297,6 +2683,8 @@ def cmd_mkdir(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             assume_yes=args.yes,
             json_mode=args.json,
+            interactive=getattr(args, "interactive", False),
+            allow_bulk=getattr(args, "allow_bulk", False),
         ):
             return 0 if args.dry_run else 2
 
@@ -2316,7 +2704,7 @@ def cmd_mkdir(args: argparse.Namespace) -> int:
             print(f"✅ IMAP-Ordner '{disp_target}' (raw: {raw_target}) erfolgreich erstellt.")
         return 0
     finally:
-        conn.logout()
+        safe_logout(conn)
 
 
 def _add_write_safety_args(parser: argparse.ArgumentParser) -> None:
@@ -2330,6 +2718,19 @@ def _add_write_safety_args(parser: argparse.ArgumentParser) -> None:
         "--yes",
         action="store_true",
         help="Sicherheitsabfrage bestätigen (durch Agenten NUR nach expliziter Freigabe durch den Nutzer zu setzen!)",
+    )
+    parser.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="Interaktive Bestätigungsabfrage im TTY aktivieren",
+    )
+    parser.add_argument(
+        "--allow-bulk",
+        "--force-bulk",
+        dest="allow_bulk",
+        action="store_true",
+        help=f"Pflicht-Flag bei Bulk-Schreiboperationen mit mehr als {BULK_WRITE_THRESHOLD} E-Mails",
     )
     parser.add_argument("--json", action="store_true", help="Ausgabe als JSON")
 
@@ -2405,6 +2806,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("-n", "--limit", type=int, default=50, help="Max. neue UIDs pro Lauf (Default: 50)")
     p_ing.add_argument("--since", help="Optional: nur Nachrichten seit YYYY-MM-DD")
     p_ing.add_argument("--include-all", action="store_true", help="Auch reine Text-Mails ohne .ics/.pdf als Stub ablegen")
+    p_ing.add_argument("--reset-cursor", action="store_true", help="Gespeicherten UID-Cursor für diesen Ordner zurücksetzen")
+    p_ing.add_argument("--backfill", action="store_true", help="Auch bereits hinter dem Cursor liegende UIDs idempotent nachladen")
     p_ing.add_argument("--execute", action="store_true", help="Dateien in brain/inbox/ & Cursor in state.json schreiben")
     p_ing.add_argument("--json", action="store_true", help="Ausgabe als JSON")
     p_ing.set_defaults(func=cmd_ingest)

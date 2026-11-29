@@ -1,6 +1,6 @@
 ---
 name: atlas-deep
-description: "Deep psychological & personal conversation across the brain (motives, relationships, blind spots). Use for 'deep mode', 'lerne mich kennen', 'analysiere mich'."
+description: "Deep personal conversation across the brain (motives, blind spots). Use for 'deep mode', 'lerne mich kennen'."
 ---
 
 Read `{{BRAIN}}/_atlas/procedures/deep.md` completely and follow it.

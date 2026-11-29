@@ -15,12 +15,15 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from typing import Any, Callable
+
+from . import cal_engine
 
 GCAL_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GCAL_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -57,6 +60,27 @@ def gcal_secret_path(brain: str) -> str:
     return os.path.join(brain, "_secrets", "gcal.env")
 
 
+def _quote_env_value(raw: str) -> str:
+    """Safely format a `.env` value without newline injection; quote when containing special chars."""
+    v = str(raw or "").replace("\r", " ").replace("\n", " ").strip()
+    if not v:
+        return ""
+    if any(ch in v for ch in (" ", "\t", "#", '"', "'", "=")):
+        esc = v.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{esc}"'
+    return v
+
+
+def _unquote_env_value(raw: str) -> str:
+    val = str(raw or "").strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        inner = val[1:-1]
+        if val[0] == '"':
+            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+        return inner
+    return val
+
+
 def load_gcal_env(brain: str) -> dict[str, str]:
     p = gcal_secret_path(brain)
     out: dict[str, str] = {}
@@ -69,41 +93,43 @@ def load_gcal_env(brain: str) -> dict[str, str]:
                 if not s or s.startswith("#") or "=" not in s:
                     continue
                 k, v = s.split("=", 1)
-                val = v.strip()
-                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-                    val = val[1:-1]
-                out[k.strip()] = val
+                out[k.strip()] = _unquote_env_value(v)
     except OSError:
         pass
     return out
 
 
 def save_gcal_env(brain: str, env_dict: dict[str, str]) -> str:
-    sec_dir = os.path.join(brain, "_secrets")
-    os.makedirs(sec_dir, exist_ok=True)
-    p = gcal_secret_path(brain)
-    lines = ["# Managed by Atlas Calendar Sync (Google Calendar) — local only, never committed"]
-    for k in sorted(env_dict):
-        v = str(env_dict[k] or "").replace("\n", " ").strip()
-        if v:
-            lines.append(f"{k}={v}")
-    content = "\n".join(lines) + "\n"
-    tmp = f"{p}.{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, content.encode("utf-8"))
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, p)
-    try:
-        os.chmod(p, 0o600)
-    except OSError:
-        pass
-    return p
+    with cal_engine.brain_write_lock(brain):
+        sec_dir = os.path.join(brain, "_secrets")
+        os.makedirs(sec_dir, exist_ok=True)
+        p = gcal_secret_path(brain)
+        lines = ["# Managed by Atlas Calendar Sync (Google Calendar) — local only, never committed"]
+        for k in sorted(env_dict):
+            v = _quote_env_value(env_dict[k])
+            if v:
+                lines.append(f"{k}={v}")
+        content = "\n".join(lines) + "\n"
+        tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, content.encode("utf-8"))
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, p)
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+        return p
 
 
 def list_configured_accounts(brain: str) -> list[dict[str, Any]]:
@@ -308,11 +334,14 @@ def mint_gcal_oauth_state(brain: str, account_id: str = "personal", port: int = 
     store[state] = {"ts": now_ts, "verifier": verifier, "port": eff_port, "account_id": aid}
     if len(store) > 16:
         store = dict(sorted(store.items(), key=lambda kv: int(kv[1].get("ts") or 0))[-16:])
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, json.dumps(store).encode("utf-8"))
-    finally:
-        os.close(fd)
+    with cal_engine.brain_write_lock(brain):
+        tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(store).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, p)
     return state, verifier, challenge
 
 
@@ -348,14 +377,17 @@ def consume_gcal_oauth_state(brain: str, state: str | None) -> tuple[bool, str, 
         else:
             remaining[str(k)] = entry
     if matched:
-        try:
-            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with cal_engine.brain_write_lock(brain):
             try:
-                os.write(fd, json.dumps(remaining).encode("utf-8"))
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
+                tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, json.dumps(remaining).encode("utf-8"))
+                finally:
+                    os.close(fd)
+                os.replace(tmp, p)
+            except OSError:
+                pass
     return matched, account_id, verifier
 
 
@@ -529,11 +561,14 @@ def gcal_refresh_if_needed(
     env = load_gcal_env(brain)
     access = (env.get(_acct_key(aid, "ACCESS_TOKEN")) or "").strip()
     exp = int(env.get(_acct_key(aid, "EXPIRES_AT")) or 0)
-    if access and exp > time.time() + 120:
+    now_ts = time.time()
+    if access and exp > now_ts + 120:
         return access, ""
     rtok = (env.get(_acct_key(aid, "REFRESH_TOKEN")) or "").strip()
     if not rtok:
-        return access, ("refresh_expired" if not access else "")
+        if access and exp > now_ts:
+            return access, ""
+        return "", "refresh_expired"
 
     cfg = gcal_oauth_config(brain, account_id=aid)
     cid = cfg["client_id"]
@@ -685,10 +720,22 @@ class GoogleCalendarProvider(CalendarProvider):
         brain: str,
         timeout: float = REQUEST_TIMEOUT,
         http_fn: HttpTransport | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
     ):
         self.brain = brain
         self.timeout = float(timeout)
         self._http = http_fn or _default_http
+        self._sleep = sleep_fn or time.sleep
+
+    @staticmethod
+    def _is_retryable_rate_or_transient(status: int, data: Any) -> bool:
+        if status in (429, 503):
+            return True
+        if status == 403:
+            txt = json.dumps(data).lower() if isinstance(data, dict) else str(data).lower()
+            if "ratelimitexceeded" in txt or "userratelimitexceeded" in txt:
+                return True
+        return False
 
     def list_accounts(self) -> list[dict[str, Any]]:
         return list_configured_accounts(self.brain)
@@ -726,10 +773,20 @@ class GoogleCalendarProvider(CalendarProvider):
             headers["Content-Type"] = "application/json; charset=utf-8"
             payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
 
-        try:
-            status, data = self._http(method, url, headers, payload, self.timeout)
-        except Exception as exc:
-            raise CalendarProviderError(f"Network error calling Google Calendar API: {exc}", status=0, code="network_error") from exc
+        status = 0
+        data: dict[str, Any] = {}
+        for attempt in range(4):
+            try:
+                status, data = self._http(method, url, headers, payload, self.timeout)
+            except Exception as exc:
+                raise CalendarProviderError(f"Network error calling Google Calendar API: {exc}", status=0, code="network_error") from exc
+            if self._is_retryable_rate_or_transient(status, data) and attempt < 3:
+                try:
+                    self._sleep(0.5 * (2 ** attempt))
+                except Exception:
+                    pass
+                continue
+            break
 
         if status == 401 and retry_auth:
             # Force refresh once on unexpected 401
@@ -807,6 +864,7 @@ class GoogleCalendarProvider(CalendarProvider):
         next_sync_token = ""
         page_token = ""
 
+        truncated = False
         for _ in range(40):
             params: dict[str, Any] = {"showDeleted": "true", "maxResults": 250}
             if used_sync_token:
@@ -845,11 +903,16 @@ class GoogleCalendarProvider(CalendarProvider):
             if not page_token:
                 next_sync_token = str(data.get("nextSyncToken") or "")
                 break
+        else:
+            if page_token:
+                truncated = True
+                next_sync_token = ""
 
         return {
             "events": events,
             "next_sync_token": next_sync_token,
-            "full_sync": not used_sync_token,
+            "full_sync": (not used_sync_token) and (not truncated),
+            "truncated": truncated,
         }
 
     def list_event_instances(

@@ -60,7 +60,10 @@ class FakeCalDAVServer:
         self.home_path = "/10001/calendars/"
         self.deny_mkcalendar = False
         self.fail_sync_token = False
+        self.enforce_etags = False
+        self.fail_next_put_412 = 0
         self.requests: list[tuple[str, str, str]] = []
+        self.request_headers: list[tuple[str, str, dict[str, str]]] = []
 
         # calendars[cal_path] = metadata dict
         self.calendars: dict[str, dict] = {
@@ -145,6 +148,7 @@ class FakeCalDAVServer:
     ) -> tuple[int, dict[str, str], bytes]:
         body_txt = body.decode("utf-8", errors="replace") if body else ""
         self.requests.append((method, url, body_txt[:120]))
+        self.request_headers.append((method, url, dict(headers)))
 
         if not self._check_auth(headers):
             return 401, {"www-authenticate": 'Basic realm="iCloud"'}, b"Unauthorized"
@@ -314,11 +318,25 @@ class FakeCalDAVServer:
                 return 404, {}, b"Not Found"
             return 200, {"content-type": "text/calendar; charset=utf-8", "etag": item["etag"]}, item["ics"].encode("utf-8")
         if method == "PUT":
+            cur_item = self.items.get(cal_path, {}).get(fname)
+            if self.fail_next_put_412 > 0:
+                self.fail_next_put_412 -= 1
+                if cur_item:
+                    cur_item["etag"] = self._bump(cal_path)
+                return 412, {}, b"Precondition Failed"
+            if self.enforce_etags:
+                if headers.get("If-None-Match") == "*" and cur_item is not None:
+                    return 412, {}, b"Already Exists"
+                if "If-Match" in headers and cur_item is not None and headers["If-Match"] != cur_item["etag"]:
+                    return 412, {}, b"ETag Mismatch"
             etag = self._bump(cal_path)
             self.items.setdefault(cal_path, {})[fname] = {"ics": body_txt, "etag": etag}
             return 201, {"etag": etag}, b""
         if method == "DELETE":
-            if fname in self.items.get(cal_path, {}):
+            cur_item = self.items.get(cal_path, {}).get(fname)
+            if cur_item is not None:
+                if self.enforce_etags and "If-Match" in headers and headers["If-Match"] != cur_item["etag"]:
+                    return 412, {}, b"ETag Mismatch"
                 self._bump(cal_path)
                 del self.items[cal_path][fname]
                 return 204, {}, b""
@@ -796,6 +814,184 @@ class CalDAVProviderUnit(unittest.TestCase):
         self.assertEqual(fb["days"][1]["free"], [])  # Nov 28 opaque all-day blocked
         self.assertEqual(fb["days"][2]["free"][0]["start"], "08:00")  # Nov 29 transparent stays free
         self.assertEqual(fb["days"][2]["free"][0]["end"], "18:00")
+
+    def test_v190_exdate_delta_rrule_dst_etag_rsvp_batch_and_security(self) -> None:
+        """v1.9.0: EXDATE delta reconciliation, YEARLY;BYDAY/BYSETPOS/WKST, DST VTIMEZONE, If-Match 412 retry, in-place RSVP, multiget chunking & XML/ccTLD guards."""
+        cal_sync.discover_calendars(self.brain, provider=self.provider, execute=True)
+
+        # 1. EXDATE delta reconciliation via RFC 6578 sync-collection: deleting 2nd occurrence remotely marks ONLY 2nd `[-]` in Atlas!
+        base_series = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:weekly-ex@icloud.com\r\n"
+            "DTSTART:20261126T090000Z\r\nDTEND:20261126T100000Z\r\n"
+            "RRULE:FREQ=WEEKLY;COUNT=3\r\n"
+            "SUMMARY:Weekly Sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        self.server.seed_ics("/10001/calendars/home/", "weekly-ex.ics", base_series)
+        r1 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r1["pulled_new"], 3)
+
+        # Remote adds EXDATE for 2nd occurrence (2026-12-03) and reports weekly-ex.ics in sync-collection delta
+        ex_series = caldav_provider.add_exdate_to_ics(base_series, "20261203T090000Z")
+        self.server.seed_ics("/10001/calendars/home/", "weekly-ex.ics", ex_series, record_delta=True)
+        r2 = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r2["pulled_cancelled"], 1)
+        with open(os.path.join(self.brain, "calendar", "README.md"), encoding="utf-8") as fh:
+            cal_txt = fh.read()
+        self.assertIn("- [ ] 2026-11-26", cal_txt)
+        self.assertIn("- [-] 2026-12-03", cal_txt)
+        self.assertIn("- [ ] 2026-12-10", cal_txt)
+
+        # 2. RRULE extensions: YEARLY;BYMONTH;BYDAY, MONTHLY;BYDAY;BYSETPOS, WEEKLY;WKST, old DTSTART window-cap, moved override window filter
+        occs_y = caldav_provider._expand_rrule(
+            dt.date(2026, 1, 1), True, "FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+            dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            dt.datetime(2027, 12, 31, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(occs_y, [dt.date(2026, 3, 29), dt.date(2027, 3, 28)])
+
+        occs_sp = caldav_provider._expand_rrule(
+            dt.date(2026, 11, 1), True, "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+            dt.datetime(2026, 11, 1, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 12, 31, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(occs_sp, [dt.date(2026, 11, 30), dt.date(2026, 12, 31)])
+
+        # WKST=SU groups Sun Nov 29 + Mon Nov 30 into the SAME biweekly period (not split across weeks!)
+        occs_wk = caldav_provider._expand_rrule(
+            dt.date(2026, 11, 15), True, "FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=SU,MO",
+            dt.datetime(2026, 11, 15, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 12, 5, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(occs_wk, [dt.date(2026, 11, 15), dt.date(2026, 11, 16), dt.date(2026, 11, 29), dt.date(2026, 11, 30)])
+
+        # Daily event starting 10 years ago still reaches 2026 window (`max_occurrences` caps window hits, not total elapsed!)
+        occs_old = caldav_provider._expand_rrule(
+            dt.date(2016, 1, 1), True, "FREQ=DAILY",
+            dt.datetime(2026, 11, 25, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 11, 27, tzinfo=dt.timezone.utc),
+            max_occurrences=10,
+        )
+        self.assertEqual(occs_old, [dt.date(2026, 11, 25), dt.date(2026, 11, 26), dt.date(2026, 11, 27)])
+
+        # Moved RECURRENCE-ID override outside query window is filtered out
+        ics_ov_out = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            "BEGIN:VEVENT\r\nUID:m1@ex\r\nDTSTART:20250101T090000Z\r\nDTEND:20250101T100000Z\r\n"
+            "RRULE:FREQ=YEARLY;COUNT=2\r\nSUMMARY:Annual\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:m1@ex\r\nRECURRENCE-ID:20250101T090000Z\r\n"
+            "DTSTART:20250201T090000Z\r\nDTEND:20250201T100000Z\r\nSUMMARY:Old Moved\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        exp_filtered = caldav_provider.expand_ics_to_provider_events(
+            ics_ov_out, "m1.ics", '"e"',
+            dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 12, 31, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual([e["summary"] for e in exp_filtered], ["Annual"])
+
+        # 3. DST & VTIMEZONE: recurring Berlin event writes DTSTART;TZID + VTIMEZONE and keeps 09:00 across CET->CEST!
+        berlin_ics = caldav_provider.build_ics_payload({
+            "summary": "Berlin Standup",
+            "start": {"dateTime": "2026-03-22T09:00:00+01:00", "timeZone": "Europe/Berlin"},
+            "end": {"dateTime": "2026-03-22T09:30:00+01:00", "timeZone": "Europe/Berlin"},
+            "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=3"],
+        }, uid="berlin-dst@test")
+        self.assertIn("BEGIN:VTIMEZONE", berlin_ics)
+        self.assertIn("DTSTART;TZID=Europe/Berlin:20260322T090000", berlin_ics)
+        dst_evs = caldav_provider.expand_ics_to_provider_events(
+            berlin_ics, "berlin.ics", '"e"',
+            dt.datetime(2026, 3, 20, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 4, 10, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(len(dst_evs), 3)
+        self.assertTrue(dst_evs[0]["start"]["dateTime"].startswith("2026-03-22T09:00:00+01:00"))  # CET
+        self.assertTrue(dst_evs[1]["start"]["dateTime"].startswith("2026-03-29T09:00:00+02:00"))  # CEST!
+        self.assertTrue(dst_evs[2]["start"]["dateTime"].startswith("2026-04-05T09:00:00+02:00"))  # CEST!
+
+        # Custom VTIMEZONE STANDARD/DAYLIGHT selection (non-IANA TZID)
+        custom_vtz_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            "BEGIN:VTIMEZONE\r\nTZID:X-Custom-CET\r\n"
+            "BEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\n"
+            "TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n"
+            "BEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n"
+            "TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
+            "BEGIN:VEVENT\r\nUID:cvtz@ex\r\nDTSTART;TZID=X-Custom-CET:20260115T090000\r\n"
+            "DTEND;TZID=X-Custom-CET:20260115T100000\r\nRRULE:FREQ=MONTHLY;INTERVAL=6;COUNT=2\r\n"
+            "SUMMARY:BiAnnual\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        cvtz_evs = caldav_provider.expand_ics_to_provider_events(
+            custom_vtz_ics, "cvtz.ics", '"e"',
+            dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 12, 31, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(len(cvtz_evs), 2)
+        self.assertTrue(cvtz_evs[0]["start"]["dateTime"].endswith("+01:00"))
+        self.assertTrue(cvtz_evs[1]["start"]["dateTime"].endswith("+02:00"))
+
+        # 4. If-Match / If-None-Match + 412 retry & conflict + in-place RSVP preserving ROLE/CUTYPE/SCHEDULE-STATUS
+        self.server.enforce_etags = True
+        self.server.request_headers.clear()
+        created_e = self.provider.upsert_event("icloud", "/10001/calendars/home/", {
+            "summary": "Etag Test",
+            "start": {"dateTime": "2026-11-28T10:00:00Z"},
+            "end": {"dateTime": "2026-11-28T11:00:00Z"},
+        })
+        put_hdrs_create = [h for m, _u, h in self.server.request_headers if m == "PUT"][-1]
+        self.assertEqual(put_hdrs_create.get("If-None-Match"), "*")
+
+        # Simulate 1 concurrent 412 -> retries cleanly with fresh ETag and succeeds!
+        self.server.fail_next_put_412 = 1
+        upd_ok = self.provider.upsert_event(
+            "icloud", "/10001/calendars/home/", {"summary": "Etag Retried"}, event_id=created_e["id"]
+        )
+        self.assertEqual(upd_ok["summary"], "Etag Retried")
+        put_hdrs_upd = [h for m, _u, h in self.server.request_headers if m == "PUT"][-1]
+        self.assertIn("If-Match", put_hdrs_upd)
+
+        # Persistent 412 raises structured `precondition_failed`
+        self.server.fail_next_put_412 = 5
+        with self.assertRaises(gcal_provider.CalendarProviderError) as ctx_412:
+            self.provider.upsert_event(
+                "icloud", "/10001/calendars/home/", {"summary": "Will Fail"}, event_id=created_e["id"]
+            )
+        self.assertEqual(ctx_412.exception.code, "precondition_failed")
+        self.server.fail_next_put_412 = 0
+
+        # In-place RSVP on a recurring occurrence preserves ROLE, CUTYPE, SCHEDULE-STATUS, CN!
+        self.server.seed_ics(
+            "/10001/calendars/home/", "rsvp-rec.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:rsvp-rec@icloud.com\r\nDTSTART:20261126T090000Z\r\nDTEND:20261126T100000Z\r\n"
+            "RRULE:FREQ=WEEKLY;COUNT=3\r\nSUMMARY:Client Sync\r\n"
+            "ORGANIZER;CN=\"Boss\":mailto:boss@company.example\r\n"
+            "ATTENDEE;ROLE=REQ-PARTICIPANT;CUTYPE=INDIVIDUAL;CN=\"User Name\";SCHEDULE-STATUS=1.2;PARTSTAT=NEEDS-ACTION:mailto:user@icloud.com\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        self.provider.rsvp_event("icloud", "/10001/calendars/home/", "rsvp-rec.ics#20261203T090000Z", "accepted")
+        rsvp_ics = self.server.items["/10001/calendars/home/"]["rsvp-rec.ics"]["ics"]
+        vevs_rsvp = caldav_provider.parse_ics_vevents(rsvp_ics)
+        self.assertEqual(len(vevs_rsvp), 2)  # master + 1 override!
+        ov_rsvp = next(v for v in vevs_rsvp if "RECURRENCE-ID" in v["props"])
+        att_params, _att_val = ov_rsvp["multi"]["ATTENDEE"][0]
+        self.assertEqual(att_params.get("PARTSTAT"), "ACCEPTED")
+        self.assertEqual(att_params.get("ROLE"), "REQ-PARTICIPANT")
+        self.assertEqual(att_params.get("CUTYPE"), "INDIVIDUAL")
+        self.assertEqual(att_params.get("SCHEDULE-STATUS"), "1.2")
+
+        # 5. Security & batching: DTD rejection, 3-label ccTLD domain check, 50-batch multiget chunking
+        with self.assertRaises(gcal_provider.CalendarProviderError) as ctx_xxe:
+            caldav_provider._parse_multistatus(b'<!DOCTYPE foo [<!ENTITY x "y">]><multistatus/>')
+        self.assertEqual(ctx_xxe.exception.code, "xml_dtd_rejected")
+        self.assertTrue(caldav_provider._same_credential_domain("dav.example.co.uk", "cal1.example.co.uk"))
+        self.assertFalse(caldav_provider._same_credential_domain("evil.co.uk", "good.co.uk"))
+
+        self.server.requests.clear()
+        hrefs_120 = [f"/10001/calendars/home/item-{i}.ics" for i in range(120)]
+        self.provider._multiget("icloud", "https://p42-caldav.icloud.com/10001/calendars/home/", hrefs_120)
+        mg_reqs = [r for r in self.server.requests if r[0] == "REPORT" and "calendar-multiget" in r[2]]
+        self.assertEqual(len(mg_reqs), 3)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ---
 name: atlas-mail
-description: "Multi-account IMAP mail client (atlas_mail.py): fast read-only list/search/audit, 0-token inbox ingest (.ics/.pdf), safety-gated MOVE/TRASH/FLAGS."
+description: "Multi-account IMAP mail (atlas.py mail): read-only search/audit, inbox ingest (.ics/.pdf), gated MOVE/TRASH."
 ---
 
 Read `{{BRAIN}}/_atlas/procedures/mail.md` completely and follow it.

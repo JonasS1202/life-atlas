@@ -32,6 +32,183 @@ _FENCE_RX = re.compile(r"^\s*(`{3,}|~{3,})")
 _SYNC_MARKER_RX = re.compile(r"\s*<!--\s*g:[A-Za-z0-9_-]{4,24}\s*-->\s*")
 _ORIG_DATE_RX = re.compile(r"\((?:orig|seit)\s+\d{4}-\d{2}-\d{2}\)", re.I)
 
+# Canonical Markdown timeline parser regexes & aliases (Single Source of Truth for cal_sync & hooks)
+SYNC_ID_RX = re.compile(r"\s*<!--\s*g:([A-Za-z0-9_-]{4,24})\s*-->\s*")
+LOCAL_FLAG_RX = re.compile(r"(?:^|\s)#local(?=\s|$)", re.I)
+FORCE_SYNC_FLAG_RX = re.compile(r"(?:^|\s)#sync(?=\s|$)", re.I)
+LAYER_TAG_RX = re.compile(r"(?:^|\s)@([a-zA-Z0-9_-]{2,24})(?=\s|$)")
+DATE_LINE_RX = re.compile(
+    r"^\s*(?:[-*+]|\d+\.)?\s*(?:(\[[ xX-]\])\s+)?(?:yearly\s+)?"
+    r"(\d{4}-\d{2}-\d{2}|--?\d{2}-\d{2}|\d{2}-\d{2})(?:\.\.(\d{4}-\d{2}-\d{2}))?\s+(.+?)\s*$",
+    re.I,
+)
+TIME_PREFIX_RX = re.compile(r"^(\d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?)\s+(.+)$")
+KIND_PREFIX_RX = re.compile(r"^\[([a-zA-Z_-]+)(?::([a-zA-Z0-9_-]+))?\]\s*(.+)$")
+
+KIND_ALIASES = {
+    "workout": ("workout", ""), "training": ("workout", ""),
+    "cycling": ("workout", "cycling"), "ride": ("workout", "cycling"),
+    "rad": ("workout", "cycling"), "rennrad": ("workout", "cycling"),
+    "running": ("workout", "running"), "run": ("workout", "running"), "lauf": ("workout", "running"),
+    "strength": ("workout", "strength"), "kraft": ("workout", "strength"),
+    "gym": ("workout", "strength"), "swim": ("workout", "swim"),
+    "goal": ("goal", ""), "race": ("goal", "A"), "wettkampf": ("goal", "A"), "ziel": ("goal", ""),
+    "blocked": ("blocked", ""), "blocker": ("blocked", ""), "urlaub": ("blocked", "vacation"),
+    "vacation": ("blocked", "vacation"), "reise": ("blocked", "travel"), "trip": ("blocked", "travel"),
+    "busy": ("blocked", ""), "abwesend": ("blocked", ""),
+    "birthday": ("birthday", ""), "geburtstag": ("birthday", ""), "bday": ("birthday", ""),
+    "anniversary": ("birthday", "anniversary"), "jahrestag": ("birthday", "anniversary"),
+    "todo": ("todo", ""), "task": ("todo", ""), "aufgabe": ("todo", ""),
+    "deadline": ("deadline", ""), "frist": ("deadline", ""),
+    "event": ("event", ""), "termin": ("event", ""), "meeting": ("event", ""),
+}
+
+_WEEKDAY_ALIASES = {
+    "montag": 0, "mo": 0, "mon": 0, "monday": 0,
+    "dienstag": 1, "di": 1, "tue": 1, "tues": 1, "tuesday": 1,
+    "mittwoch": 2, "mi": 2, "wed": 2, "wednesday": 2,
+    "donnerstag": 3, "do": 3, "thu": 3, "thur": 3, "thurs": 3, "thursday": 3,
+    "freitag": 4, "fr": 4, "fri": 4, "friday": 4,
+    "samstag": 5, "sa": 5, "sat": 5, "saturday": 5, "sonnabend": 5,
+    "sonntag": 6, "so": 6, "sun": 6, "sunday": 6,
+}
+
+
+def strip_sync_comment(text):
+    """Strip all `<!-- g:<uid> -->` comments anywhere in line; returns `(clean_text, first_uid_or_empty)`."""
+    s = str(text or "")
+    matches = list(SYNC_ID_RX.finditer(s))
+    if not matches:
+        return s, ""
+    uid = matches[0].group(1)
+    lead_len = len(s) - len(s.lstrip(" \t"))
+    lead = s[:lead_len]
+    body = SYNC_ID_RX.sub(" ", s[lead_len:])
+    body = re.sub(r"[ \t]{2,}", " ", body).strip()
+    return (f"{lead}{body}" if body else lead.rstrip()), uid
+
+
+def _next_yearly_date(month, day, today):
+    """Return the next occurrence of `(month, day)` on or after `today` (clamping Feb 29 on non-leap years)."""
+    for yr in (today.year, today.year + 1):
+        eff_day = day
+        if month == 2 and day == 29:
+            try:
+                cand = dt.date(yr, 2, 29)
+            except ValueError:
+                cand = dt.date(yr, 2, 28)
+        else:
+            cand = dt.date(yr, month, eff_day)
+        if cand >= today:
+            return cand
+    return dt.date(today.year + 1, month, min(day, 28))
+
+
+def parse_timeline_line(raw, rel="", line_no=0, today=None, default_kind="event", expand_yearly=False):
+    """Canonical parser for dated Atlas timeline & `due:` lines (shared by `cal_sync`, `cal_engine` & hooks).
+
+    Handles checkboxes (`[ ]`/`[x]`/`[-]`), non-trailing/duplicate `<!-- g:uid -->`, date ranges,
+    `HH:MM`/`HH:MM-HH:MM`, `[kind:subkind]` aliases, `[birthday]`/`jahrestag`/`hochzeitstag`,
+    `#local`, `#sync`, `@layer`, and optional yearly `--MM-DD` / birthday projection.
+    """
+    today = today or dt.date.today()
+    no_id, sync_id = strip_sync_comment(raw)
+    m = DATE_LINE_RX.match(no_id)
+    if not m:
+        return None
+    box = (m.group(1) or "").strip().lower()
+    status = "done" if box == "[x]" else ("skipped" if box == "[-]" else "open")
+    d1_str, d2_str, rest = m.group(2), m.group(3), m.group(4).strip()
+
+    time_str = ""
+    tm = TIME_PREFIX_RX.match(rest)
+    if tm:
+        time_str, rest = tm.group(1), tm.group(2).strip()
+
+    kind, subkind = (default_kind or "event"), ""
+    km = KIND_PREFIX_RX.match(rest)
+    if km:
+        rk = km.group(1).lower()
+        rs = (km.group(2) or "").strip()
+        mk, ms = KIND_ALIASES.get(rk, (rk, ""))
+        kind, subkind = mk, rs or ms
+        rest = km.group(3).strip()
+    elif re.search(r"\b(geburtstag|birthday)\b", rest, re.I):
+        kind = "birthday"
+    elif re.search(r"\b(jahrestag|anniversary|hochzeitstag)\b", rest, re.I):
+        kind, subkind = "birthday", "anniversary"
+    elif d2_str and re.search(r"\b(urlaub|dienstreise|trainingslager|reise|blocked|vacation)\b", rest, re.I):
+        kind = "blocked"
+
+    is_local = bool(LOCAL_FLAG_RX.search(rest))
+    force_sync = bool(FORCE_SYNC_FLAG_RX.search(rest))
+    m_layer = LAYER_TAG_RX.search(rest)
+    layer_override = m_layer.group(1).lower() if m_layer else ""
+
+    clean_what = LOCAL_FLAG_RX.sub(" ", rest)
+    clean_what = FORCE_SYNC_FLAG_RX.sub(" ", clean_what)
+    clean_what = re.sub(r"\s+", " ", clean_what).strip()
+
+    explicit_yearly = (
+        bool(re.match(r"^\s*(?:[-*+]|\d+\.)?\s*(?:\[[ xX-]\]\s+)?(?:yearly\s+|--)", no_id, re.I))
+        or len(d1_str) < 10
+    )
+    yearly = explicit_yearly or kind == "birthday"
+
+    if len(d1_str) < 10:
+        if not expand_yearly:
+            return None
+        mm_dd = d1_str.lstrip("-")
+        try:
+            mm, dd = map(int, mm_dd.split("-"))
+            start_d = end_d = _next_yearly_date(mm, dd, today)
+        except ValueError:
+            return None
+    else:
+        try:
+            start_d = dt.date.fromisoformat(d1_str)
+            is_instance_date = (
+                not explicit_yearly
+                and (bool(sync_id) or (str(rel).startswith("calendar/") and start_d.year >= today.year - 1))
+            )
+            if expand_yearly and yearly and not d2_str and not is_instance_date:
+                birth_year = start_d.year
+                start_d = end_d = _next_yearly_date(start_d.month, start_d.day, today)
+                if birth_year < start_d.year and f"{start_d.year - birth_year}" not in clean_what:
+                    clean_what = f"{clean_what} ({start_d.year - birth_year})"
+            else:
+                end_d = dt.date.fromisoformat(d2_str) if d2_str else start_d
+                if is_instance_date:
+                    yearly = False
+        except ValueError:
+            return None
+
+    if end_d < start_d:
+        end_d = start_d
+
+    delta = 0 if start_d <= today <= end_d else ((start_d - today).days if start_d > today else (end_d - today).days)
+    return {
+        "rel": rel,
+        "line": line_no,
+        "raw": raw,
+        "sync_id": sync_id,
+        "status": status,
+        "start": start_d.isoformat(),
+        "end": end_d.isoformat(),
+        "start_date": start_d,
+        "end_date": end_d,
+        "delta": delta,
+        "time": time_str,
+        "kind": kind,
+        "subkind": subkind,
+        "what": clean_what,
+        "raw_what": rest,
+        "is_local": is_local,
+        "force_sync": force_sync,
+        "layer_override": layer_override,
+        "yearly": yearly,
+    }
+
 
 def _norm_todo_compare(text):
     """Normalize Markdown task text for resilient matching when line numbers shift."""
@@ -218,27 +395,49 @@ def _atomic_write_text(target_real, content):
 
 
 def parse_target_date(spec, today=None):
-    """Parse `YYYY-MM-DD`, `+Nd`, `+Nw`, or natural aliases (`today`/`heute`, `tomorrow`/`morgen`) into `YYYY-MM-DD`."""
+    """Parse `YYYY-MM-DD`, `DD.MM.YYYY`, `+Nd`, `+Nw`, natural weekdays (`montag..sonntag`, `mon..sun`, `next mon`), or aliases (`today`/`heute`, `tomorrow`/`morgen`) strictly."""
     today = today or dt.date.today()
-    raw = str(spec or "").strip().lower()
+    raw = re.sub(r"\s+", " ", str(spec or "").strip().lower())
     if not raw:
-        raise ValueError("missing target date (expected YYYY-MM-DD or +Nd)")
+        raise ValueError("missing target date (expected YYYY-MM-DD, DD.MM.YYYY, +Nd, or weekday)")
     if raw in ("today", "heute", "0d", "+0d"):
         return today.isoformat()
     if raw in ("tomorrow", "morgen"):
         return (today + dt.timedelta(days=1)).isoformat()
     if raw in ("übermorgen", "uebermorgen", "day-after-tomorrow"):
         return (today + dt.timedelta(days=2)).isoformat()
-    m_rel = re.match(r"^\+?(\d+)\s*([dwm]?)$", raw)
+    m_rel = re.fullmatch(r"\+?(\d+)\s*([dwm]?)", raw)
     if m_rel:
         n = int(m_rel.group(1))
         unit = m_rel.group(2) or "d"
         days = n * (7 if unit == "w" else (30 if unit == "m" else 1))
         return (today + dt.timedelta(days=days)).isoformat()
-    try:
-        return dt.date.fromisoformat(raw[:10]).isoformat()
-    except ValueError as exc:
-        raise ValueError(f"invalid target date '{spec}' (expected YYYY-MM-DD, +Nd, +Nw, today, tomorrow)") from exc
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        try:
+            return dt.date.fromisoformat(raw).isoformat()
+        except ValueError as exc:
+            raise ValueError(f"invalid ISO date '{spec}'") from exc
+    m_de = re.fullmatch(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", raw)
+    if m_de:
+        try:
+            return dt.date(int(m_de.group(3)), int(m_de.group(2)), int(m_de.group(1))).isoformat()
+        except ValueError as exc:
+            raise ValueError(f"invalid DD.MM.YYYY date '{spec}'") from exc
+    m_wd = re.fullmatch(r"(?:(next\s+week|nächste\s+woche|naechste\s+woche|next|nächste[nr]?|naechste[nr]?|kommende[nr]?|am|on)\s+)?([a-zäöüß]+)", raw)
+    if m_wd and m_wd.group(2) in _WEEKDAY_ALIASES:
+        prefix = m_wd.group(1) or ""
+        target_wd = _WEEKDAY_ALIASES[m_wd.group(2)]
+        delta = (target_wd - today.weekday()) % 7
+        if delta == 0:
+            delta = 7
+        if "week" in prefix or "woche" in prefix:
+            # Always land in next calendar week (Mon..Sun following current week)
+            days_to_next_mon = 7 - today.weekday()
+            delta = days_to_next_mon + target_wd
+        return (today + dt.timedelta(days=delta)).isoformat()
+    raise ValueError(
+        f"invalid target date '{spec}' (expected YYYY-MM-DD, DD.MM.YYYY, +Nd, +Nw, today, tomorrow, or weekday)"
+    )
 
 
 def _find_frontmatter_due_lines(lines):
@@ -757,14 +956,23 @@ def rollover_overdue_todos_in_brain(brain, today=None):
         return {"ok": True, "moved": moved}
 
 
-def suggest_free_days(cal_items, today=None, horizon_days=7, count=2):
+def suggest_free_days(cal_items, today=None, horizon_days=7, count=2, excluded_layers=None):
     """Zero-token helper: pick up to `count` lightest upcoming days (preferring 1 weekday + 1 weekend day).
 
-    Avoids `[blocked]` days and ranks remaining days by fewest timed events/workouts.
+    Avoids `[blocked]` days, respects `freebusy: false` items/layers, and ranks remaining days by fewest
+    scheduled events, workouts, `[todo]`s, and `[deadline]`s.
     Returns list of dicts: `[{"date": "YYYY-MM-DD", "weekday": "Thu", "busy_count": 0, "is_weekend": False}]`.
     """
     today = today or dt.date.today()
     wd_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    excl_norm = set()
+    for ex in (excluded_layers or ()):
+        s_ex = str(ex or "").strip().replace("\\", "/").lower()
+        if s_ex:
+            excl_norm.add(s_ex)
+            excl_norm.add(os.path.basename(s_ex))
+            if s_ex.endswith(".md"):
+                excl_norm.add(os.path.basename(s_ex)[:-3])
     candidates = []
     for offset in range(1, max(2, int(horizon_days or 7)) + 1):
         d = today + dt.timedelta(days=offset)
@@ -773,6 +981,17 @@ def suggest_free_days(cal_items, today=None, horizon_days=7, count=2):
         for it in (cal_items or []):
             if it.get("status") not in ("open", None, ""):
                 continue
+            if it.get("freebusy") is False:
+                continue
+            if excl_norm:
+                it_rel = str(it.get("rel") or "").replace("\\", "/").lower()
+                it_layer = str(it.get("layer") or it.get("layer_id") or "").lower()
+                if (
+                    it_rel in excl_norm
+                    or os.path.basename(it_rel) in excl_norm
+                    or (it_layer and it_layer in excl_norm)
+                ):
+                    continue
             s_d = it.get("start")
             e_d = it.get("end") or s_d
             if isinstance(s_d, str):
@@ -788,12 +1007,14 @@ def suggest_free_days(cal_items, today=None, horizon_days=7, count=2):
             if not (s_d <= d <= e_d):
                 continue
             k = str(it.get("kind") or "")
+            if k == "birthday":
+                continue
             if k == "blocked":
                 blocked = True
                 break
-            if k in ("event", "workout") and it.get("time"):
+            if k in ("event", "workout", "todo", "deadline") and it.get("time"):
                 busy_score += 2
-            elif k in ("event", "workout", "goal"):
+            elif k in ("event", "workout", "goal", "todo", "deadline"):
                 busy_score += 1
         if blocked:
             continue
@@ -849,7 +1070,14 @@ def _add_todo_in_brain_unlocked(brain, text, target_date_spec=None, prio="med", 
     target_rel = "calendar/README.md"
     if layer_file and str(layer_file).strip():
         raw_lf = str(layer_file).strip()
-        if "/" in raw_lf or "\\" in raw_lf or ".." in raw_lf or raw_lf in (".", ".."):
+        if (
+            "/" in raw_lf
+            or "\\" in raw_lf
+            or ".." in raw_lf
+            or ":" in raw_lf
+            or raw_lf in (".", "..")
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", raw_lf)
+        ):
             return {"ok": False, "error": f"invalid layer file: {layer_file!r}", "code": 400}
         lf = os.path.basename(raw_lf)
         if not lf.lower().endswith(".md"):
@@ -863,6 +1091,10 @@ def _add_todo_in_brain_unlocked(brain, text, target_date_spec=None, prio="med", 
         cal_dir = os.path.join(brain, "calendar")
         os.makedirs(cal_dir, exist_ok=True)
         cal_path = os.path.join(cal_dir, os.path.basename(target_rel))
+        cal_dir_real = os.path.realpath(cal_dir)
+        cal_path_real = os.path.realpath(cal_path)
+        if cal_path_real != cal_dir_real and not cal_path_real.startswith(cal_dir_real + os.sep):
+            return {"ok": False, "error": f"invalid layer file escape: {layer_file!r}", "code": 400}
         if not os.path.isfile(cal_path):
             lbl = os.path.splitext(os.path.basename(target_rel))[0]
             base = f"---\nsummary: Calendar layer {lbl}\ntags: [atlas, calendar]\ncal_layer: {lbl}\n---\n# Calendar: {lbl}\n\n## Timeline\n"

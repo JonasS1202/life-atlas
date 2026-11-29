@@ -1301,6 +1301,144 @@ class CalSyncUnit(unittest.TestCase):
         self.assertEqual(fb2["days"][1]["free"][0]["end"], "18:00")
         self.assertEqual(fb2["days"][2]["free"][0]["start"], "08:00")  # Nov 28 free
 
+    def test_v190_tz_midnight_local_invite_migration_gcal_retry_pagination_and_offline_discover(self) -> None:
+        """v1.9.0: ZoneInfo + midnight crossing, `#local` external invite no-decline, target calendar migration, end-date conflict, RSVP hash sync, GCal 429 retry/pagination/expired token & offline discover."""
+        # 1. ZoneInfo + midnight crossing (`22:00-02:00` -> 4h, NOT 1h!) + multi-day timed end-time preservation
+        night_item = cal_sync.parse_atlas_timeline_line(
+            "- [ ] 2026-11-26 22:00-02:00 [event] Night Shift", "calendar/README.md", today=self.today
+        )
+        ev_ny = cal_sync.format_atlas_for_gcal(night_item, "n1234567", timezone="America/New_York")
+        self.assertEqual(ev_ny["start"]["dateTime"], "2026-11-26T22:00:00-05:00")
+        self.assertEqual(ev_ny["end"]["dateTime"], "2026-11-27T02:00:00-05:00")
+        pe_ny = cal_sync.parse_gcal_event(ev_ny, timezone="America/New_York")
+        self.assertEqual((pe_ny["start"], pe_ny["end"], pe_ny["time"]), ("2026-11-26", "2026-11-27", "22:00-02:00"))
+
+        # 2. `#local` on external invite (`organizer.self=False`) decouples ONLY locally (NEVER sends `declined` RSVP!)
+        cal_sync.discover_calendars(self.brain, provider=self.provider, execute=True)
+        readme_p = os.path.join(self.brain, "calendar", "README.md")
+        ext_ev = self.fake.seed_event("personal", "user@example.com", {
+            "summary": "Partner Webinar",
+            "organizer": {"email": "host@partner.example", "self": False},
+            "attendees": [{"email": "user@example.com", "self": True, "responseStatus": "accepted"}],
+            "start": {"dateTime": "2026-11-27T15:00:00+01:00"},
+            "end": {"dateTime": "2026-11-27T16:00:00+01:00"},
+        })
+        r_pull = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r_pull["pulled_new"], 1)
+        with open(readme_p, encoding="utf-8") as fh:
+            txt = fh.read()
+        _write(readme_p, txt.replace("Partner Webinar", "Partner Webinar #local"))
+        self.fake.requests.clear()
+        r_loc = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r_loc["pushed_deleted"], 0)
+        self.assertEqual([r for r in self.fake.requests if r[0] in ("PATCH", "DELETE")], [])
+        # Remote attendee RSVP stays `accepted` (NOT declined!)
+        self.assertEqual(
+            self.fake.events[("personal", "user@example.com")][ext_ev["id"]]["attendees"][0]["responseStatus"],
+            "accepted",
+        )
+
+        # 3. Target calendar migration when changing `[event]` -> `[todo]`
+        cfg = cal_sync.load_sync_config(self.brain)
+        pers_ly = next(ly for ly in cfg["layers"] if ly["id"] == "personal")
+        tasks_cid = pers_ly["subcalendars"]["tasks"]
+        _write(readme_p, "# Calendar\n\n## Timeline\n- [ ] 2026-11-28 [event] Convert Me\n")
+        cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        orig_ev = next(e for e in self.fake.events[("personal", "user@example.com")].values() if "Convert Me" in e["summary"])
+        with open(readme_p, encoding="utf-8") as fh:
+            txt = fh.read()
+        _write(readme_p, txt.replace("[event] Convert Me", "[todo] Convert Me"))
+        r_mig = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertTrue(any("[push-migrate]" in a for a in r_mig["actions"]))
+        self.assertEqual(self.fake.events[("personal", "user@example.com")][orig_ev["id"]]["status"], "cancelled")
+        self.assertTrue(any("Convert Me" in e["summary"] for e in self.fake.events[("personal", tasks_cid)].values()))
+
+        # 4. Smart-Merge collision detects diverging `end` dates!
+        _write(readme_p, "# Calendar\n\n## Timeline\n- [ ] 2026-11-26..2026-11-27 [blocked] Trip\n")
+        cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        trip_ev = next(e for e in self.fake.events[("personal", "user@example.com")].values() if "Trip" in e["summary"])
+        with open(readme_p, encoding="utf-8") as fh:
+            txt = fh.read()
+        _write(readme_p, txt.replace("2026-11-26..2026-11-27", "2026-11-26..2026-11-29"))
+        trip_ev["end"] = {"date": "2026-12-01"}  # exclusive -> Nov 30 (differs from Atlas Nov 29!)
+        self.fake.seed_event("personal", "user@example.com", trip_ev, as_delta=True)
+        r_coll = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r_coll["conflicts_added"], 1)
+
+        # 5. `rsvp_event_guarded("declined")` updates hashes so next `run_sync` is a clean 0-op!
+        ext2 = self.fake.seed_event("personal", "user@example.com", {
+            "summary": "Optional Demo",
+            "organizer": {"email": "sales@partner.example", "self": False},
+            "attendees": [{"email": "user@example.com", "self": True, "responseStatus": "needsAction"}],
+            "start": {"dateTime": "2026-11-29T10:00:00+01:00"},
+            "end": {"dateTime": "2026-11-29T11:00:00+01:00"},
+        }, as_delta=True)
+        cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        rsvp_r = cal_sync.rsvp_event_guarded(self.brain, "Optional Demo", "declined", execute=True, provider=self.provider)
+        self.assertTrue(rsvp_r["applied"])
+        r_after_rsvp = cal_sync.run_sync(self.brain, provider=self.provider, execute=True, today=self.today)
+        self.assertEqual(r_after_rsvp["pushed_deleted"], 0)
+        self.assertEqual(r_after_rsvp["pushed_updated"], 0)
+
+        # 6. GCal exponential backoff (429 + 503 -> succeeds on 3rd attempt), pagination > 40 pages, expired token w/o refresh
+        delays: list[float] = []
+        calls = {"n": 0}
+
+        def flaky_http(method, url, headers, body, timeout):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 429, {"error": {"code": 429, "message": "Too Many Requests"}}
+            if calls["n"] == 2:
+                return 503, {"error": {"code": 503, "message": "Backend Error"}}
+            return self.fake(method, url, headers, body, timeout)
+
+        flaky_prov = gcal_provider.GoogleCalendarProvider(self.brain, http_fn=flaky_http, sleep_fn=delays.append)
+        cals_ok = flaky_prov.list_calendars("personal")
+        self.assertGreaterEqual(len(cals_ok), 1)
+        self.assertEqual(delays, [0.5, 1.0])
+
+        # Pagination > 40 pages sets `full_sync=False` & `truncated=True`
+        page_hits = {"n": 0}
+
+        def endless_pages_http(method, url, headers, body, timeout):
+            page_hits["n"] += 1
+            return 200, {"items": [{"id": f"ev_p{page_hits['n']}", "summary": "Page Item"}], "nextPageToken": f"p{page_hits['n'] + 1}"}
+
+        paged_prov = gcal_provider.GoogleCalendarProvider(self.brain, http_fn=endless_pages_http, sleep_fn=lambda _: None)
+        p_res = paged_prov.pull_events("personal", "user@example.com")
+        self.assertEqual(page_hits["n"], 40)
+        self.assertFalse(p_res["full_sync"])
+        self.assertTrue(p_res["truncated"])
+        self.assertEqual(p_res["next_sync_token"], "")
+
+        # Expired access token with NO refresh token returns ("", "refresh_expired")
+        gcal_provider.save_gcal_env(self.brain, {
+            "GCAL_ACCOUNTS": "noref",
+            "GCAL_NOREF_ACCESS_TOKEN": "stale_tok",
+            "GCAL_NOREF_EXPIRES_AT": str(int(time.time()) - 60),
+        })
+        tok_x, err_x = gcal_provider.gcal_refresh_if_needed(self.brain, "noref", http_fn=self.fake)
+        self.assertEqual((tok_x, err_x), ("", "refresh_expired"))
+
+        # 7. `discover_calendars` catches per-account failure and preserves existing layers for unreachable account!
+        self._seed_oauth_accounts()
+        cal_sync.discover_calendars(self.brain, provider=self.provider, execute=True)
+        cfg_before = cal_sync.load_sync_config(self.brain)
+        work_before = [ly for ly in cfg_before["layers"] if ly["account"] == "work"]
+        self.assertEqual(len(work_before), 1)
+
+        def fail_work_http(method, url, headers, body, timeout):
+            if headers.get("Authorization") == "Bearer tok_work":
+                return 500, {"error": "work backend down"}
+            return self.fake(method, url, headers, body, timeout)
+
+        resilient_prov = gcal_provider.GoogleCalendarProvider(self.brain, http_fn=fail_work_http, sleep_fn=lambda _: None)
+        disc_part = cal_sync.discover_calendars(self.brain, provider=resilient_prov, execute=True)
+        self.assertTrue(disc_part["ok"])
+        self.assertTrue(any("work" in w for w in disc_part["warnings"]))
+        cfg_after = cal_sync.load_sync_config(self.brain)
+        self.assertTrue(any(ly["account"] == "work" for ly in cfg_after["layers"]))
+
 
 if __name__ == "__main__":
     unittest.main()

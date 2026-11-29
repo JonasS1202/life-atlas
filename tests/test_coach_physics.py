@@ -309,6 +309,13 @@ class TestBlock4EnvironmentSpikesAndDurability(unittest.TestCase):
         self.assertEqual(meta_legit["spike_count"], 0)
         self.assertFalse(meta_legit["locked_for_records"])
 
+        # Recompute via dict.update() MUST clear stale v1 `locked_for_records=True` & `spike_count=365`!
+        old_act = {"locked_for_records": True, "spike_count": 365, "spike_filter_version": 1}
+        old_act.update(ce.compute_stream_metrics({"watts": outdoor_variance}, ftp_watts=294, weight_kg=75.0, sport="cycling"))
+        self.assertIs(old_act["locked_for_records"], False)
+        self.assertEqual(old_act["spike_count"], 0)
+        self.assertEqual(old_act["spike_filter_version"], 2)
+
         # Genuine hard glitch (2800 W), impossible torque (>350 Nm @ 40 rpm), and stuck zero-cadence power (>=2s) ARE caught!
         w_hard = [240.0] * 80
         c_hard = [90.0] * 80
@@ -844,6 +851,263 @@ class TestBlock7V182CoachRescueAndPrivacy(unittest.TestCase):
         self.assertEqual(int1["secondaryTargetValueTwo"], 95.0)
         # Warmup (no cadence target) must NOT have secondaryTargetType
         self.assertNotIn("secondaryTargetType", gc_steps[0])
+
+
+class TestBlock8V190HybridCapabilityEngine(unittest.TestCase):
+    """v1.9.0 Hybrid Multi-Horizon Capability Engine, 3-Pool ODE, Submax-EF, LSCT & Strength Split."""
+
+    def test_90d_winter_submax_curve_rejected_as_submaximal_efforts_only(self):
+        today = dt.date(2027, 1, 20)
+        # Authentic verified summer/autumn peak 93d ago (outside 90d, inside 180d)
+        peak_act = {
+            "id": "p1",
+            "date": (today - dt.timedelta(days=93)).isoformat(),
+            "name": "Autumn All-Out Golden Hour",
+            "sport": "cycling",
+            "device_watts": True,
+            "duration_min": 95,
+            "avg_w": 265,
+            "np_w": 292,
+            "if": 0.96,
+            "w_bal_min_pct": 8.0,
+            "avg_hr": 168,
+            "max_hr": 188,
+            "rpe": 9.0,
+            "peaks_fresh": {"5s": 1450, "15s": 1020, "3m": 454, "5m": 408, "8m": 361, "10m": 349, "12m": 333, "20m": 318, "60m": 296},
+        }
+        # Submaximal winter base rides inside 90d that form a deceptively exact R^2 = 0.9999, SEE < 1% line at 256 W!
+        winter_acts = [
+            {
+                "id": f"w{i}",
+                "date": (today - dt.timedelta(days=15 + i * 10)).isoformat(),
+                "name": f"Winter Base Z2 #{i}",
+                "sport": "cycling",
+                "device_watts": True,
+                "duration_min": 90,
+                "avg_w": 205,
+                "np_w": 215,
+                "if": 0.72,
+                "w_bal_min_pct": 85.0,
+                "avg_hr": 138,
+                "max_hr": 154,
+                "rpe": 5.0,
+                "temp_c": 6.0,
+                "peaks_fresh": {"3m": 380, "5m": 330, "12m": 287, "20m": 274},
+            }
+            for i in range(4)
+        ]
+        prof_txt = "---\ndepth: pro\nworking_cp_w: 290\nworking_w_prime_kj: 31.0\nworking_cp_source: llm_calibrated\nworking_cp_date: 2026-11-29\nworking_cp_expires: 2027-02-01\n---\n# Profile\n| Parameter | Value |\n|---|---|\n| **Height & Weight** | `180 cm` · `75.0 kg` |\n| **Max HR** | `HRmax: 192 bpm` · `RHR: 48 bpm` |\n"
+        tel = ce.build_coach_telemetry(prof_txt, [peak_act] + winter_acts, today=today)
+
+        # 1. 90d curve MUST be rejected as submaximal_efforts_only despite R^2 >= 0.98!
+        self.assertFalse(tel["cp_model"]["valid"])
+        self.assertIn("submaximal_efforts_only", tel["cp_model"]["quality_flag"])
+        # 2. 180d horizon retains the authentic ~283-291 W peak!
+        self.assertIn("180d", tel["curves"]["epochs"])
+        self.assertTrue(tel["capability_state"]["horizon_fits"]["180d"]["valid"])
+        self.assertGreaterEqual(tel["capability_state"]["peak_potential"]["peak_cp_w"], 280)
+        # 3. Active working CP stays 290 W (passive winter rides NEVER collapse it to 256 W!)
+        self.assertEqual(tel["capability_state"]["active_cp_w"], 290)
+        self.assertEqual(tel["effective_cp_w"], 290)
+        # 4. Non-circularity: changing working_cp_w from 290 to 250 NEVER changes deterministic_prior!
+        tel_alt = ce.build_coach_telemetry(prof_txt.replace("working_cp_w: 290", "working_cp_w: 250"), [peak_act] + winter_acts, today=today)
+        self.assertEqual(
+            tel["capability_state"]["deterministic_prior"]["prior_cp_w"],
+            tel_alt["capability_state"]["deterministic_prior"]["prior_cp_w"],
+        )
+
+    def test_3pool_detraining_ode_scenarios_and_strava_only_illness(self):
+        t_ref = dt.date(2026, 7, 1)
+        prof = {"hr_max": 192, "rhr": 48, "ftp_w": 300}
+        # Warm-start base before t_ref (~65 CTL)
+        pre_acts = [
+            {"date": (t_ref - dt.timedelta(days=d)).isoformat(), "sport": "cycling", "duration_min": 75, "tss": 75, "np_w": 250, "if": 0.83}
+            for d in range(1, 60) if d % 2 == 0
+        ]
+
+        # 1. 90d Base phase with 1x/wk Tempo/MLSS touch -> high retention (~0.93-0.98)
+        base_acts = list(pre_acts) + [
+            {"date": (t_ref + dt.timedelta(days=d)).isoformat(), "sport": "cycling", "duration_min": 90, "tss": 80, "np_w": 255 if d % 7 == 0 else 210, "if": 0.85 if d % 7 == 0 else 0.70}
+            for d in range(1, 91) if d % 2 == 0
+        ]
+        ode_base = ce.compute_detraining_ode(base_acts, t_ref, 300.0, profile=prof, today=t_ref + dt.timedelta(days=90))
+        self.assertGreaterEqual(ode_base["r_detrain"], 0.93)
+
+        # 2. 60d full layoff + 21d (3w) re-entry -> realistic ~0.87-0.93 (NO naive jump to 98%!)
+        reentry_acts = list(pre_acts) + [
+            {"date": (t_ref + dt.timedelta(days=60 + d)).isoformat(), "sport": "cycling", "duration_min": 70, "tss": 68, "np_w": 248 if d % 6 == 0 else 210, "if": 0.83 if d % 6 == 0 else 0.70}
+            for d in range(1, 22) if d % 2 == 0
+        ]
+        ode_re = ce.compute_detraining_ode(reentry_acts, t_ref, 300.0, profile=prof, today=t_ref + dt.timedelta(days=81))
+        self.assertTrue(0.86 <= ode_re["r_detrain"] <= 0.93, ode_re)
+
+        # 3. Long layoff (6-12 months complete inactivity) -> 0.65..0.73
+        ode_6m = ce.compute_detraining_ode(pre_acts, t_ref, 300.0, profile=prof, today=t_ref + dt.timedelta(days=185))
+        ode_12m = ce.compute_detraining_ode(pre_acts, t_ref, 300.0, profile=prof, today=t_ref + dt.timedelta(days=365))
+        self.assertTrue(0.65 <= ode_6m["r_detrain"] <= 0.74, ode_6m)
+        self.assertTrue(0.65 <= ode_12m["r_detrain"] <= 0.70, ode_12m)
+
+        # 4. Strava-only illness detector (>=10d gap + re-entry title keyword) accelerates decay vs healthy gap
+        healthy_gap = list(pre_acts) + [
+            {"date": (t_ref + dt.timedelta(days=25)).isoformat(), "name": "Easy Spin", "sport": "cycling", "duration_min": 45, "tss": 35}
+        ]
+        sick_gap = list(pre_acts) + [
+            {"date": (t_ref + dt.timedelta(days=25)).isoformat(), "name": "Erste Fahrt nach Grippe", "sport": "cycling", "duration_min": 45, "tss": 35}
+        ]
+        ode_h = ce.compute_detraining_ode(healthy_gap, t_ref, 300.0, profile=prof, today=t_ref + dt.timedelta(days=25))
+        ode_s = ce.compute_detraining_ode(sick_gap, t_ref, 300.0, profile=prof, today=t_ref + dt.timedelta(days=25))
+        self.assertGreater(ode_s["illness_days"], 10)
+        self.assertLess(ode_s["r_detrain"], ode_h["r_detrain"])
+
+    def test_downward_field_test_without_hr_supersedes_working_cp_and_ttl_bridge(self):
+        today = dt.date(2026, 11, 29)
+        # Honest detrained field test WITHOUT HR strap (CP ~265 W, W' ~20 kJ) inside 14d
+        # P(3m)=376, P(5m)=332, P(12m)=293 -> CP=265.3 W, W'=19.9 kJ, R^2=0.9999
+        ft_act = {
+            "id": "ft1",
+            "date": (today - dt.timedelta(days=4)).isoformat(),
+            "name": "CP Field-Test Unit 2",
+            "sport": "cycling",
+            "device_watts": True,
+            "duration_min": 65,
+            "avg_w": 230,
+            "np_w": 265,
+            "avg_hr": None,
+            "max_hr": None,
+            "peaks_fresh": {"3m": 376, "5m": 332, "12m": 293},
+            "enriched_peaks": {
+                "3m": {"avg_w": 376, "vi": 1.02, "drift_w": -8, "lead_in_w": 160, "start_s": 900},
+                "5m": {"avg_w": 332, "vi": 1.02, "drift_w": -6, "lead_in_w": 155, "start_s": 1500},
+                "12m": {"avg_w": 293, "vi": 1.03, "drift_w": -5, "lead_in_w": 150, "start_s": 2400},
+            },
+        }
+        prof_txt = "---\ndepth: pro\nworking_cp_w: 300\nworking_w_prime_kj: 22.0\nworking_cp_source: llm_calibrated\nworking_cp_date: 2026-10-15\nworking_cp_expires: 2026-12-30\n---\n# Profile\n| Parameter | Value |\n|---|---|\n| **Height & Weight** | `180 cm` · `75.0 kg` |\n"
+        tel = ce.build_coach_telemetry(prof_txt, [ft_act], today=today)
+        cap = tel["capability_state"]
+        self.assertEqual(cap["working_anchor"]["status"], "superseded_by_field_test")
+        self.assertAlmostEqual(cap["active_cp_w"], 265, delta=2)
+        self.assertIn("FIELD_TEST SUPERSEDES WORKING_CP", cap["status_banner"])
+
+        # Same honest detrained test with GENERIC title & NO HR strap still passes via self-consistent curve signature!
+        ft_generic = dict(ft_act, name="Morning Ride")
+        curves_g = ce.aggregate_epoch_curves([ft_generic], today=today)
+        cp_g = ce.solve_cp_w_prime(
+            {k: curves_g["fresh"][k]["90d"] for k in ("3m", "5m", "12m")},
+            provenance=curves_g["epoch_provenance"]["90d"],
+        )
+        self.assertTrue(cp_g["valid"], cp_g)
+        self.assertAlmostEqual(cp_g["cp_w"], 265, delta=2)
+
+        # TTL expired: <=5% drift stays active (expired_stable); >5% drift activates Bridge Anchor (expired_bridge)
+        res_stable = ce.resolve_active_working_cp(
+            profile={"working_cp_w": 290, "working_cp_expires": "2026-11-20"},
+            deterministic_prior={"prior_cp_w": 282, "floor_w": 265, "ceiling_w": 298},
+            cp_model_90d={"valid": False},
+            peak_potential={"peak_w_prime_kj": 25.0},
+            today=today,
+        )
+        self.assertEqual(res_stable["active_cp_w"], 290)
+        self.assertEqual(res_stable["working_cp_status"], "expired_stable")
+        self.assertIn("WORKING_CP EXPIRED", res_stable["status_banner"])
+
+        res_bridge = ce.resolve_active_working_cp(
+            profile={"working_cp_w": 300, "working_cp_expires": "2026-11-20"},
+            deterministic_prior={"prior_cp_w": 270, "floor_w": 255, "ceiling_w": 290},
+            cp_model_90d={"valid": False},
+            peak_potential={"peak_w_prime_kj": 25.0},
+            today=today,
+        )
+        self.assertEqual(res_bridge["active_cp_w"], 285)  # 0.5*300 + 0.5*270
+        self.assertEqual(res_bridge["working_cp_status"], "expired_bridge")
+        self.assertIn("BRIDGE", res_bridge["status_banner"])
+
+    def test_submax_ef_confounder_gates_w_prime_floor_and_envelope_formatters(self):
+        today = dt.date(2026, 11, 29)
+        t_ref = dt.date(2026, 10, 1)
+        prof = {"hr_max": 192, "rhr": 48}
+        base_out = {
+            "date": "2026-09-25", "sport": "cycling", "device_watts": True, "indoor": False,
+            "duration_min": 90, "avg_w": 210, "np_w": 215, "avg_hr": 140, "temp_c": 16.0, "elev_avg_m": 250,
+        }
+        base_in = {
+            "date": "2026-09-20", "sport": "cycling", "device_watts": True, "indoor": True,
+            "duration_min": 60, "avg_w": 205, "np_w": 208, "avg_hr": 145, "temp_c": 17.0,
+        }
+        # Confounded recent rides: cold (6C), hot (27C), missing temp, high altitude (1550m), indoor heat mismatch (22C vs 17C)
+        confounded = [
+            {"date": "2026-11-10", "sport": "cycling", "device_watts": True, "indoor": False, "duration_min": 75, "avg_w": 210, "np_w": 215, "avg_hr": 135, "temp_c": 6.0},
+            {"date": "2026-11-12", "sport": "cycling", "device_watts": True, "indoor": False, "duration_min": 75, "avg_w": 210, "np_w": 215, "avg_hr": 158, "temp_c": 27.0},
+            {"date": "2026-11-14", "sport": "cycling", "device_watts": True, "indoor": False, "duration_min": 75, "avg_w": 210, "np_w": 215, "avg_hr": 142, "temp_c": None},
+            {"date": "2026-11-16", "sport": "cycling", "device_watts": True, "indoor": False, "duration_min": 75, "avg_w": 210, "np_w": 215, "avg_hr": 152, "temp_c": 15.0, "elev_avg_m": 1550},
+            {"date": "2026-11-18", "sport": "cycling", "device_watts": True, "indoor": True, "duration_min": 60, "avg_w": 205, "np_w": 208, "avg_hr": 156, "temp_c": 22.0},
+        ]
+        ef_conf = ce.compute_submax_ef_likelihood([base_out, base_in] + confounded, t_ref, 300.0, profile=prof, today=today)
+        self.assertIsNone(ef_conf["ef_ratio"])
+        for tag in ("cold_vasoconstriction_bias", "heat_drift_bias", "temp_unknown", "altitude_bias", "indoor_temp_mismatch"):
+            self.assertIn(tag, ef_conf["confounder_tags"])
+
+        # Clean outdoor 15C ride matches outdoor baseline cleanly
+        clean_r = {"date": "2026-11-24", "sport": "cycling", "device_watts": True, "indoor": False, "duration_min": 80, "avg_w": 206, "np_w": 210, "avg_hr": 141, "temp_c": 15.0, "elev_avg_m": 200}
+        ef_ok = ce.compute_submax_ef_likelihood([base_out, clean_r], t_ref, 300.0, profile=prof, today=today)
+        self.assertIsNotNone(ef_ok["ef_ratio"])
+        self.assertAlmostEqual(ef_ok["ef_ratio"], (210 / 141) / (215 / 140), delta=0.01)
+
+        # Physical W'-floor: identical 20m=300W yields LOWER floor for Fast Myotype (32 kJ -> 270.7 W) than Diesel (12 kJ -> 289.0 W)!
+        act_fast = {"id": "f1", "date": "2026-08-01", "name": "CP Field-Test", "sport": "cycling", "device_watts": True, "duration_min": 60, "peaks_fresh": {"3m": 478, "5m": 407, "12m": 344}}
+        act_dies = {"id": "d1", "date": "2026-08-01", "name": "CP Field-Test", "sport": "cycling", "device_watts": True, "duration_min": 60, "peaks_fresh": {"3m": 367, "5m": 340, "12m": 317}}
+        obs_20m = {"id": "r1", "date": "2026-11-20", "name": "Tempo 20m", "sport": "cycling", "device_watts": True, "duration_min": 60, "peaks_fresh": {"20m": 300}}
+        cap_fast = ce.compute_capability_state([act_fast, obs_20m], ce.aggregate_epoch_curves([act_fast, obs_20m], today=today), {"hr_max": 192}, today=today)
+        cap_dies = ce.compute_capability_state([act_dies, obs_20m], ce.aggregate_epoch_curves([act_dies, obs_20m], today=today), {"hr_max": 192}, today=today)
+        self.assertAlmostEqual(cap_fast["deterministic_prior"]["cp_phys_floor_42d"], 270.7, delta=1.5)
+        self.assertAlmostEqual(cap_dies["deterministic_prior"]["cp_phys_floor_42d"], 289.0, delta=1.5)
+        self.assertLess(cap_fast["deterministic_prior"]["cp_phys_floor_42d"], cap_dies["deterministic_prior"]["cp_phys_floor_42d"])
+
+        # Formatters (badge + envelope markdown)
+        self.assertEqual(ce.format_peak_badge({"w": 408, "auth_class": "verified_max", "date": "2026-10-19"}), "✓ max (2026-10-19)")
+        self.assertEqual(ce.format_peak_badge({"w": 277, "auth_class": "submax", "date": "2026-11-14"}), "~ submax (2026-11-14)")
+        md_env = ce.format_capability_envelope_md(cap_fast)
+        self.assertIn("Capability Envelope", md_env)
+        self.assertIn("Peak Potential", md_env)
+
+    def test_lsct_detection_hrmax_blunting_gate_and_strength_upper_lower_split(self):
+        today = dt.date(2026, 11, 29)
+        hm = 192.0
+        # 1. Synthetic LSCT warmup stream (6m@60% -> 6m@80% -> 3m@90% HRmax + 65s coast)
+        w_lsct = [140.0] * 360 + [235.0] * 360 + [295.0] * 180 + [0.0] * 70
+        hr_lsct = [0.60 * hm] * 360 + [0.80 * hm] * 360 + [0.90 * hm] * 180 + [0.90 * hm - 0.65 * k for k in range(70)]
+        sm = ce.compute_stream_metrics({"watts": w_lsct, "heartrate": hr_lsct}, ftp_watts=300, weight_kg=75.0, hr_max=hm)
+        self.assertIn("lsct", sm)
+        self.assertEqual(sm["lsct"]["stage2_80pct_w"], 235)
+        self.assertEqual(sm["lsct"]["stage3_90pct_w"], 295)
+        self.assertGreaterEqual(sm["lsct"]["hrr_60s_bpm"], 35)
+
+        # S7 wires lsct_history & lsct_hrr60_delta AND sharpened hrmax_blunted ignores non-maximal IF=0.92/RPE=7 ride
+        acts_s7 = [
+            {"date": (today - dt.timedelta(days=1)).isoformat(), "sport": "cycling", "duration_min": 65, "if": 0.92, "rpe": 7.0, "w_bal_min_pct": 62.0, "max_hr": 176, "lsct": {"stage2_80pct_w": 240, "stage3_90pct_w": 298, "hrr_60s_bpm": 42}},
+            {"date": (today - dt.timedelta(days=10)).isoformat(), "sport": "cycling", "duration_min": 60, "lsct": {"stage2_80pct_w": 230, "stage3_90pct_w": 290, "hrr_60s_bpm": 38}},
+        ]
+        p7 = pe.compute_pillar7_and_stage2_readiness([], acts_s7, {"hr_max": 192, "rhr": 48}, {"status": "GREEN"}, 295.0, today=today)
+        self.assertFalse(p7["hrmax_blunted"])
+        self.assertEqual(len(p7["lsct_history"]), 2)
+        self.assertEqual(p7["lsct_hrr60_delta"], 4.0)
+
+        # 2. Strength Upper vs Lower split + e1RM trends
+        cls_up = ce.classify_strength_session("Oberkörper Push/Pull (Bankdrücken: 3x8 @ 80kg, Klimmzüge)")
+        cls_lo = ce.classify_strength_session("Heavy Squats 3x5 @ 110kg + RDL 3x8 @ 95kg")
+        self.assertEqual(cls_up["split"], "upper")
+        self.assertFalse(cls_up["lower_body_heavy_flag"])
+        self.assertEqual(cls_lo["split"], "lower")
+        self.assertTrue(cls_lo["lower_body_heavy_flag"])
+        self.assertAlmostEqual(max(cls_lo["e1rm_by_lift"].values()), round(110.0 * (1 + 5 / 30.0), 1), delta=0.2)
+
+        # Upper-body session yesterday MUST NOT trigger leg-interference warning before today's Cycling VO2max!
+        cal_hiit = [{"kind": "workout", "subkind": "cycling", "status": "open", "start": today, "end": today, "time": "17:30", "what": "VO2max 4x4m@115%"}]
+        act_up = [{"date": (today - dt.timedelta(days=1)).isoformat(), "sport": "strength", "name": "Oberkörper Push/Pull", "duration_min": 45}]
+        act_lo = [{"date": (today - dt.timedelta(days=1)).isoformat(), "sport": "strength", "name": "Heavy Squats & Deadlift", "duration_min": 45}]
+        rdy_up = ce.evaluate_readiness_and_guardrails([], {"hr_max": 192}, {"ctl": 50, "atl": 50, "tsb": 0}, act_up, cal_items=cal_hiit, today=today)
+        rdy_lo = ce.evaluate_readiness_and_guardrails([], {"hr_max": 192}, {"ctl": 50, "atl": 50, "tsb": 0}, act_lo, cal_items=cal_hiit, today=today)
+        self.assertFalse(any("leg freshness" in g for g in rdy_up["guardrails"]), rdy_up["guardrails"])
+        self.assertTrue(any("leg freshness" in g for g in rdy_lo["guardrails"]), rdy_lo["guardrails"])
 
 
 if __name__ == "__main__":

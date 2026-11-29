@@ -16,6 +16,25 @@ from atlas_lib import coach_engine as ce  # noqa: E402
 import atlas_mail as am  # noqa: E402
 
 
+def _load_isolated_hook():
+    """Load `atlas_hook.py` bound to a temporary directory (never touching `REPO/_atlas/`)."""
+    import importlib.util
+    import tempfile
+
+    td = tempfile.mkdtemp(prefix="atlas-hook-cm-")
+    brain = os.path.join(td, "brain")
+    os.makedirs(os.path.join(brain, "_atlas", "cache"), exist_ok=True)
+    spec = importlib.util.spec_from_file_location("atlas_hook_cm_isolated", os.path.join(REPO, "core", "hooks", "atlas_hook.py"))
+    hk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hk)
+    hk.BRAIN = brain
+    hk.STATE = os.path.join(brain, "_atlas", "state.json")
+    hk.CACHE = os.path.join(brain, "_atlas", "cache", "index.sqlite")
+    hk.ERR_LOG = os.path.join(brain, "_atlas", "cache", "hook_errors.log")
+    hk.CONFLICTS_FILE = os.path.join(brain, "_atlas", "conflicts.json")
+    return hk, td
+
+
 class CoachMailUnit(unittest.TestCase):
     def test_cp_w_prime_and_cs_d_prime_quality_gating(self):
         # 1. Exact Monod-Scherrer synthetic curve: CP = 300 W, W' = 21,600 J (21.6 kJ)
@@ -511,14 +530,15 @@ class CoachMailUnit(unittest.TestCase):
         self.assertIn("All-Time Defining Cycling Efforts (Enriched):", dna_ctx)
         self.assertIn("began 600s / 120kJ in", dna_ctx)
 
-        # 4. Hook mode detection for Rider DNA
-        hooks_dir = os.path.join(REPO, "core", "hooks")
-        if hooks_dir not in sys.path:
-            sys.path.insert(0, hooks_dir)
-        import atlas_hook
-        mode, why, _ = atlas_hook.detect_coach_mode("Analysiere meine Rider DNA und was ist mein Limiter?")
-        self.assertEqual(mode, "dna")
-        self.assertIn("DNA", why)
+        # 4. Hook mode detection for Rider DNA (isolated temp BRAIN so REPO/_atlas/ is never created)
+        import shutil
+        hk_iso, td_iso = _load_isolated_hook()
+        try:
+            mode, why, _ = hk_iso.detect_coach_mode("Analysiere meine Rider DNA und was ist mein Limiter?")
+            self.assertEqual(mode, "dna")
+            self.assertIn("DNA", why)
+        finally:
+            shutil.rmtree(td_iso, ignore_errors=True)
 
     def test_seven_pillars_diesel_vs_puncheur_ttl_gelbb_and_missing_gate(self):
         today = dt.date(2026, 11, 18)
@@ -678,20 +698,21 @@ class CoachMailUnit(unittest.TestCase):
 
     def test_coach_hook_detects_natural_german_queries(self):
         """Natural German training, history, W/kg, VO2max workout, and RHR/creatine prompts trigger `Atlas coach ->`."""
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("atlas_hook_test", os.path.join(REPO, "core", "hooks", "atlas_hook.py"))
-        hk = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(hk)
-        for prompt, expected_mode in (
-            ("Was steht heute im Training an?", "daily"),
-            ("Schau dir mal meine Formkurve der letzten 6 Monate an", "dna"),
-            ("Mein Ruhepuls ist 48 bpm und ich nehme kein Kreatin", "checkin"),
-            ("Wie war mein letzter Ride am 06.11.?", "checkin"),
-            ("Mach mir eine harte VO2max-Einheit für morgen", "plan-14d"),
-            ("Wie weit bin ich von 4 W/kg entfernt?", "daily"),
-        ):
-            mode, _why, _macro = hk.detect_coach_mode(prompt)
-            self.assertEqual(mode, expected_mode, f"Prompt {prompt!r} resolved to {mode!r}")
+        import shutil
+        hk, td_iso = _load_isolated_hook()
+        try:
+            for prompt, expected_mode in (
+                ("Was steht heute im Training an?", "daily"),
+                ("Schau dir mal meine Formkurve der letzten 6 Monate an", "dna"),
+                ("Mein Ruhepuls ist 48 bpm und ich nehme kein Kreatin", "checkin"),
+                ("Wie war mein letzter Ride am 06.11.?", "checkin"),
+                ("Mach mir eine harte VO2max-Einheit für morgen", "plan-14d"),
+                ("Wie weit bin ich von 4 W/kg entfernt?", "daily"),
+            ):
+                mode, _why, _macro = hk.detect_coach_mode(prompt)
+                self.assertEqual(mode, expected_mode, f"Prompt {prompt!r} resolved to {mode!r}")
+        finally:
+            shutil.rmtree(td_iso, ignore_errors=True)
 
     def test_durability_censoring_gate_submax_long_rides_vs_verified_all_out(self):
         """Passive Z2 rides >25 kJ/kg must NEVER produce a false 30% durability drop when no all-out effort occurred."""
@@ -750,115 +771,115 @@ class CoachMailUnit(unittest.TestCase):
         self.assertIn("verified", tel["durability_5m_90d"][">15 kJ/kg"])
 
     def test_cadence_dsl_zwo_unrolling_and_fit_secondary_target(self):
+        import shutil
         import xml.etree.ElementTree as ET
-        hooks_dir = os.path.join(REPO, "core", "hooks")
-        if hooks_dir not in sys.path:
-            sys.path.insert(0, hooks_dir)
-        import atlas_hook as hk
+        hk, td_iso = _load_isolated_hook()
         from atlas_lib import fit_writer
+        try:
+            line = (
+                "Cadence Mix (82m | 12m WU 52-66% @88rpm, "
+                "4x 30s@225W @105-115rpm / 90s@175W @85-90rpm, "
+                "2x (4m@235W @65-70rpm + 4m@235W @92-98rpm) / 4m@185W @85-90rpm, "
+                "2x 3m@250W @90rpm / 2m@170W @90rpm, "
+                "10m Z2@210W @85-90rpm, 5m free @92rpm, 8m CD 62-48% @85rpm)"
+            )
+            spec = hk.parse_workout_spec(line, subkind="cycling", ftp_watts=305)
+            self.assertEqual(spec["unparsed_tokens"], [])
 
-        line = (
-            "Cadence Mix (82m | 12m WU 52-66% @88rpm, "
-            "4x 30s@225W @105-115rpm / 90s@175W @85-90rpm, "
-            "2x (4m@235W @65-70rpm + 4m@235W @92-98rpm) / 4m@185W @85-90rpm, "
-            "2x 3m@250W @90rpm / 2m@170W @90rpm, "
-            "10m Z2@210W @85-90rpm, 5m free @92rpm, 8m CD 62-48% @85rpm)"
-        )
-        spec = hk.parse_workout_spec(line, subkind="cycling", ftp_watts=305)
-        self.assertEqual(spec["unparsed_tokens"], [])
+            zwo = hk.compile_zwo_xml(spec, date_str="2026-11-20", ftp_watts=305)
+            self.assertNotIn("CadenceResting", zwo)
+            root = ET.fromstring(zwo)
+            w_el = root.find("workout")
+            children = list(w_el)
 
-        zwo = hk.compile_zwo_xml(spec, date_str="2026-11-20", ftp_watts=305)
-        self.assertNotIn("CadenceResting", zwo)
-        root = ET.fromstring(zwo)
-        w_el = root.find("workout")
-        children = list(w_el)
+            # Warmup exact cadence
+            self.assertEqual(children[0].tag, "Warmup")
+            self.assertEqual(children[0].attrib.get("Cadence"), "88")
 
-        # Warmup exact cadence
-        self.assertEqual(children[0].tag, "Warmup")
-        self.assertEqual(children[0].attrib.get("Cadence"), "88")
+            # 4x spin-ups with distinct On/Off cadence ranges MUST unroll to 8 SteadyState steps (Hammerhead bugfix)
+            spin_steps = children[1:9]
+            self.assertTrue(all(el.tag == "SteadyState" for el in spin_steps))
+            self.assertEqual(spin_steps[0].attrib.get("CadenceLow"), "105")
+            self.assertEqual(spin_steps[0].attrib.get("CadenceHigh"), "115")
+            self.assertEqual(spin_steps[1].attrib.get("CadenceLow"), "85")
+            self.assertEqual(spin_steps[1].attrib.get("CadenceHigh"), "90")
 
-        # 4x spin-ups with distinct On/Off cadence ranges MUST unroll to 8 SteadyState steps (Hammerhead bugfix)
-        spin_steps = children[1:9]
-        self.assertTrue(all(el.tag == "SteadyState" for el in spin_steps))
-        self.assertEqual(spin_steps[0].attrib.get("CadenceLow"), "105")
-        self.assertEqual(spin_steps[0].attrib.get("CadenceHigh"), "115")
-        self.assertEqual(spin_steps[1].attrib.get("CadenceLow"), "85")
-        self.assertEqual(spin_steps[1].attrib.get("CadenceHigh"), "90")
+            # Compound intervals (2x (4m@65-70 + 4m@92-98) / 4m@85-90) -> 2+1+2 = 5 SteadyState steps
+            cmp_steps = children[9:14]
+            self.assertEqual(cmp_steps[0].attrib.get("CadenceLow"), "65")
+            self.assertEqual(cmp_steps[0].attrib.get("CadenceHigh"), "70")
+            self.assertEqual(cmp_steps[1].attrib.get("CadenceLow"), "92")
+            self.assertEqual(cmp_steps[1].attrib.get("CadenceHigh"), "98")
+            self.assertEqual(cmp_steps[2].attrib.get("CadenceLow"), "85")
+            self.assertEqual(cmp_steps[2].attrib.get("CadenceHigh"), "90")
 
-        # Compound intervals (2x (4m@65-70 + 4m@92-98) / 4m@85-90) -> 2+1+2 = 5 SteadyState steps
-        cmp_steps = children[9:14]
-        self.assertEqual(cmp_steps[0].attrib.get("CadenceLow"), "65")
-        self.assertEqual(cmp_steps[0].attrib.get("CadenceHigh"), "70")
-        self.assertEqual(cmp_steps[1].attrib.get("CadenceLow"), "92")
-        self.assertEqual(cmp_steps[1].attrib.get("CadenceHigh"), "98")
-        self.assertEqual(cmp_steps[2].attrib.get("CadenceLow"), "85")
-        self.assertEqual(cmp_steps[2].attrib.get("CadenceHigh"), "90")
+            # Equal exact On/Off cadence stays compact <IntervalsT ... Cadence="90"/>
+            self.assertEqual(children[14].tag, "IntervalsT")
+            self.assertEqual(children[14].attrib.get("Cadence"), "90")
 
-        # Equal exact On/Off cadence stays compact <IntervalsT ... Cadence="90"/>
-        self.assertEqual(children[14].tag, "IntervalsT")
-        self.assertEqual(children[14].attrib.get("Cadence"), "90")
+            # SteadyState, FreeRide, Cooldown
+            self.assertEqual(children[15].attrib.get("CadenceLow"), "85")
+            self.assertEqual(children[15].attrib.get("CadenceHigh"), "90")
+            self.assertEqual(children[16].tag, "FreeRide")
+            self.assertEqual(children[16].attrib.get("Cadence"), "92")
+            self.assertEqual(children[17].tag, "Cooldown")
+            self.assertEqual(children[17].attrib.get("Cadence"), "85")
 
-        # SteadyState, FreeRide, Cooldown
-        self.assertEqual(children[15].attrib.get("CadenceLow"), "85")
-        self.assertEqual(children[15].attrib.get("CadenceHigh"), "90")
-        self.assertEqual(children[16].tag, "FreeRide")
-        self.assertEqual(children[16].attrib.get("Cadence"), "92")
-        self.assertEqual(children[17].tag, "Cooldown")
-        self.assertEqual(children[17].attrib.get("Cadence"), "85")
+            # FIT binary workout file includes valid CRCs and secondary cadence target fields
+            fit_with = fit_writer.compile_fit_workout_bytes(
+                "2026-11-20 Cadence Mix", sport="cycling", parsed_spec=spec, ftp_watts=305, now_unix=1795170000
+            )
+            self.assertEqual(fit_with[8:12], b".FIT")
+            hdr_crc = int.from_bytes(fit_with[12:14], "little")
+            self.assertEqual(hdr_crc, fit_writer.fit_crc16(fit_with[:12]))
+            file_crc = int.from_bytes(fit_with[-2:], "little")
+            self.assertEqual(file_crc, fit_writer.fit_crc16(fit_with[:-2]))
 
-        # FIT binary workout file includes valid CRCs and secondary cadence target fields
-        fit_with = fit_writer.compile_fit_workout_bytes(
-            "2026-11-20 Cadence Mix", sport="cycling", parsed_spec=spec, ftp_watts=305, now_unix=1795170000
-        )
-        self.assertEqual(fit_with[8:12], b".FIT")
-        hdr_crc = int.from_bytes(fit_with[12:14], "little")
-        self.assertEqual(hdr_crc, fit_writer.fit_crc16(fit_with[:12]))
-        file_crc = int.from_bytes(fit_with[-2:], "little")
-        self.assertEqual(file_crc, fit_writer.fit_crc16(fit_with[:-2]))
-
-        # Workout without cadence stays compact (no extra secondary target columns)
-        spec_no_cad = hk.parse_workout_spec("Base (40m | 10m WU 55-70%, 20m Z2@68%, 10m CD 65-50%)", ftp_watts=305)
-        fit_without = fit_writer.compile_fit_workout_bytes(
-            "2026-11-20 Base", sport="cycling", parsed_spec=spec_no_cad, ftp_watts=305, now_unix=1795170000
-        )
-        self.assertEqual(fit_without[8:12], b".FIT")
-        self.assertGreater(len(fit_with), len(fit_without))
+            # Workout without cadence stays compact (no extra secondary target columns)
+            spec_no_cad = hk.parse_workout_spec("Base (40m | 10m WU 55-70%, 20m Z2@68%, 10m CD 65-50%)", ftp_watts=305)
+            fit_without = fit_writer.compile_fit_workout_bytes(
+                "2026-11-20 Base", sport="cycling", parsed_spec=spec_no_cad, ftp_watts=305, now_unix=1795170000
+            )
+            self.assertEqual(fit_without[8:12], b".FIT")
+            self.assertGreater(len(fit_with), len(fit_without))
+        finally:
+            shutil.rmtree(td_iso, ignore_errors=True)
 
     def test_hammerhead_force_recreate_delete_and_reupload(self):
+        import shutil
         import tempfile
-        hooks_dir = os.path.join(REPO, "core", "hooks")
-        if hooks_dir not in sys.path:
-            sys.path.insert(0, hooks_dir)
-        import atlas_hook as hk
+        hk, td_iso = _load_isolated_hook()
         from atlas_lib import coach_connectors as cc
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                brain = os.path.join(td, "brain")
+                mock_dir = os.path.join(td, "mock")
+                os.makedirs(os.path.join(brain, "coach"), exist_ok=True)
+                today = dt.date(2026, 11, 20)
+                cal_items = [{
+                    "kind": "workout", "subkind": "cycling", "status": "open", "start": today,
+                    "what": "Spin-Ups (30m | 10m WU 55-68% @88rpm, 4x 30s@225W @105-115rpm / 90s@175W @85-90rpm, 12m CD 62-48% @85rpm)",
+                }]
+                r1 = cc.sync_calendar_workouts_to_devices(
+                    brain=brain, cal_items=cal_items, parse_workout_spec_fn=hk.parse_workout_spec,
+                    compile_zwo_xml_fn=hk.compile_zwo_xml, ftp_watts=305, days=14, execute=True,
+                    mock_dir=mock_dir, today=today,
+                )
+                hh1 = [a for a in r1["device_actions"] if "Hammerhead" in a]
+                self.assertEqual(len(hh1), 1)
+                self.assertIn("POST", hh1[0])
 
-        with tempfile.TemporaryDirectory() as td:
-            brain = os.path.join(td, "brain")
-            mock_dir = os.path.join(td, "mock")
-            os.makedirs(os.path.join(brain, "coach"), exist_ok=True)
-            today = dt.date(2026, 11, 20)
-            cal_items = [{
-                "kind": "workout", "subkind": "cycling", "status": "open", "start": today,
-                "what": "Spin-Ups (30m | 10m WU 55-68% @88rpm, 4x 30s@225W @105-115rpm / 90s@175W @85-90rpm, 12m CD 62-48% @85rpm)",
-            }]
-            r1 = cc.sync_calendar_workouts_to_devices(
-                brain=brain, cal_items=cal_items, parse_workout_spec_fn=hk.parse_workout_spec,
-                compile_zwo_xml_fn=hk.compile_zwo_xml, ftp_watts=305, days=14, execute=True,
-                mock_dir=mock_dir, today=today,
-            )
-            hh1 = [a for a in r1["device_actions"] if "Hammerhead" in a]
-            self.assertEqual(len(hh1), 1)
-            self.assertIn("POST", hh1[0])
-
-            r2 = cc.sync_calendar_workouts_to_devices(
-                brain=brain, cal_items=cal_items, parse_workout_spec_fn=hk.parse_workout_spec,
-                compile_zwo_xml_fn=hk.compile_zwo_xml, ftp_watts=305, days=14, execute=True,
-                mock_dir=mock_dir, today=today, force_recreate=True,
-            )
-            hh2 = [a for a in r2["device_actions"] if "Hammerhead" in a]
-            self.assertEqual(len(hh2), 2)
-            self.assertIn("DELETE", hh2[0])
-            self.assertIn("POST", hh2[1])
+                r2 = cc.sync_calendar_workouts_to_devices(
+                    brain=brain, cal_items=cal_items, parse_workout_spec_fn=hk.parse_workout_spec,
+                    compile_zwo_xml_fn=hk.compile_zwo_xml, ftp_watts=305, days=14, execute=True,
+                    mock_dir=mock_dir, today=today, force_recreate=True,
+                )
+                hh2 = [a for a in r2["device_actions"] if "Hammerhead" in a]
+                self.assertEqual(len(hh2), 2)
+                self.assertIn("DELETE", hh2[0])
+                self.assertIn("POST", hh2[1])
+        finally:
+            shutil.rmtree(td_iso, ignore_errors=True)
 
     def test_v182_p0_mail_ics_valarm_stack_and_attachment_guard(self):
         """P0-11: `.ics` parser isolates nested `VALARM`, handles quoted TZID colons & escapes; attachments block traversal/dotfiles/collisions."""
@@ -924,6 +945,230 @@ class CoachMailUnit(unittest.TestCase):
             with open(save_dir / "invoice.pdf", "rb") as fh1, open(save_dir / "invoice_2.pdf", "rb") as fh2:
                 self.assertEqual(fh1.read(), b"INVOICE-FIRST")
                 self.assertEqual(fh2.read(), b"INVOICE-SECOND")
+
+    def test_v190_mail_batch_fetch_ingest_cursor_literals_labels_bulk_and_html(self):
+        """v1.9.0: Batched UID FETCH, safe ingest cursor advancement, IMAP literal folders, paren-safe X-GM-LABELS, bulk guard, RFC-3501 flag validation & nested HTMLStripper."""
+        import argparse
+        import json
+        import tempfile
+        from email.message import EmailMessage
+        from pathlib import Path
+        from unittest.mock import patch
+
+        # 1. Nested HTMLStripper depth: </style> inside <head> must NOT un-skip <title>!
+        cleaned = am.html_to_text(
+            "<html><head><style>body{color:red}</style><title>Hidden Title</title></head>"
+            "<body><p>Visible Body</p></body></html>"
+        )
+        self.assertEqual(cleaned, "Visible Body")
+
+        # 2. Paren- & quote-safe X-GM-LABELS parser
+        flgs, lbls = am.parse_imap_flags_and_labels(
+            '1 (UID 42 FLAGS (\\Seen \\Flagged) X-GM-LABELS ("Steuern (2026)" "\\\\Inbox" "Projekt (A/B)" Arbeit))'
+        )
+        self.assertEqual(flgs, ["\\Seen", "\\Flagged"])
+        self.assertEqual(lbls, ["Steuern (2026)", "\\Inbox", "Projekt (A/B)", "Arbeit"])
+
+        # 3. RFC 3501 flag atom validation
+        self.assertEqual(am.normalize_flag_list(["seen", "$Important", "Custom_Tag"]), ["\\Seen", "$Important", "Custom_Tag"])
+        for bad_flag in ("bad)flag", "inject\r\nLOGOUT", '"quoted"'):
+            with self.assertRaises(ValueError):
+                am.normalize_flag_list([bad_flag])
+
+        # 4. Bulk-Write-Guard (>5 UIDs blocked even with --yes unless --allow-bulk / --force-bulk)
+        import contextlib
+        import io
+        acc_stub = {"id": "main", "user": "u@example.com", "label": "Main", "allow_write": True}
+        six_previews = [{"uid": str(i), "folder": "INBOX", "date": "", "from": "a@b", "subject": f"S{i}", "flags": [], "labels": []} for i in range(6)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(am.enforce_write_safety_gate(acc_stub, "MOVE", "d", six_previews, assume_yes=True, json_mode=True, allow_bulk=False))
+            self.assertTrue(am.enforce_write_safety_gate(acc_stub, "MOVE", "d", six_previews, assume_yes=True, json_mode=True, allow_bulk=True))
+        parser = am.build_parser()
+        ns_bulk = parser.parse_args(["move", "1", "2", "-t", "Archive", "-i", "--allow-bulk"])
+        self.assertTrue(ns_bulk.interactive)
+        self.assertTrue(ns_bulk.allow_bulk)
+        ns_force = parser.parse_args(["move", "1", "2", "-t", "Archive", "--force-bulk"])
+        self.assertTrue(ns_force.allow_bulk)
+
+        # 5. UTC chronological sort helper handles mixed offsets cleanly
+        t_plus2 = am._message_sort_ts({"date": "2026-11-26T10:00:00+02:00"})  # 08:00Z
+        t_minus5 = am._message_sort_ts({"date": "2026-11-26T09:00:00-05:00"})  # 14:00Z
+        self.assertLess(t_plus2, t_minus5)
+
+        # 6. FakeIMAP: Literal folders + Batched UID FETCH (65 msgs in 2 roundtrips!) + must_exist error + safe ingest cursor
+        class _FakeIMAP:
+            capabilities = (b"IMAP4REV1", b"X-GM-EXT-1")
+
+            def __init__(self, msgs_by_uid: dict[int, bytes], fail_body_uids: set[int] | None = None):
+                self.msgs = msgs_by_uid
+                self.fail_body_uids = set(fail_body_uids or ())
+                self.fetch_calls: list[tuple[str, str]] = []
+                self.logged_out = False
+
+            def capability(self):
+                return "OK", [b"IMAP4REV1 X-GM-EXT-1"]
+
+            def list(self):
+                return "OK", [
+                    b'(\\HasNoChildren) "/" "INBOX"',
+                    (b'(\\HasNoChildren) "/" {15}', b'Folder "Quoted"'),
+                    b'(\\HasNoChildren) NIL Archive',
+                ]
+
+            def select(self, folder, readonly=True):
+                if "INBOX" in folder or "Archive" in folder or "Quoted" in folder:
+                    return "OK", [str(len(self.msgs)).encode("ascii")]
+                return "NO", [b"Mailbox does not exist"]
+
+            def response(self, code):
+                if code == "UIDVALIDITY":
+                    return "UIDVALIDITY", [b"999"]
+                return code, [None]
+
+            def uid(self, cmd, *args):
+                c = cmd.lower()
+                if c == "search":
+                    all_u = " ".join(str(u) for u in sorted(self.msgs)).encode("ascii")
+                    return "OK", [all_u]
+                if c == "fetch":
+                    uid_set, spec = str(args[0]), str(args[1])
+                    self.fetch_calls.append((uid_set, spec))
+                    is_body_full = "HEADER.FIELDS" not in spec
+                    out = []
+                    for tok in uid_set.split(","):
+                        u = int(tok)
+                        if is_body_full and u in self.fail_body_uids:
+                            continue
+                        raw = self.msgs.get(u)
+                        if raw is None:
+                            continue
+                        meta = f'{u} (UID {u} FLAGS (\\Seen) X-GM-LABELS ("Steuern (2026)") BODY[] {{{len(raw)}}})'.encode("utf-8")
+                        out.append((meta, raw))
+                        out.append(b")")
+                    return "OK", out
+                return "BAD", []
+
+            def logout(self):
+                self.logged_out = True
+                return "BYE", []
+
+        # 6a. Literal folder parsing & must_exist=True error
+        msgs_65 = {}
+        for u in range(1, 66):
+            m = EmailMessage()
+            m["Subject"] = f"Msg {u}"
+            m["From"] = "sender@example.com"
+            m["Date"] = "Thu, 26 Nov 2026 10:00:00 +0100"
+            m["Message-ID"] = f"<m-{u}@example.com>"
+            m.set_content(f"Body {u}")
+            msgs_65[u] = m.as_bytes()
+        conn65 = _FakeIMAP(msgs_65)
+        flds = am.list_imap_folders(conn65)
+        self.assertIn('Folder "Quoted"', [f["name"] for f in flds])
+        self.assertIn("Archive", [f["name"] for f in flds])
+        with self.assertRaises(RuntimeError):
+            am.fetch_messages_in_folder(conn65, "NoSuchFolder", must_exist=True)
+
+        # 6b. Batched UID FETCH: 65 messages fetched in only 2 IMAP calls (50 + 15), newest UID first!
+        listed = am.fetch_messages_in_folder(conn65, "INBOX", limit=65, headers_only=True)
+        self.assertEqual(len(listed), 65)
+        self.assertEqual(listed[0]["uid"], "65")
+        self.assertEqual(listed[-1]["uid"], "1")
+        self.assertEqual(len(conn65.fetch_calls), 2)
+
+        # 6c. `cmd_ingest`: cursor stops at `min(failed_uids) - 1`, strips invisible unicode, retries cleanly on next run
+        def _mk_pdf_mail(uid_n: int, body_txt: str) -> bytes:
+            mm = EmailMessage()
+            mm["Subject"] = f"Invoice {uid_n}"
+            mm["From"] = "billing@example.com"
+            mm["Date"] = "Thu, 26 Nov 2026 10:00:00 +0100"
+            mm["Message-ID"] = f"<inv-{uid_n}@example.com>"
+            mm.set_content(body_txt)
+            mm.add_attachment(b"%PDF-1.4", maintype="application", subtype="pdf", filename=f"inv_{uid_n}.pdf")
+            return mm.as_bytes()
+
+        ing_msgs = {
+            10: _mk_pdf_mail(10, "First\u200b\ufeffInvoice"),
+            11: _mk_pdf_mail(11, "Second\u200bInvoice"),
+            12: _mk_pdf_mail(12, "ThirdInvoice"),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            brain_p = Path(td) / "brain"
+            (brain_p / "_atlas").mkdir(parents=True, exist_ok=True)
+            (brain_p / "_secrets").mkdir(parents=True, exist_ok=True)
+            env_p = brain_p / "_secrets" / "mail.env"
+            orig_sec = am.SECRETS_PATH
+            am.SECRETS_PATH = env_p
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    am.cmd_init(argparse.Namespace(account="MAIN", label="Main", host="imap.example.com", port=993, user="u@example.com", password="secret", force=False))
+                if os.name != "nt":
+                    self.assertEqual(os.stat(env_p).st_mode & 0o777, 0o600)
+
+                conn_fail11 = _FakeIMAP(ing_msgs, fail_body_uids={11})
+                ns_ing = argparse.Namespace(
+                    account="main", all_accounts=False, folder="INBOX", limit=50,
+                    since=None, include_all=False, reset_cursor=False, backfill=False,
+                    execute=True, json=True, root=td,
+                )
+                with patch.object(am, "connect_imap", return_value=conn_fail11), contextlib.redirect_stdout(io.StringIO()):
+                    am.cmd_ingest(ns_ing)
+                st1 = json.loads((brain_p / "_atlas" / "state.json").read_text(encoding="utf-8"))
+                # UID 11 failed -> cursor MUST stop at 10 (NOT 12!), so UID 11 is retried next run!
+                self.assertEqual(st1["mail_ingest"]["main:INBOX"]["last_uid"], 10)
+                stub10 = next((brain_p / "inbox").glob("*_10_*.md")).read_text(encoding="utf-8")
+                self.assertNotIn("\u200b", stub10)
+                self.assertNotIn("\ufeff", stub10)
+
+                # Second run with UID 11 healthy -> UID 11 ingested & cursor advances to 12!
+                conn_ok = _FakeIMAP(ing_msgs, fail_body_uids=set())
+                with patch.object(am, "connect_imap", return_value=conn_ok), contextlib.redirect_stdout(io.StringIO()):
+                    am.cmd_ingest(ns_ing)
+                st2 = json.loads((brain_p / "_atlas" / "state.json").read_text(encoding="utf-8"))
+                self.assertEqual(st2["mail_ingest"]["main:INBOX"]["last_uid"], 12)
+                self.assertTrue(list((brain_p / "inbox").glob("*_11_*.md")))
+            finally:
+                am.SECRETS_PATH = orig_sec
+
+        # 7. STARTTLS enforcement & strict loopback-only plaintext opt-out (`SSL="plain"` / `ATLAS_MAIL_ALLOW_PLAINTEXT_LOCALHOST=1`)
+        class _DummyPlainIMAP:
+            def __init__(self, host, port, timeout=20):
+                self.host = host
+                self.port = port
+                self.starttls_called = False
+                self.logged_in = False
+
+            def starttls(self, ssl_context=None):
+                self.starttls_called = True
+
+            def login(self, u, p):
+                self.logged_in = True
+
+            def logout(self):
+                return "BYE", []
+
+        base_acc = {"id": "t", "configured": True, "port": 143, "user": "u", "password": "pw", "ssl": False}
+        with patch.object(am.imaplib, "IMAP4", _DummyPlainIMAP):
+            # Remote host + SSL="plain" -> strictly refused
+            with self.assertRaises(RuntimeError):
+                am.connect_imap(dict(base_acc, host="imap.example.com", ssl_mode="plain"))
+            # Remote host + SSL="false" -> MUST call STARTTLS even if env var is set
+            with patch.dict(os.environ, {"ATLAS_MAIL_ALLOW_PLAINTEXT_LOCALHOST": "1"}):
+                c_rem = am.connect_imap(dict(base_acc, host="imap.example.com", ssl_mode="starttls"))
+                self.assertTrue(c_rem.starttls_called)
+            # Loopback + SSL="plain" -> plaintext allowed without STARTTLS
+            c_loc_plain = am.connect_imap(dict(base_acc, host="127.0.0.1", ssl_mode="plain"))
+            self.assertFalse(c_loc_plain.starttls_called)
+            self.assertTrue(c_loc_plain.logged_in)
+            # Loopback + SSL="false" without env -> still enforces STARTTLS
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ATLAS_MAIL_ALLOW_PLAINTEXT_LOCALHOST", None)
+                c_loc_tls = am.connect_imap(dict(base_acc, host="127.0.0.1", ssl_mode="starttls"))
+                self.assertTrue(c_loc_tls.starttls_called)
+            # Loopback + SSL="false" + env opt-out -> plaintext allowed without STARTTLS
+            with patch.dict(os.environ, {"ATLAS_MAIL_ALLOW_PLAINTEXT_LOCALHOST": "1"}):
+                c_loc_env = am.connect_imap(dict(base_acc, host="localhost", ssl_mode="starttls"))
+                self.assertFalse(c_loc_env.starttls_called)
 
 
 if __name__ == "__main__":

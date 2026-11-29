@@ -255,6 +255,127 @@ class GraphEngineUnit(unittest.TestCase):
         self.assertEqual(graph_engine.parse_frontmatter(new_block)["tags"], ["auto"])
         self.assertIn("aliases:\n  - kfz\n", new_block)
 
+        # Multiline YAML folded (`>`) and literal (`|`) scalars + escaped quotes
+        multi_doc = (
+            "---\n"
+            "name: test-skill\n"
+            "description: >-\n"
+            "  First line of description\n"
+            "  second line here.\n"
+            "notes: |\n"
+            "  Alpha\n"
+            "  Beta\n"
+            'summary: "Quoted \\"value\\" with #hash"\n'
+            "---\n# Body\n"
+        )
+        fm_m = graph_engine.parse_frontmatter(multi_doc)
+        self.assertEqual(fm_m["description"], "First line of description second line here.")
+        self.assertEqual(fm_m["notes"], "Alpha\nBeta")
+        self.assertEqual(fm_m["summary"], 'Quoted "value" with #hash')
+
+    def test_v190_raw_links_incoming_edge_healing_and_budget_edges_dirty(self):
+        # 1. Source page references a not-yet-existing target via wikilink and markdown link
+        src_p = self.write_page(
+            "areas/projects/plan.md",
+            "---\nsummary: Plan\ntags: [work]\n---\n# Plan\n\n"
+            "Waiting for [[Future Partner]] and [Spec](spec-doc.md).\n",
+        )
+        graph_engine.sync_index(self.brain)
+        g0 = graph_engine.inspect_page_graph(self.brain, "areas/projects/plan.md", include_unlinked=False)
+        self.assertEqual(g0["outlinks"], [])
+
+        # Touch/remember mtime of plan.md so plan.md is NOT reparsed from disk
+        plan_mtime = os.stat(src_p).st_mtime
+
+        # 2. Now create the targets — incoming edges from plan.md must heal purely from SQLite `raw_links`!
+        self.write_page(
+            "people/future-partner.md",
+            "---\nsummary: Partner\ntags: [person]\n---\n# Future Partner\n",
+        )
+        self.write_page(
+            "areas/projects/spec-doc.md",
+            "---\nsummary: Spec\ntags: [work]\n---\n# Spec Doc\n",
+        )
+        # Budget=0 simulates time-budget cut before finishing -> marks `edges_dirty='1'`
+        graph_engine.sync_index(self.brain, budget=0.0)
+        conn = graph_engine.open_graph_db(self.brain)
+        try:
+            dirty_flag = conn.execute("SELECT val FROM meta WHERE key = 'edges_dirty'").fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(dirty_flag)
+        self.assertEqual(dirty_flag["val"], "1")
+
+        # Full sync clears `edges_dirty='0'` and heals incoming edges without touching plan.md
+        graph_engine.sync_index(self.brain, budget=None)
+        self.assertEqual(os.stat(src_p).st_mtime, plan_mtime)
+        conn = graph_engine.open_graph_db(self.brain)
+        try:
+            dirty_after = conn.execute("SELECT val FROM meta WHERE key = 'edges_dirty'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(dirty_after["val"], "0")
+
+        g_partner = graph_engine.inspect_page_graph(self.brain, "people/future-partner.md", include_unlinked=False)
+        self.assertTrue(any(b["src"] == "areas/projects/plan.md" for b in g_partner["backlinks"]), g_partner)
+        g_spec = graph_engine.inspect_page_graph(self.brain, "areas/projects/spec-doc.md", include_unlinked=False)
+        self.assertTrue(any(b["src"] == "areas/projects/plan.md" for b in g_spec["backlinks"]), g_spec)
+
+        # 3. Re-aliasing target heals unresolved wikilink pointing to the newly added alias
+        self.write_page(
+            "areas/projects/alias-ref.md",
+            "---\nsummary: Ref\ntags: [work]\n---\n# Ref\n\nUses [[Secret Codename]].\n",
+        )
+        graph_engine.sync_index(self.brain)
+        self.write_page(
+            "people/future-partner.md",
+            "---\nsummary: Partner\ntags: [person]\naliases: [Secret Codename]\n---\n# Future Partner\n",
+        )
+        graph_engine.sync_index(self.brain)
+        g_partner2 = graph_engine.inspect_page_graph(self.brain, "people/future-partner.md", include_unlinked=False)
+        self.assertTrue(any(b["src"] == "areas/projects/alias-ref.md" for b in g_partner2["backlinks"]), g_partner2)
+
+    def test_v190_include_unlinked_false_and_percent20_space_filenames(self):
+        self.write_page(
+            "areas/notes/My Guide.md",
+            "---\nsummary: Guide with spaces\ntags: [work]\naliases: [SpaceGuide]\n---\n# My Guide\n\nDetails.\n",
+        )
+        self.write_page(
+            "areas/notes/ref.md",
+            "---\nsummary: Reference\ntags: [work]\n---\n# Ref\n\nSee [[My Guide]] and plain mention SpaceGuide.\n",
+        )
+        self.write_page(
+            "areas/notes/unlinked.md",
+            "---\nsummary: Unlinked\ntags: [work]\n---\n# Unlinked\n\nMentions SpaceGuide without brackets.\n",
+        )
+        idx = graph_engine.sync_index(self.brain)
+
+        # `include_unlinked=False` skips unlinked disk scan
+        g_fast = graph_engine.inspect_page_graph(self.brain, "areas/notes/My Guide.md", include_unlinked=False)
+        self.assertEqual(g_fast["unlinked_mentions"], [])
+        g_full = graph_engine.inspect_page_graph(self.brain, "areas/notes/My Guide.md", include_unlinked=True)
+        self.assertTrue(any(u["src"] == "areas/notes/unlinked.md" for u in g_full["unlinked_mentions"]), g_full)
+
+        # Wikilink compilation encodes spaces as `%20`, and validation resolves `%20` with zero broken links
+        rels = {
+            "areas/notes/My Guide.md": os.path.join(self.brain, "areas/notes/My Guide.md"),
+            "areas/notes/ref.md": os.path.join(self.brain, "areas/notes/ref.md"),
+            "areas/notes/unlinked.md": os.path.join(self.brain, "areas/notes/unlinked.md"),
+        }
+        v1 = graph_engine.validate_and_analyze_brain(self.brain, os.path.dirname(self.brain), rels, idx=idx)
+        self.assertEqual(v1["broken"], [])
+        compiled, cnt = v1["wikilink_files"]["areas/notes/ref.md"]
+        self.assertEqual(cnt, 1)
+        self.assertIn("[My Guide](My%20Guide.md)", compiled)
+
+        # Persist compiled `%20` link, re-sync, verify backlink + zero broken links
+        self.write_page("areas/notes/ref.md", compiled)
+        idx2 = graph_engine.sync_index(self.brain)
+        v2 = graph_engine.validate_and_analyze_brain(self.brain, os.path.dirname(self.brain), rels, idx=idx2)
+        self.assertEqual(v2["broken"], [], v2["broken"])
+        g_after = graph_engine.inspect_page_graph(self.brain, "areas/notes/My Guide.md", include_unlinked=False)
+        self.assertTrue(any(b["src"] == "areas/notes/ref.md" for b in g_after["backlinks"]), g_after)
+
 
 if __name__ == "__main__":
     unittest.main()

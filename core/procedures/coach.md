@@ -13,8 +13,8 @@ Atlas Coach strictly separates **Stage 1 deterministic biophysical pre-computati
 - `brain/coach/playbook.md` — **Personal Athlete Playbook & Feelings-File:** inner motivation, lifestyle saboteurs, gut/fueling tolerance, indoor/sensor setup, orthopedic notes, and distilled empirical dose-response rules (`(Stand: YYYY-MM-DD)`).
 - `brain/coach/readiness.md` & `brain/coach/biometrics.json` — Canonical timeless 24/7 biometrics store (`RHR`, `HRV RMSSD`, sleep architecture `Deep/REM/Light/Awake`, `HR-Nadir`, respiratory rate, skin temperature delta, `SpO2`, `weight_kg`, `body_fat_pct`, `hourly_steps` NEAT, exact historical `PMC` snapshots, and Strava temporal `workout_links`) paired with a git-ignored 30-day rolling intraday cache (`brain/_atlas/cache/health/intraday/`) and human-readable `readiness.md`.
 - `brain/coach/macro-plan.md` — Autonomous ISO-week season periodization (`Base | Build | Peak | Taper | Deload`).
-- `brain/coach/dna.md` — Autonomous Athlete/Rider DNA Scouting Report + `statcard` JSON.
-- `brain/coach/power-curve.md` & `activities.md` — Multi-Epoch Peak Matrix (`42d / 90d / 365d / All-Time` + yearly trajectory), Multi-Tier Durability, Plan-vs-Actual interval execution scores, and subjective feedback.
+- `brain/coach/dna.md` — Autonomous Athlete/Rider DNA Scouting Report + `statcard` JSON (strictly separating **Structural Phenotype / Peak Potential** from **Current Form / Working State**).
+- `brain/coach/power-curve.md` & `activities.md` — Multi-Epoch Peak Matrix (`42d / 90d / 180d / 365d / All-Time` with date + `✓ max` / `~ submax` provenance badges + Capability Envelope), Multi-Tier Durability, Plan-vs-Actual interval execution scores, and subjective feedback.
 - `brain/calendar/README.md` — Single source of truth for `[goal:A/B]`, `[blocked]`, `[event]`, and 14-day `[workout:cycling|running|strength]` sessions.
 - `brain/coach/workouts/` — Deterministically compiled `.zwo` and binary `.fit` workouts synced via `atlas.py coach push`.
 
@@ -29,7 +29,7 @@ Atlas Coach strictly separates **Stage 1 deterministic biophysical pre-computati
    python -I <ROOT>/brain/_atlas/tools/atlas.py coach compare --epoch-a YYYY-MM-DD..YYYY-MM-DD --epoch-b YYYY-MM-DD..YYYY-MM-DD
    python -I <ROOT>/brain/_atlas/tools/atlas.py coach inspect --date YYYY-MM-DD
    ```
-   `coach inspect` shows the full **Temporal Timeline** (prior night sleep/autonomics -> pre-workout NEAT steps -> Strava workout with exact timestamps -> post-workout HR recovery & following night `D+1`) and automatically hydrates missing 1-Hz Strava streams on demand for older (`>180d`) activities! For initial multi-year history backfill (paginated metadata + up to 730d Google Health daily biometrics), run once: `atlas.py coach sync --days 1095 --health-days 730 --execute`. Use `atlas.py find <words>` whenever broader life context (bike geometry, work travel, medical notes) matters.
+   `coach inspect` shows the full **Temporal Timeline** (prior night sleep/autonomics -> pre-workout NEAT steps -> Strava workout with exact timestamps + intraday wearable HR fusion -> post-workout HR recovery & following night `D+1`) and automatically hydrates missing 1-Hz Strava streams on demand for older (`>180d`) activities! For initial multi-year history backfill (paginated metadata + up to 730d Google Health daily biometrics), run once: `atlas.py coach sync --days 1095 --health-days 730 --execute`; to hydrate top historical peak efforts (`180d..1095d`) rate-limit-safely, run `atlas.py coach sync --backfill-peaks --execute`. Log explicit illness/injury days (also for Strava-only athletes without wearables) via `atlas.py coach note --sick --date YYYY-MM-DD --text "..." --execute`. Use `atlas.py find <words>` whenever broader life context (bike geometry, work travel, medical notes) matters.
 
 ---
 
@@ -84,6 +84,20 @@ All credentials stay local in `brain/_secrets/*.env` (`chmod 600`):
 ---
 
 ## 5. The 7-Pillar Sports-Science Guardrails (2026 Gold Standard)
+
+0. **Hybrid Multi-Horizon Capability Protocol (`[3_capability S3]` — Stage 1 Vector -> Stage 2 Coach):**
+   - **Never collapse an athlete's FTP/CP onto submaximal 90-day base rides!** Stage 1 computes three strictly non-circular quantities in `[3_capability S3]`:
+     1. **Peak Potential (`365d / all_time`):** Validated structural ceiling (`peak_cp_w / peak_w_prime_kj`, peak date & horizon).
+     2. **Deterministic Prior (`[floor_w .. prior_cp_w .. ceiling_w]`, `±sigma_w`, `confidence`, `evidence_state`):** Computed strictly from raw training history (3-pool continuous daily detraining ODE over `Fast` plasma volume, `Structural` mitochondria & `Long-Layoff` pools + confounder-filtered Submax-EF/LSCT Bayesian fusion + 7-pillar physical `W'`-floor). Never depends on `working_cp_w` (zero circularity!).
+     3. **Active Working Anchor (`working_cp_w`, `working_w_prime_kj`, `source`, `expires`, `note`):** Drives daily zones, `.zwo`/`.fit` push, `W'bal`, and `[3B_prescriptions]`. Passive riding NEVER lowers it; only an explicit verified field test (`<= 14d`, `valid=True`, `SEE_CP <= 5%`, `SEE_W' <= 10%`) supersedes it (`[FIELD_TEST SUPERSEDES WORKING_CP]`), or an expired TTL with `> 5%` drift activates a conservative Bridge Anchor.
+   - **Stage 2 LLM Calibration & Context Fusion:** Fuse `[3_capability S3]` (including confounder tags like `cold_vasoconstriction_bias`, `heat_drift_bias`, `indoor_temp_mismatch`, `plasma_volume_transient`) with `playbook.md` (indoor cooling/fan, travel, subjective legs), `biometrics.json`, and multi-season history (`coach history` / `coach compare`). Always explain **structural fitness potential** vs. **current re-entry / plasma-volume state** transparently with a confidence band.
+   - **Minimal-Invasive Calibration First (LSCT before All-Out):** Whenever confidence is `low` or `working_cp_w` expired/drifted, propose a low-cost **LSCT warmup** (`atlas.py coach field-test --unit lsct`) or steady Z2 calibration check *before* demanding disruptive All-Out field tests.
+   - **Explicit Persistence after Athlete Confirmation:** Persist any agreed calibration anchor cleanly via:
+     ```bash
+     python -I <ROOT>/brain/_atlas/tools/atlas.py coach set-profile --working-cp 290 --working-w-prime 31.0 --working-cp-source llm_calibrated --working-cp-ttl 42 --working-cp-note "Base-phase calibration after re-entry" --execute
+     ```
+     (Supports `--indoor-cp-offset`, `--cda-drops`, `--bike-weight`, `--auto-accept-field-tests` as well.)
+   - **Strength Lower/Upper Split:** Upper-body & core hypertrophy sessions (`Oberkörper / Push / Pull / Core`) respect same-day `>= 6h` AMPK/mTORC1 spacing, but do NOT trigger 48h lower-body eccentric interference warnings before cycling HIIT (only heavy lower-body / full-body lifts do).
 
 1. **Ban `FTP_20` (`0.95 * P_20m`), Static `% CP` Above CP & Mental-Math `W'bal`:**
    - **Below `CP` (Sub-CP):** Use Stage 1's unified Mader `>=95%-MFO` `FatMax` plateau plus dynamic `f(CP, vLamax_met)` `LT1`/`MLSS` anchors — NEVER fixed `% CP` across Diesel (`vLamax_met ~0.32`) vs. Sprinter (`~0.80`) phenotypes!

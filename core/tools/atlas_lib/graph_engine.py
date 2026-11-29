@@ -9,10 +9,13 @@ import json
 import math
 import os
 import re
+import secrets
 import sqlite3
+import threading
 import time
+import urllib.parse
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 MAX_PARSE_BYTES = 262_144  # 256 KB per Markdown note is generous while bounding worst-case I/O
 SKIP_DIRS = {".git", "_secrets", "_archive", "_atlas", "node_modules", "__pycache__", ".obsidian", ".trash"}
 TEXT_EXTS = {".md", ".txt"}
@@ -154,30 +157,61 @@ def strip_yaml_comment(val):
     return s.strip()
 
 
+def _unquote_yaml_scalar(val):
+    s = str(val or "").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        return inner.replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
 def parse_frontmatter(text):
-    """Small YAML subset compatible with atlas_hook.frontmatter()."""
+    """Small YAML subset compatible with atlas_hook.frontmatter() (supports inline/block lists, quotes & `>`/`|` scalars)."""
     if not text.startswith("---"):
         return {}
     end = text.find("\n---", 3)
     if end < 0:
         return {}
     out, key = {}, None
-    for line in text[3:end].splitlines():
+    lines = text[3:end].splitlines()
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
         if not line.strip() or line.lstrip().startswith("#"):
+            i += 1
             continue
         m = re.match(r"^([A-Za-z_][\w-]*)\s*:\s*(.*)$", line)
         if m and not line.startswith((" ", "\t", "-")):
-            key, val = m.group(1).lower(), strip_yaml_comment(m.group(2)).strip()
+            key = m.group(1).lower()
+            raw_v = m.group(2).strip()
+            if raw_v in (">", ">-", ">+", "|", "|-", "|+"):
+                block_lines = []
+                i += 1
+                while i < n and (not lines[i].strip() or lines[i].startswith((" ", "\t"))):
+                    block_lines.append(lines[i].strip() if lines[i].strip() else "")
+                    i += 1
+                while block_lines and not block_lines[-1]:
+                    block_lines.pop()
+                if raw_v.startswith("|"):
+                    out[key] = "\n".join(block_lines)
+                else:
+                    out[key] = " ".join(ln for ln in block_lines if ln)
+                continue
+            val = strip_yaml_comment(raw_v).strip()
             if val.startswith("[") and val.endswith("]"):
-                out[key] = [v.strip().strip("\"'") for v in val[1:-1].split(",") if v.strip()]
+                out[key] = [_unquote_yaml_scalar(v) for v in val[1:-1].split(",") if v.strip()]
             else:
-                out[key] = val.strip("\"'") if val else []
+                out[key] = _unquote_yaml_scalar(val) if val else []
+            i += 1
             continue
         m = re.match(r"^\s*-\s+(.*)$", line)
         if m and key is not None:
             if not isinstance(out.get(key), list):
                 out[key] = [out[key]] if out.get(key) else []
-            out[key].append(strip_yaml_comment(m.group(1)).strip().strip("\"'"))
+            out[key].append(_unquote_yaml_scalar(strip_yaml_comment(m.group(1)).strip()))
+        i += 1
     return out
 
 
@@ -546,6 +580,7 @@ def _resolve_target_internal(raw_ref, src_rel, known_rels, rel_lower, by_stem, b
         return (src_rel if sec_part and src_rel in known_rels else None), sec_part, ([src_rel] if src_rel else [])
 
     # 1. Relative to src_rel directory
+    page_part = urllib.parse.unquote(page_part) if "%" in page_part else page_part
     if src_rel:
         cand_rel = fwd(os.path.normpath(os.path.join(os.path.dirname(src_rel), page_part)))
         for c in (cand_rel, cand_rel + ".md", fwd(os.path.join(cand_rel, "README.md"))):
@@ -624,7 +659,8 @@ def _resolve_edges_for_page(src_rel, entry, raw_links, known_rels, rel_lower, by
                 p_part, s_part = raw_target, ""
             if not p_part:
                 continue
-            cand = fwd(os.path.normpath(os.path.join(os.path.dirname(src_rel), p_part)))
+            p_dec = urllib.parse.unquote(p_part) if "%" in p_part else p_part
+            cand = fwd(os.path.normpath(os.path.join(os.path.dirname(src_rel), p_dec)))
             dst = None
             if cand in known_rels:
                 dst = cand
@@ -708,6 +744,13 @@ def _init_schema(conn):
         );
         CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
         CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
+        CREATE TABLE IF NOT EXISTS raw_links (
+            src         TEXT NOT NULL,
+            ltype       TEXT NOT NULL,
+            target      TEXT NOT NULL,
+            context     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_raw_links_src ON raw_links(src);
         CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
             rel UNINDEXED,
             title,
@@ -738,6 +781,7 @@ def _init_schema(conn):
         has_trigram = False
     conn.execute("INSERT OR REPLACE INTO meta(key, val) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
     conn.execute("INSERT OR REPLACE INTO meta(key, val) VALUES ('has_trigram', ?)", ("1" if has_trigram else "0",))
+    conn.execute("INSERT OR REPLACE INTO meta(key, val) VALUES ('edges_dirty', '0')")
 
 
 def _is_sqlite_lock_error(exc):
@@ -888,8 +932,10 @@ def sync_index(brain, budget=None, db_path=None):
 
             removed = [r for r in cached if r not in disk]
             parsed_batch = []
+            budget_exceeded = False
             for _prio, rel, full, mtime, size in sorted(todo):
                 if budget is not None and (time.monotonic() - start) > budget:
+                    budget_exceeded = True
                     # Keep stale entry in returned dict until next call finishes budget
                     if rel in cached:
                         files[rel] = _row_to_entry(cached[rel])
@@ -901,14 +947,33 @@ def sync_index(brain, budget=None, db_path=None):
                     files[rel] = entry
                     parsed_batch.append((rel, mtime, size, parsed))
 
-            if removed or parsed_batch:
+            dirty_row = conn.execute("SELECT val FROM meta WHERE key='edges_dirty'").fetchone()
+            prev_dirty = bool(dirty_row and dirty_row["val"] == "1")
+            identity_changed = bool(removed)
+            if not identity_changed:
+                for rel, _mt, _sz, parsed in parsed_batch:
+                    old_r = cached.get(rel)
+                    if old_r is None:
+                        identity_changed = True
+                        break
+                    e = parsed["entry"]
+                    if old_r["title"] != e["title"] or json.loads(old_r["aliases"] or "[]") != e["aliases"]:
+                        identity_changed = True
+                        break
+
+            if budget_exceeded and not (removed or parsed_batch):
+                with conn:
+                    conn.execute("INSERT OR REPLACE INTO meta(key, val) VALUES ('edges_dirty', '1')")
+            elif removed or parsed_batch or (prev_dirty and not budget_exceeded):
                 known_md = {r for r in disk if r.lower().endswith(".md")}
                 rel_lower, by_stem, by_name = _build_lookup_maps(known_md, files)
+                parsed_rels = {rel for rel, _mt, _sz, _p in parsed_batch}
                 with conn:
                     for r in removed:
                         conn.execute("DELETE FROM pages WHERE rel = ?", (r,))
                         conn.execute("DELETE FROM headings WHERE rel = ?", (r,))
                         conn.execute("DELETE FROM edges WHERE src = ? OR dst = ?", (r, r))
+                        conn.execute("DELETE FROM raw_links WHERE src = ?", (r,))
                         conn.execute("DELETE FROM pages_fts WHERE rel = ?", (r,))
                         if has_trigram:
                             conn.execute("DELETE FROM pages_trigram WHERE rel = ?", (r,))
@@ -917,6 +982,7 @@ def sync_index(brain, budget=None, db_path=None):
                         e = parsed["entry"]
                         conn.execute("DELETE FROM headings WHERE rel = ?", (rel,))
                         conn.execute("DELETE FROM edges WHERE src = ?", (rel,))
+                        conn.execute("DELETE FROM raw_links WHERE src = ?", (rel,))
                         conn.execute("DELETE FROM pages_fts WHERE rel = ?", (rel,))
                         if has_trigram:
                             conn.execute("DELETE FROM pages_trigram WHERE rel = ?", (rel,))
@@ -951,6 +1017,11 @@ def sync_index(brain, budget=None, db_path=None):
                                 "INSERT OR IGNORE INTO headings(rel, anchor, title, line_no) VALUES (?, ?, ?, ?)",
                                 [(rel, anc, htitle, lno) for anc, htitle, lno in parsed["headings"]],
                             )
+                        if parsed["raw_links"]:
+                            conn.executemany(
+                                "INSERT INTO raw_links(src, ltype, target, context) VALUES (?, ?, ?, ?)",
+                                [(rel, lt, tgt, ctx) for lt, tgt, ctx in parsed["raw_links"]],
+                            )
                         edges = _resolve_edges_for_page(
                             rel, e, parsed["raw_links"], known_md, rel_lower, by_stem, by_name
                         )
@@ -973,6 +1044,34 @@ def sync_index(brain, budget=None, db_path=None):
                                     "INSERT INTO pages_trigram(rel, title, aliases, norm_body) VALUES (?, ?, ?, ?)",
                                     (rel, e["title"], aliases_txt, parsed["norm_body"]),
                                 )
+
+                    if budget_exceeded and (identity_changed or parsed_batch or removed or prev_dirty):
+                        conn.execute("INSERT OR REPLACE INTO meta(key, val) VALUES ('edges_dirty', '1')")
+                    elif identity_changed or prev_dirty:
+                        # SQLite-only incoming-edge healing (< 5 ms, 0 disk reads): re-resolve cached raw_links + related
+                        # for untouched pages whenever target identities changed or a prior budget cut deferred healing.
+                        raw_by_src = {}
+                        for rl_row in conn.execute("SELECT src, ltype, target, context FROM raw_links"):
+                            s_rel = rl_row["src"]
+                            if s_rel not in parsed_rels and s_rel in files:
+                                raw_by_src.setdefault(s_rel, []).append(
+                                    (rl_row["ltype"], rl_row["target"], rl_row["context"])
+                                )
+                        heal_srcs = set(raw_by_src.keys()) | {
+                            r for r, e in files.items() if r not in parsed_rels and e.get("related")
+                        }
+                        for s_rel in heal_srcs:
+                            conn.execute("DELETE FROM edges WHERE src = ?", (s_rel,))
+                            h_edges = _resolve_edges_for_page(
+                                s_rel, files[s_rel], raw_by_src.get(s_rel, []),
+                                known_md, rel_lower, by_stem, by_name,
+                            )
+                            if h_edges:
+                                conn.executemany(
+                                    "INSERT OR REPLACE INTO edges(src, dst, kind, anchor, context) VALUES (?, ?, ?, ?, ?)",
+                                    h_edges,
+                                )
+                        conn.execute("INSERT OR REPLACE INTO meta(key, val) VALUES ('edges_dirty', '0')")
             # Strip internal helper key before returning
             for e in files.values():
                 e.pop("_all_aliases", None)
@@ -1672,6 +1771,21 @@ def _add_frontmatter_related(text, new_rels):
     return head + new_line + tail, len(to_add)
 
 
+def _atomic_write_text(path, text):
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def apply_retroactive_links(brain, do_journals=False, do_related=False, do_inline=False, execute=False, db_path=None):
     """Execute or preview retroactive wiki-linking across `journal/` paths, `related:` frontmatter, and inline prose."""
     idx = sync_index(brain, db_path=db_path)
@@ -1690,15 +1804,15 @@ def apply_retroactive_links(brain, do_journals=False, do_related=False, do_inlin
                 continue
             new_text = text
             for h in sorted(hits, key=lambda x: x["start"], reverse=True):
-                repl = f"[{h['label']}]({h['href']})"
+                href_enc = h["href"].replace(" ", "%20")
+                repl = f"[{h['label']}]({href_enc})"
                 new_text = new_text[:h["start"]] + repl + new_text[h["end"]:]
             if new_text != text:
                 files_changed += 1
                 links_added += len(hits)
                 actions.append(f"journal {j_rel}: link {len(hits)} path(s)")
                 if execute:
-                    with open(full, "w", encoding="utf-8", newline="\n") as fh:
-                        fh.write(new_text)
+                    _atomic_write_text(full, new_text)
 
     if do_related or do_inline:
         for src_rel, hits in sorted(scan["mentions"].items()):
@@ -1727,7 +1841,7 @@ def apply_retroactive_links(brain, do_journals=False, do_related=False, do_inlin
                 for h in reversed(non_overlapping):
                     href = fwd(
                         os.path.relpath(os.path.join(brain, h["dst"]), os.path.join(brain, os.path.dirname(src_rel)))
-                    )
+                    ).replace(" ", "%20")
                     repl = f"[{h['matched']}]({href})"
                     new_text = new_text[:h["start"]] + repl + new_text[h["end"]:]
                     c_inline += 1
@@ -1745,8 +1859,7 @@ def apply_retroactive_links(brain, do_journals=False, do_related=False, do_inlin
                     parts.append(f"{c_rel} related:")
                 actions.append(f"page {src_rel}: {', '.join(parts)}")
                 if execute:
-                    with open(full, "w", encoding="utf-8", newline="\n") as fh:
-                        fh.write(new_text)
+                    _atomic_write_text(full, new_text)
 
     if execute and files_changed:
         sync_index(brain, db_path=db_path)
@@ -1814,7 +1927,7 @@ def compile_wikilinks_in_text(brain, src_rel, text, known_md, rel_lower, by_stem
         if dst == src_rel and anchor:
             href = f"#{anchor}"
         else:
-            rel_url = fwd(os.path.relpath(os.path.join(brain, dst), os.path.join(brain, os.path.dirname(src_rel))))
+            rel_url = fwd(os.path.relpath(os.path.join(brain, dst), os.path.join(brain, os.path.dirname(src_rel)))).replace(" ", "%20")
             href = f"{rel_url}#{anchor}" if anchor else rel_url
 
         if label_part:
@@ -2115,14 +2228,15 @@ def validate_and_analyze_brain(brain, root, rels_map, idx=None, db_path=None):
                     if slug and slug not in headings_by_rel.get(rel, {}):
                         broken_anchors.append(f"{rel} -> #{frag}")
                 continue
-            tgt = fwd(os.path.normpath(os.path.join(os.path.dirname(rel), t)))
+            t_dec = urllib.parse.unquote(t) if "%" in t else t
+            tgt = fwd(os.path.normpath(os.path.join(os.path.dirname(rel), t_dec)))
             full = os.path.join(brain, tgt)
             if not os.path.exists(full):
                 if not rel.startswith("_atlas/"):
                     broken.append(f"{rel} -> {t}")
-                    cand = by_base.get(os.path.basename(t).lower(), [])
+                    cand = by_base.get(os.path.basename(t_dec).lower(), [])
                     if len(cand) == 1:
-                        new_t = fwd(os.path.relpath(os.path.join(brain, cand[0]), os.path.join(brain, os.path.dirname(rel))))
+                        new_t = fwd(os.path.relpath(os.path.join(brain, cand[0]), os.path.join(brain, os.path.dirname(rel)))).replace(" ", "%20")
                         fixes.setdefault(rel, []).append((t, new_t))
             else:
                 resolved_md = None
@@ -2230,7 +2344,7 @@ def resolve_page_ref(brain, target_ref, idx=None, db_path=None):
     return _resolve_target_internal(target_ref, "", known_md, rel_lower, by_stem, by_name)
 
 
-def inspect_page_graph(brain, target_ref, idx=None, db_path=None):
+def inspect_page_graph(brain, target_ref, idx=None, db_path=None, include_unlinked=True):
     """Return structured graph report (`page`, `outlinks`, `backlinks`, `unlinked_mentions`) for `atlas.py graph`."""
     if idx is None:
         idx = sync_index(brain, db_path=db_path)
@@ -2259,17 +2373,18 @@ def inspect_page_graph(brain, target_ref, idx=None, db_path=None):
     finally:
         conn.close()
 
-    # Unlinked mentions targeting `rel`
-    scan = scan_retroactive_links(brain, idx=idx, db_path=db_path)
     unlinked = []
-    for src_rel, hits in sorted(scan["mentions"].items()):
-        for h in hits:
-            if h["dst"] == rel and not h["has_body"] and not h["has_related"]:
-                unlinked.append({"src": src_rel, "line": h["line"], "matched": h["matched"], "context": h["snippet"]})
-    for j_rel, hits in sorted(scan["journal_paths"].items()):
-        for h in hits:
-            if h["dst"] == rel:
-                unlinked.append({"src": j_rel, "line": h["line"], "matched": h["raw"], "context": f"unlinked journal path ({h['label']})"})
+    if include_unlinked:
+        # Unlinked mentions targeting `rel`
+        scan = scan_retroactive_links(brain, idx=idx, db_path=db_path)
+        for src_rel, hits in sorted(scan["mentions"].items()):
+            for h in hits:
+                if h["dst"] == rel and not h["has_body"] and not h["has_related"]:
+                    unlinked.append({"src": src_rel, "line": h["line"], "matched": h["matched"], "context": h["snippet"]})
+        for j_rel, hits in sorted(scan["journal_paths"].items()):
+            for h in hits:
+                if h["dst"] == rel:
+                    unlinked.append({"src": j_rel, "line": h["line"], "matched": h["raw"], "context": f"unlinked journal path ({h['label']})"})
 
     e = idx.get(rel, {})
     return {
@@ -2378,8 +2493,8 @@ def build_context_dossier(brain, target_query, hops=1, budget=24000, tag_vocab_m
         if not _append_within_budget(header + "\n" + body + "\n"):
             return "".join(chunks)
 
-    # 2. Compact Backlinks overview for primary page
-    ginfo = inspect_page_graph(brain, seed_rels[0], idx=idx, db_path=db_path)
+    # 2. Compact Backlinks overview for primary page (skip O(N) unlinked-mentions disk scan!)
+    ginfo = inspect_page_graph(brain, seed_rels[0], idx=idx, db_path=db_path, include_unlinked=False)
     backlinks = [b for b in ginfo.get("backlinks", []) if b["kind"] != "tree"]
     if backlinks:
         bl_lines = ["\n## Backlinks\n"]
@@ -2520,3 +2635,573 @@ def resolve_conflict(brain, conflict_id, resolution="", conflicts_path=None):
     if matched is not None:
         save_conflicts(brain, items, conflicts_path)
     return matched
+
+
+_GENERIC_STEM_HEADS = {
+    "allgemein", "alltag", "analyse", "archiv", "archive", "area", "bereich", "business", "businessplan",
+    "checkliste", "coaching", "custom", "datums", "der", "die", "das", "dokumente", "dossier", "entscheidungsanalyse",
+    "experimente", "files", "financial", "finanzen", "fuhrpark", "funktionsspezifikation", "gaming", "gemeinsam",
+    "geometrie", "gesundheit", "gruendungsleitfaden", "guide", "hausrat", "howto", "hund", "ideale", "ideen",
+    "index", "insights", "karriere", "kognitive", "konten", "laufende", "laufwerke", "leitfaden", "leistungsnachweis",
+    "master", "masterplan", "mentale", "mental", "misc", "model", "modelle", "muster", "notes", "offene",
+    "optimierung", "overview", "people", "peripherie", "person", "persoenlicher", "philosophie", "physiologie",
+    "plan", "planung", "playbook", "privat", "project", "projects", "projekt", "projekte", "protokoll",
+    "psychometrie", "psychometrisches", "radsport", "readme", "rechnungsaufstellung", "referenzen", "regeln",
+    "reibung", "report", "roadmap", "router", "settings", "simulation", "sonstiges", "spiele", "steuern",
+    "strategische", "system", "tagesrhythmus", "technik", "template", "training", "uebersicht", "umfassende",
+    "unterlagen", "unternehmertum", "vergleich", "versicherungen", "vertraege", "vorlage", "werte", "wissen",
+    "wissensdatenbank", "wohnen", "wohnung", "zeitformate", "ziele",
+}
+
+
+def build_entity_vocab(idx, skip_pages):
+    """Build deterministic entity lead vocabulary `{term: rel}` from index metadata."""
+    terms = {}
+    derived = {}  # norm_term -> list of (rel, raw_term)
+
+    def _add_derived(raw_t, dst_rel):
+        cleaned = re.sub(r"\s+", " ", str(raw_t or "")).strip(" -–—:·,;/|")
+        nl = norm_text(cleaned).strip()
+        if not nl or len(nl) < 4 or len(nl) > 60:
+            return
+        if nl in PROMPT_STOPWORDS or nl in _GENERIC_STEM_HEADS:
+            return
+        if re.match(r"^(?:\d+|\d{4}-\d{2}-\d{2})$", nl):
+            return
+        derived.setdefault(nl, []).append((dst_rel, cleaned))
+
+    for rel, e in idx.items():
+        if rel in skip_pages or not is_user_knowledge_rel(rel):
+            continue
+        if "/files/" in rel:
+            continue
+        title = e.get("title", "")
+        is_hub = rel.endswith("README.md") and not (rel.startswith("projects/") and rel.count("/") == 2)
+        if 3 <= len(title) <= 70 and not is_hub:
+            terms.setdefault(title, rel)
+        if not is_hub:
+            base_title = re.sub(r"^[^\wA-Za-zÄÖÜäöüß]+", "", title)
+            base_title = re.sub(r"(?i)^(?:project|projekt|person|area|bereich)\s*:\s*", "", base_title).strip()
+            base_title = re.split(r"\s+[—–]\s+|\s+-\s+(?=[A-ZÄÖÜ])", base_title)[0]
+            base_title = re.sub(r"\s*\([^)]*\)\s*", " ", base_title)
+            base_title = re.sub(r"\s+", " ", base_title).strip()
+            if 4 <= len(base_title) <= 60 and base_title != title:
+                _add_derived(base_title, rel)
+            org_base = re.sub(r"(?i)\s+(?:e\.?\s*v\.?|gmbh|gbr|ag|ug|se|kg|inc\.?|llc)$", "", base_title).strip()
+            if 4 <= len(org_base) <= 50 and org_base != base_title:
+                _add_derived(org_base, rel)
+            for part in re.split(r"\s*(?::|&|\+|/|·)\s*", base_title):
+                part = part.strip()
+                p_words = [norm_text(w) for w in re.findall(r"[\w.-]+", part)]
+                if part and not all(w in _GENERIC_STEM_HEADS or w in PROMPT_STOPWORDS for w in p_words):
+                    _add_derived(part, rel)
+            raw_stem = os.path.splitext(os.path.basename(rel))[0]
+            stem = raw_stem.replace("-", " ").replace("_", " ").strip()
+            if 4 <= len(stem) <= 60 and stem.lower() not in ("index", "readme") and not re.match(r"^\d{4}", stem):
+                terms.setdefault(stem, rel)
+                for chunk in re.split(r"\s+(?:und|and|vs|oder|mit)\s+", stem, flags=re.IGNORECASE):
+                    c_words = [norm_text(w) for w in chunk.split() if w]
+                    if c_words and not all(w in _GENERIC_STEM_HEADS or w in PROMPT_STOPWORDS for w in c_words):
+                        _add_derived(chunk, rel)
+                s_words = stem.split()
+                if len(s_words) >= 3 and norm_text(s_words[0]) not in _GENERIC_STEM_HEADS and norm_text(s_words[0]) not in PROMPT_STOPWORDS:
+                    if norm_text(s_words[1]) not in ("und", "and", "mit", "fuer", "fur", "von", "im", "in"):
+                        _add_derived(f"{s_words[0]} {s_words[1]}", rel)
+                for sw in s_words:
+                    nsw = norm_text(sw)
+                    if len(nsw) >= 6 and nsw.isalpha() and nsw not in _GENERIC_STEM_HEADS and nsw not in PROMPT_STOPWORDS:
+                        _add_derived(sw, rel)
+        if rel.startswith("people/") and title:
+            words = title.split()
+            if len(words) >= 2 and len(words[-1]) >= 4:
+                terms.setdefault(words[-1], rel)
+            if words and len(words[0]) >= 3:
+                terms.setdefault(words[0], rel)
+        for a in e.get("aliases", []):
+            terms.setdefault(a, rel)
+
+    existing_norm = {norm_text(k).strip() for k in terms}
+    for nl, entries in derived.items():
+        if nl in existing_norm:
+            continue
+        rels = sorted({r for r, _raw in entries}, key=lambda r: (len(r), r))
+        parents = {os.path.dirname(r) for r in rels}
+        if len(rels) == 1 or len(parents) == 1:
+            chosen_rel = rels[0]
+            disp = next(raw for r, raw in entries if r == chosen_rel)
+            terms.setdefault(disp, chosen_rel)
+            existing_norm.add(nl)
+    for t in idx.get("glossary.md", {}).get("glossary", []):
+        if norm_text(t).strip() not in existing_norm:
+            terms.setdefault(t, "glossary.md")
+    return terms
+
+
+def auto_heal_dirty_pages(brain, dirty_rels, tag_vocab_map=None, db_path=None):
+    """Filter dirty relative paths to user Markdown pages and run `auto_heal_pages`."""
+    clean = [
+        p for p in (dirty_rels or [])
+        if p and p.lower().endswith(".md") and not p.startswith(("_atlas/", "_secrets/", "_archive/"))
+    ]
+    if not clean:
+        return 0
+    return auto_heal_pages(brain, clean, tag_vocab_map=tag_vocab_map, db_path=db_path)
+
+
+# ---------------------------------------------------------------- brain metadata, routing & calendar queries
+
+_NAME_STOP = {"test", "tests", "app", "apps", "demo", "tmp", "temp", "notes", "misc", "code", "project", "projekt",
+              "projects", "projekte", "readme", "main", "src", "docs", "data", "web", "api", "tool", "tools"}
+_CAL_STOP = {"und", "oder", "fuer", "für", "der", "die", "das", "mit", "bei", "von", "auf", "des", "dem", "den",
+             "ein", "eine", "monat", "monats", "jahr", "tag", "tage", "ab", "bis", "inkl", "bzw", "sowie", "pro",
+             "uhr", "euro", "soll", "eingang"}
+_DATE_ITEM_RX = re.compile(
+    r"^\s*(?:-\s*)?(\[[ xX-]\]\s*)?(?:yearly\s+|--)?(\d{4}-\d{2}-\d{2}|\d{2}-\d{2})"
+    r"(?:\.\.(\d{4}-\d{2}-\d{2}))?\b\s*[-:–—]?\s*(.*)$", re.I
+)
+_TODO_ITEM_RX = re.compile(r"^\s*-\s*\[([ xX-])\]\s*(?:\[(high|med|low)\]\s*)?(.+)$", re.I)
+
+
+def norm_path(p):
+    p = os.path.normpath(os.path.expanduser(str(p).strip().strip("\"'")))
+    return p.replace("\\", "/").lower() if os.name == "nt" else p
+
+
+def resolve_project_path(path, root):
+    p = os.path.expanduser(str(path).strip())
+    return os.path.normpath(p if os.path.isabs(p) or re.match(r"^[A-Za-z]:", p) else os.path.join(root, p))
+
+
+def load_tag_vocab(brain):
+    """brain/tags.md: {tag: [synonyms]} from rows `| **tag** | meaning | syn1, syn2 |`."""
+    vocab = {}
+    try:
+        with open(os.path.join(brain, "tags.md"), encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return vocab
+    for line in text.splitlines():
+        if not line.startswith("|") or line.count("|") < 3:
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        m = re.match(r"^\*\*([^*]+)\*\*$", cells[0])
+        if m:
+            syn = cells[2] if len(cells) > 2 else ""
+            vocab[m.group(1).strip().lower()] = [s.strip().lower() for s in syn.split(",") if s.strip()]
+    return vocab
+
+
+def list_projects(idx, root):
+    """Registry: one entry per project page (projects/<slug>/README.md or projects/<slug>.md)."""
+    out = []
+    for rel, e in idx.items():
+        parts = rel.split("/")
+        if parts[0] != "projects" or rel == "projects/README.md":
+            continue
+        if len(parts) == 3 and parts[2].lower() == "readme.md":
+            slug = parts[1]
+        elif len(parts) == 2:
+            slug = os.path.splitext(parts[1])[0]
+        else:
+            continue
+        title = re.sub(r"(?i)^(project|projekt)\s*:\s*", "", e.get("title", "")).strip()
+        names = {slug, title, *e.get("aliases", [])}
+        names |= {os.path.basename(os.path.normpath(p)) for p in e.get("paths", [])}
+        out.append({"slug": slug, "page": rel, "title": title or slug, "paths": e.get("paths", []),
+                    "resolved": [resolve_project_path(p, root) for p in e.get("paths", [])],
+                    "summary": e.get("summary", ""), "names": sorted(n for n in names if n),
+                    "status": e.get("status", "")})
+    return out
+
+
+def _project_name_rx(name):
+    tokens = [t for t in re.split(r"[\s_\-./]+", norm_text(name)) if t]
+    if not tokens or (len(tokens) == 1 and (len(tokens[0]) < 4 or tokens[0] in _NAME_STOP)):
+        return None
+    return re.compile(r"(?<![a-z0-9])" + r"[\s_\-./]*".join(map(re.escape, tokens)) + r"(?![a-z0-9])")
+
+
+def route_projects(prompt, cwd, idx, root, max_routes=3):
+    """Projects the message or the working folder points to: [(project, reason)]."""
+    found = {}
+    here = norm_path(cwd) if cwd else ""
+    text = norm_text(prompt)
+    for p in list_projects(idx, root):
+        inactive = str(p.get("status") or "").strip().lower() in ("done", "archived")
+        for full in p["resolved"]:
+            r = norm_path(full).rstrip("/")
+            if here and (here == r or here.startswith(r + "/")):
+                found.setdefault(p["slug"], (p, "chat runs in its folder"))
+            if r and r in text:
+                found.setdefault(p["slug"], (p, "path in message"))
+        cand_names = [p["slug"]] if inactive else p["names"]
+        for name in cand_names:
+            rx = _project_name_rx(name)
+            if rx and rx.search(text):
+                found.setdefault(p["slug"], (p, f"'{name}' in message"))
+                break
+    return list(found.values())[:max_routes]
+
+
+def detect_user_extensions(brain, prompt):
+    """Match user-grown custom skills/commands in `brain/skills/*/SKILL.md` (`triggers:` or `aliases:`)."""
+    skills_dir = os.path.join(brain, "skills")
+    if not os.path.isdir(skills_dir) or not str(prompt or "").strip():
+        return []
+    low = norm_text(prompt)
+    core_skills_dir = os.path.join(brain, "_atlas", "skills")
+    core_names = set(os.listdir(core_skills_dir)) if os.path.isdir(core_skills_dir) else set()
+    hits = []
+    for name in sorted(os.listdir(skills_dir)):
+        sk_md = os.path.join(skills_dir, name, "SKILL.md")
+        if not os.path.isfile(sk_md):
+            continue
+        try:
+            with open(sk_md, encoding="utf-8", errors="replace") as fh:
+                fm = parse_frontmatter(fh.read(4000))
+        except OSError:
+            continue
+        trigs = list(as_list(fm.get("triggers"))) + list(as_list(fm.get("aliases")))
+        if name not in core_names and len(name) >= 4:
+            trigs.append(name)
+            trigs.append(name.replace("-", " "))
+        for tr in trigs:
+            tn = norm_text(tr).strip()
+            if len(tn) >= 4 and re.search(r"(?<![\w-])" + re.escape(tn) + r"(?![\w-])", low):
+                cmd_cand = ""
+                for sp in (
+                    os.path.join(brain, "howto", "scripts", f"{name}.py"),
+                    os.path.join(skills_dir, name, "scripts", f"{name}.py"),
+                ):
+                    if os.path.isfile(sp):
+                        cmd_cand = name
+                        break
+                hits.append((name, f"skills/{name}/SKILL.md", cmd_cand))
+                break
+    return hits
+
+
+def cal_tokens(text):
+    words = re.findall(r"[a-z0-9äöüß]{3,}", str(text or "").lower())
+    return {w for w in words if w not in _CAL_STOP}
+
+
+def clean_md_inline(text):
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", str(text or ""))
+    text = text.replace("**", "").replace("`", "").strip()
+    return re.sub(r"\s*:\s*$", "", text).strip()
+
+
+def _is_dup_cal_item(candidate, existing_items):
+    c_start, c_end = candidate["start"], candidate["end"]
+    c_what = candidate["what"].lower().strip()
+    c_tokens = cal_tokens(c_what)
+    c_rel = candidate["rel"]
+    c_in_cal = c_rel.startswith("calendar/")
+    c_area = c_rel.split("/")[:2]
+    for ex in existing_items:
+        if ex["start"] != c_start or ex["end"] != c_end:
+            continue
+        if c_in_cal and ex["rel"].startswith("calendar/"):
+            if (
+                ex["what"].lower().strip() == c_what
+                and ex.get("time", "") == candidate.get("time", "")
+                and ex.get("kind", "") == candidate.get("kind", "")
+            ):
+                return True
+            continue
+        if ex["what"].lower().strip() == c_what:
+            return True
+        if ex["rel"] == c_rel:
+            continue
+        ex_tokens = cal_tokens(ex["what"])
+        if not c_tokens or not ex_tokens:
+            continue
+        overlap = len(c_tokens & ex_tokens)
+        min_len = max(min(len(c_tokens), len(ex_tokens)), 1)
+        same_area = (ex["rel"].split("/")[:2] == c_area) or ex["rel"].startswith("calendar/")
+        if (same_area and overlap >= 2 and overlap / min_len >= 0.5) or (overlap >= 3 and overlap / min_len >= 0.5):
+            return True
+    return False
+
+
+def collect_calendar_items(brain, idx, parse_line_fn, days=30, past_days=3650, include_done=False):
+    today = dt.date.today()
+    items = []
+    cal_dir = os.path.join(brain, "calendar")
+    if os.path.isdir(cal_dir):
+        for fn in sorted(os.listdir(cal_dir)):
+            if not fn.lower().endswith(".md"):
+                continue
+            rel = f"calendar/{fn}"
+            try:
+                with open(os.path.join(cal_dir, fn), encoding="utf-8", errors="replace") as fh:
+                    lines = fh.read().splitlines()
+            except OSError:
+                continue
+            in_fm = False
+            in_fence = False
+            fm_layer = os.path.splitext(fn)[0].lower()
+            fm_label = "Personal" if fn.lower() == "readme.md" else os.path.splitext(fn)[0]
+            fm_color = ""
+            fm_mode = "bidirectional"
+            for i, line in enumerate(lines):
+                if i == 0 and line.strip() == "---":
+                    in_fm = True
+                    continue
+                if in_fm:
+                    st_l = line.strip()
+                    if st_l in ("---", "..."):
+                        in_fm = False
+                    elif ":" in st_l:
+                        fk, fv = st_l.split(":", 1)
+                        fk = fk.strip().lower()
+                        fv = fv.strip().strip("\"'")
+                        if fk == "cal_layer" and fv:
+                            fm_layer = fv.lower()
+                        elif fk == "cal_label" and fv:
+                            fm_label = fv
+                        elif fk == "cal_color" and fv:
+                            fm_color = fv
+                        elif fk == "cal_mode" and fv:
+                            fm_mode = fv.lower()
+                    continue
+                if re.match(r"^\s*(`{3,}|~{3,})", line):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    continue
+                item = parse_line_fn(line, rel, today, default_kind="event")
+                if not item:
+                    continue
+                item["line"] = i + 1
+                item["layer"] = fm_layer
+                item["layer_label"] = fm_label
+                if fm_color:
+                    item["layer_color"] = fm_color
+                item["layer_mode"] = fm_mode
+                item["can_toggle"] = (fm_mode != "read-only") and bool(re.match(r"^\s*(?:[-*+]|\d+\.)?\s*\[[ xX-]\]\s+", line))
+                if not include_done and item["status"] != "open":
+                    continue
+                if -past_days <= item["delta"] <= days and not _is_dup_cal_item(item, items):
+                    items.append(item)
+    ordered_idx = sorted(
+        idx.items(),
+        key=lambda kv: (1 if kv[0].endswith("/README.md") and not kv[0].startswith("self/") else 0, kv[0]),
+    )
+    for rel, e in ordered_idx:
+        for raw in e.get("due", []):
+            item = parse_line_fn(raw, rel, today, default_kind="deadline")
+            if not item:
+                continue
+            item["line"] = 0
+            item["can_toggle"] = (item["kind"] in ("todo", "deadline") and not item.get("yearly"))
+            if not include_done and item["status"] != "open":
+                continue
+            if -past_days <= item["delta"] <= days and not _is_dup_cal_item(item, items):
+                items.append(item)
+    return sorted(items, key=lambda x: (x["delta"], x["start"], x["time"], x["what"]))
+
+
+def collect_open_todos(brain, strip_sync_fn, include_done=False):
+    out = []
+    prio_rank = {"high": 0, "med": 1, "low": 2}
+
+    def _add_todo(status, prio, what, rel, line_no=0, can_toggle=False):
+        what_clean = clean_md_inline(what)
+        if len(what_clean) < 4:
+            return
+        t_new = cal_tokens(what_clean)
+        for ex in out:
+            if ex["what"].lower() == what_clean.lower():
+                return
+            if rel == "calendar/README.md" and ex["rel"] == "calendar/README.md":
+                continue
+            t_ex = cal_tokens(ex["what"])
+            if t_new and t_ex:
+                overlap = len(t_new & t_ex)
+                if overlap >= 2 and overlap / max(min(len(t_new), len(t_ex)), 1) >= 0.6:
+                    return
+        out.append({
+            "status": status, "prio": prio, "what": what_clean, "rel": rel,
+            "line": line_no, "can_toggle": can_toggle, "_r": prio_rank.get(prio, 1),
+        })
+
+    cal_dated_entries = []
+    cal_readme = os.path.join(brain, "calendar", "README.md")
+    if os.path.isfile(cal_readme):
+        try:
+            with open(cal_readme, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            lines = []
+        in_todos = False
+        in_fence = False
+        for idx_ln, line in enumerate(lines, 1):
+            if re.match(r"^\s*(`{3,}|~{3,})", line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            if line.startswith("## "):
+                in_todos = any(w in line.lower() for w in ("to-do", "todo", "aufgaben", "backlog"))
+                continue
+            dm = _DATE_ITEM_RX.match(line)
+            if dm:
+                d_box = (dm.group(1) or "").strip().lower()
+                if d_box != "[-]":
+                    rest_d, _uid = strip_sync_fn(dm.group(4))
+                    rest_d = re.sub(r"^\d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?\s+", "", rest_d.strip())
+                    rest_d = re.sub(r"^\[[a-zA-Z0-9_:-]+\]\s*", "", rest_d).strip()
+                    d_clean = clean_md_inline(rest_d)
+                    if len(d_clean) >= 4:
+                        cal_dated_entries.append((d_clean.lower(), cal_tokens(d_clean)))
+                continue
+            m = _TODO_ITEM_RX.match(line)
+            if not m:
+                continue
+            if not in_todos and not m.group(2):
+                continue
+            box = m.group(1).lower()
+            status = "done" if box == "x" else ("skipped" if box == "-" else "open")
+            if not include_done and status != "open":
+                continue
+            prio = (m.group(2) or "med").lower()
+            _add_todo(status, prio, m.group(3).strip(), "calendar/README.md", line_no=idx_ln, can_toggle=True)
+
+    def _already_dated_in_calendar(what_text):
+        wc = clean_md_inline(what_text).lower()
+        t_c = cal_tokens(wc)
+        for d_low, t_d in cal_dated_entries:
+            if wc == d_low or (len(wc) >= 10 and (wc in d_low or d_low in wc)):
+                return True
+            if t_c and t_d:
+                ov = len(t_c & t_d)
+                if ov >= 2 and ov / max(min(len(t_c), len(t_d)), 1) >= 0.6:
+                    return True
+        return False
+
+    for sub in ("areas", "projects", "self"):
+        sdir = os.path.join(brain, sub)
+        if not os.path.isdir(sdir):
+            continue
+        for dp, dns, fns in os.walk(sdir):
+            dns[:] = sorted(d for d in dns if not d.startswith(".") and d not in SKIP_DIRS)
+            for fn in sorted(fns):
+                if not fn.lower().endswith(".md"):
+                    continue
+                full = os.path.join(dp, fn)
+                rel = os.path.relpath(full, brain).replace("\\", "/")
+                is_checklist_file = any(w in fn.lower() for w in ("todo", "checkliste", "aufgaben"))
+                try:
+                    with open(full, encoding="utf-8", errors="replace") as fh:
+                        lines = fh.read(262_144).splitlines()
+                except OSError:
+                    continue
+                in_open_sec = False
+                in_fence = False
+                for idx_ln, line in enumerate(lines, 1):
+                    if re.match(r"^\s*(`{3,}|~{3,})", line):
+                        in_fence = not in_fence
+                        continue
+                    if in_fence:
+                        continue
+                    if line.startswith("#"):
+                        low_h = line.lower()
+                        in_open_sec = any(w in low_h for w in ("offene punkte", "offene to-dos", "open to-dos",
+                                                               "noch offen", "checkliste", "backlog"))
+                        if "erledigt" in low_h and "offen" not in low_h:
+                            in_open_sec = False
+                        continue
+                    if _DATE_ITEM_RX.match(line):
+                        continue
+                    tm = _TODO_ITEM_RX.match(line)
+                    if tm:
+                        box = tm.group(1).lower()
+                        status = "done" if box == "x" else ("skipped" if box == "-" else "open")
+                        if not include_done and status != "open":
+                            continue
+                        raw_w = tm.group(3).strip()
+                        if raw_w.startswith("(") or len(raw_w) < 4:
+                            continue
+                        if _already_dated_in_calendar(raw_w):
+                            continue
+                        _add_todo(status, (tm.group(2) or "med").lower(), raw_w, rel, line_no=idx_ln, can_toggle=True)
+                        continue
+                    if is_checklist_file and in_open_sec:
+                        nm = re.match(r"^\d+\.\s+\*\*(.+?)\*\*(.*)$", line.strip())
+                        if nm:
+                            headline = (nm.group(1) + " " + nm.group(2)).strip()
+                            if re.search(r"\b(erledigt|abgeschlossen|done)\b", headline, re.I):
+                                continue
+                            if _already_dated_in_calendar(headline):
+                                continue
+                            prio = "high" if re.search(r"\b(urgent|dringend|nachziehen|nachtragen|frist|deadline)\b", headline, re.I) else "med"
+                            _add_todo("open", prio, headline, rel, line_no=idx_ln, can_toggle=False)
+    return sorted(out, key=lambda x: (x["_r"], x["what"]))
+
+
+def collect_actionable_tasks(cal_items, open_todos_list):
+    """Priority-ordered actionable tasks with stable #1..#k numbering (`urgent_dated -> undated -> upcoming_dated`)."""
+    urgent_dated, upcoming_dated = [], []
+    for it in cal_items:
+        if it["kind"] not in ("todo", "deadline"):
+            continue
+        delta = it["delta"]
+        overdue_d = -delta if delta < 0 else 0
+        is_stale = bool(overdue_d >= 7 and it["kind"] == "todo")
+        if delta < 0:
+            if it["kind"] == "deadline":
+                prio, badge = "overdue", f"DEADLINE OVERDUE +{overdue_d} d · {it['start'].isoformat()}"
+            elif is_stale:
+                prio, badge = "overdue", f"STALE +{overdue_d} d · {it['start'].isoformat()}"
+            else:
+                prio, badge = "overdue", f"OVERDUE +{overdue_d} d · {it['start'].isoformat()}"
+        elif delta == 0:
+            prio, badge = "today", f"DUE TODAY · {it['start'].isoformat()}"
+        else:
+            prio, badge = "scheduled", f"in {delta} d · {it['start'].isoformat()}"
+        item = {
+            "source": "due_fm" if int(it.get("line") or 0) == 0 else "dated",
+            "kind": it["kind"], "prio": prio, "badge": badge, "date": it["start"].isoformat(),
+            "delta": delta, "overdue_days": overdue_d, "stale": is_stale,
+            "what": clean_md_inline(it["what"]), "rel": it["rel"],
+            "line": int(it.get("line") or 0), "can_toggle": bool(it.get("can_toggle", False)),
+        }
+        (urgent_dated if delta <= 0 else upcoming_dated).append(item)
+
+    all_dated = urgent_dated + upcoming_dated
+    undated = []
+    for td in open_todos_list:
+        w_clean = td["what"]
+        t_new = cal_tokens(w_clean)
+        dup = False
+        for ex in all_dated:
+            if ex["what"].lower() == w_clean.lower():
+                dup = True
+                break
+            t_ex = cal_tokens(ex["what"])
+            if t_new and t_ex:
+                overlap = len(t_new & t_ex)
+                if td["rel"] == "calendar/README.md" and ex["rel"] == "calendar/README.md":
+                    if overlap >= 3 and overlap / max(len(t_new), len(t_ex), 1) >= 0.85:
+                        dup = True
+                        break
+                elif overlap >= 2 and overlap / max(min(len(t_new), len(t_ex)), 1) >= 0.6:
+                    dup = True
+                    break
+        if dup:
+            continue
+        undated.append({
+            "source": "undated", "kind": "todo", "prio": td["prio"], "badge": f"OPEN · {td['prio']}",
+            "date": "", "delta": None, "what": w_clean, "rel": td["rel"],
+            "line": int(td.get("line") or 0), "can_toggle": bool(td.get("can_toggle", False)),
+        })
+
+    out = urgent_dated + undated + upcoming_dated
+    for i, item in enumerate(out, 1):
+        item["num"] = i
+    return out
+
+
+

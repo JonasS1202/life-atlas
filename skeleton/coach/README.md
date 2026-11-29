@@ -19,9 +19,10 @@ Stand: {{DATE}}. Central coaching hub for **{{USER_NAME}}** (Cycling, Running & 
 | [readiness.md](readiness.md) | Daily readiness & recovery log (`RHR`, sleep, soreness, `GREEN/AMBER/RED`) + longitudinal `CTL/ATL/TSB/ACWR` state |
 | `workouts/` | Deterministically generated `.zwo` cycling workouts (explicit decimal power factors for Hammerhead Karoo & smart trainers) |
 
-## Quick Commands (`atlas.py coach`)
+## Quick Commands (`atlas.py coach` — Windows: `python -I`)
 
-- **Coach context & status (adaptive Simple/Standard/Pro slice):** `python -I _atlas/tools/atlas.py coach context --mode auto`
-- **Sync Strava activities & 1Hz streams:** `python -I _atlas/tools/atlas.py coach sync --execute`
-- **Save ride feedback & readiness check-in:** `python -I _atlas/tools/atlas.py coach note --date YYYY-MM-DD --rhr 48 --sleep 7.5 --rpe 7 --text "..."`
-- **Compile `.zwo` workouts from 14d calendar:** `python -I _atlas/tools/atlas.py coach zwo --all-14d --execute`
+- **Coach context & status (adaptive Simple/Standard/Pro slice):** `python3 -I brain/_atlas/tools/atlas.py coach context --mode auto`
+- **Sync Strava / wearable data & 1Hz streams (`--backfill-peaks` for historical peaks):** `python3 -I brain/_atlas/tools/atlas.py coach sync --execute`
+- **Save ride feedback, readiness check-in or sick day (`--sick`):** `python3 -I brain/_atlas/tools/atlas.py coach note --date YYYY-MM-DD --rhr 48 --sleep 7.5 --rpe 7 --text "..."`
+- **Set calibrated working anchor (`working_cp_w` + TTL):** `python3 -I brain/_atlas/tools/atlas.py coach set-profile --working-cp 290 --working-cp-ttl 42 --execute`
+- **Compile `.zwo` workouts from 14d calendar:** `python3 -I brain/_atlas/tools/atlas.py coach zwo --all-14d --execute`

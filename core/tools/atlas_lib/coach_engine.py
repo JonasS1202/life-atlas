@@ -151,7 +151,7 @@ _SKELETON_ANCHOR_KEYS = (
     "laufschwelle",
 )
 _FRONTMATTER_BIO_RX = re.compile(
-    r"(?im)^(?:weight_kg|weight|gewicht|kfa_pct|kfa|body_fat_pct|body_fat|age|alter|sex|gender|geschlecht|tau_w_mult)\s*:\s*\S"
+    r"(?im)^(?:weight_kg|weight|gewicht|kfa_pct|kfa|body_fat_pct|body_fat|age|alter|sex|gender|geschlecht|tau_w_mult|working_cp_w|working_w_prime_kj)\s*:\s*\S"
 )
 
 
@@ -228,6 +228,13 @@ def parse_athlete_profile(profile_text: str, fallback_ftp: int | None = None, fa
         "has_explicit_ftp": False,
         "cp_w": None,
         "w_prime_kj": None,
+        "working_cp_w": None,
+        "working_w_prime_kj": None,
+        "working_cp_source": None,
+        "working_cp_date": None,
+        "working_cp_expires": None,
+        "working_cp_note": None,
+        "auto_accept_field_tests": False,
         "tau_w_mult": None,
         "tau_w_date": None,
         "cs_mps": None,
@@ -314,6 +321,45 @@ def parse_athlete_profile(profile_text: str, fallback_ftp: int | None = None, fa
     m_twd = re.search(r"(?im)^tau_w_date\s*:\s*(\d{4}-\d{2}-\d{2})\b", profile_text)
     if m_twd:
         info["tau_w_date"] = m_twd.group(1)
+
+    # Hybrid Capability Engine working anchor & hardware frontmatter fields (v1.9.0)
+    m_wcp = re.search(r"(?im)^working_cp_w\s*:\s*(\d{2,3}(?:[.,]\d+)?)\b", profile_text)
+    if m_wcp:
+        info["working_cp_w"] = int(round(float(m_wcp.group(1).replace(",", "."))))
+        explicit_fields.add("working_cp_w")
+    m_wwp = re.search(r"(?im)^working_w_prime_kj\s*:\s*(\d{1,2}(?:[.,]\d+)?)\b", profile_text)
+    if m_wwp:
+        info["working_w_prime_kj"] = round(float(m_wwp.group(1).replace(",", ".")), 1)
+        explicit_fields.add("working_w_prime_kj")
+    m_wsrc = re.search(r"(?im)^working_cp_source\s*:\s*[\"']?([a-z0-9_.\-]+)[\"']?\s*$", profile_text)
+    if m_wsrc:
+        info["working_cp_source"] = m_wsrc.group(1).strip()
+    m_wdt = re.search(r"(?im)^working_cp_date\s*:\s*[\"']?(\d{4}-\d{2}-\d{2})[\"']?\s*$", profile_text)
+    if m_wdt:
+        info["working_cp_date"] = m_wdt.group(1)
+    m_wexp = re.search(r"(?im)^working_cp_expires\s*:\s*[\"']?(\d{4}-\d{2}-\d{2})[\"']?\s*$", profile_text)
+    if m_wexp:
+        info["working_cp_expires"] = m_wexp.group(1)
+    m_wnote = re.search(r"(?im)^working_cp_note\s*:\s*[\"']?(.+?)[\"']?\s*$", profile_text)
+    if m_wnote:
+        val_n = m_wnote.group(1).strip()
+        if val_n and val_n not in ("—", "-", "null", "None"):
+            info["working_cp_note"] = val_n
+    m_aaft = re.search(r"(?im)^auto_accept_field_tests\s*:\s*(true|false|yes|no|ja|nein|1|0)\b", profile_text)
+    if m_aaft:
+        info["auto_accept_field_tests"] = m_aaft.group(1).lower() in ("true", "yes", "ja", "1")
+    m_ioff = re.search(r"(?im)^indoor_cp_offset_w\s*:\s*([+-]?\d{1,2})\b", profile_text)
+    if m_ioff:
+        info["indoor_cp_offset_w"] = int(m_ioff.group(1))
+        explicit_fields.add("indoor_cp_offset_w")
+    m_cda_fm = re.search(r"(?im)^cda_drops\s*:\s*(0[.,]\d{2,4})\b", profile_text)
+    if m_cda_fm:
+        info["cda_drops"] = float(m_cda_fm.group(1).replace(",", "."))
+        explicit_fields.add("cda_drops")
+    m_bw_fm = re.search(r"(?im)^bike_weight_kg\s*:\s*(\d{1,2}(?:[.,]\d+)?)\b", profile_text)
+    if m_bw_fm:
+        info["bike_weight_kg"] = float(m_bw_fm.group(1).replace(",", "."))
+        explicit_fields.add("bike_weight_kg")
 
     in_rules = False
     for raw_line in profile_text.splitlines():
@@ -459,6 +505,16 @@ def parse_athlete_profile(profile_text: str, fallback_ftp: int | None = None, fa
                 if not info["is_skeleton"]:
                     info["has_explicit_ftp"] = True
                     explicit_fields.add("ftp_w")
+
+        elif "working" in k_low and ("cp" in k_low or "anchor" in k_low or "ftp" in k_low):
+            m_wcp_t = re.search(r"(?:cp\s*[:=]?\s*)?(\d{2,3})\s*w\b", v_low)
+            if m_wcp_t and info["working_cp_w"] is None:
+                info["working_cp_w"] = int(m_wcp_t.group(1))
+                explicit_fields.add("working_cp_w")
+            m_wwp_t = re.search(r"(\d{1,2}(?:[.,]\d+)?)\s*kj\b", v_low)
+            if m_wwp_t and info["working_w_prime_kj"] is None:
+                info["working_w_prime_kj"] = float(m_wwp_t.group(1).replace(",", "."))
+                explicit_fields.add("working_w_prime_kj")
 
         elif "cp" in k_low and ("w'" in k_low or "critical power" in k_low or "critical" in v_low):
             m_cp = re.search(r"(?:cp\s*[:=]?\s*)?(\d{2,3})\s*w\b", v_low)
@@ -624,16 +680,28 @@ def _ols_linear(xs: list[float], ys: list[float]) -> tuple[float, float, float]:
     return slope, intercept, r2
 
 
-def solve_cp_w_prime(mmp_dict: dict[str, int | float]) -> dict[str, Any]:
-    """2-parameter Monod & Scherrer linear Work-Time `CP/W'` solver (`W(t) = CP * t + W'`) over 3m–20m MMPs.
+def solve_cp_w_prime(
+    mmp_dict: dict[str, int | float],
+    provenance: dict[str, dict[str, Any]] | None = None,
+    hr_max: int | float | None = None,
+) -> dict[str, Any]:
+    """2-parameter Monod & Scherrer linear Work-Time `CP/W'` solver (`W(t) = CP * t + W'`).
+
+    Prefers the canonical 7-Pillar severe-domain core (`2–15 min`, i.e. `3m/5m/8m/10m/12m`)
+    and uses `20m` only as a flagged fallback (`used_20m_fallback=True`) when `12m` is absent.
 
     Quality gating:
       - >= 1 short anchor in [180s, 300s) (i.e. < 5m, such as 3m)
-      - >= 1 long anchor in [720s, 1200s] (i.e. >= 12m, such as 12m or 20m)
+      - >= 1 long anchor in [720s, 1200s] (i.e. >= 12m, such as 12m or 20m fallback)
       - R^2 >= 0.98
-      - Physiological monotonicity: P_short > P_long * 1.05 and W' >= 2.0 kJ
+      - SEE_CP <= 5.0 % and SEE_W' <= 10.0 % (when >= 3 anchors)
+      - Physiological monotonicity: P_short > P_long * 1.05 and W' in [2.0, 55.0] kJ
+      - Deadlock-free authenticity gate when `provenance` is supplied:
+        requires >= 2 anchors with authenticity >= 0.55 AND >= 1 anchor >= 0.70
+        (including self-consistent curve-signature upgrade for HR-free paced field tests),
+        otherwise `valid=False, quality_flag="submaximal_efforts_only"`.
     """
-    points: list[tuple[int, float, str]] = []
+    all_points: list[tuple[int, float, str]] = []
     for lbl, val in (mmp_dict or {}).items():
         if not val or val <= 0:
             continue
@@ -641,8 +709,46 @@ def solve_cp_w_prime(mmp_dict: dict[str, int | float]) -> dict[str, Any]:
         if sec is None and str(lbl).isdigit():
             sec = int(lbl)
         if sec is not None and 180 <= sec <= 1200:
-            points.append((sec, float(val), str(lbl)))
-    points.sort(key=lambda x: x[0])
+            all_points.append((sec, float(val), str(lbl)))
+    all_points.sort(key=lambda x: x[0])
+
+    def _fit_subset(pts: list[tuple[int, float, str]]) -> tuple[float, float, float, float | None, float | None]:
+        t_arr = [float(p[0]) for p in pts]
+        w_arr = [float(p[0]) * p[1] for p in pts]
+        c_v, wp_v, r2_v = _ols_linear(t_arr, w_arr)
+        s_cp: float | None = None
+        s_wp: float | None = None
+        if len(pts) >= 3 and c_v > 0 and wp_v > 0:
+            n_p = len(pts)
+            mx_v = sum(t_arr) / n_p
+            sxx_v = sum((t - mx_v) ** 2 for t in t_arr)
+            sse_v = sum((wk - (c_v * t + wp_v)) ** 2 for t, wk in zip(t_arr, w_arr))
+            s2_v = sse_v / max(1, n_p - 2)
+            if sxx_v > 1e-9:
+                s_cp = round((math.sqrt(max(0.0, s2_v / sxx_v)) / c_v) * 100.0, 2)
+                s_wp = round((math.sqrt(max(0.0, s2_v * (1.0 / n_p + (mx_v ** 2) / sxx_v))) / wp_v) * 100.0, 2)
+        return c_v, wp_v, r2_v, s_cp, s_wp
+
+    core_pts = [p for p in all_points if 180 <= p[0] <= 900]
+    core_has_short = any(180 <= s < 300 for s, _, _ in core_pts)
+    core_has_long = any(720 <= s <= 900 for s, _, _ in core_pts)
+    if core_has_short and core_has_long and len(core_pts) >= 2:
+        points = core_pts
+        used_20m_fallback = False
+        # If multi-ride 3m..12m core has slight geometric SEE inflation (e.g. SEE_W' > 10% on tight x-span),
+        # allow a consistent 20m anchor fallback ONLY if it does not drag CP down (> -5%) and achieves R^2 >= 0.99 & SEE gate!
+        if len(all_points) > len(core_pts):
+            c_core, _wp_c, r2_c, sc_c, sw_c = _fit_subset(core_pts)
+            core_see_bad = (sc_c is not None and sc_c > 5.0) or (sw_c is not None and sw_c > 10.0)
+            if core_see_bad and r2_c >= 0.98:
+                c_all, _wp_a, r2_a, sc_a, sw_a = _fit_subset(all_points)
+                all_see_ok = (sc_a is None or sc_a <= 5.0) and (sw_a is None or sw_a <= 10.0)
+                if r2_a >= 0.99 and all_see_ok and c_core > 0 and c_all >= c_core * 0.95:
+                    points = all_points
+                    used_20m_fallback = True
+    else:
+        points = all_points
+        used_20m_fallback = any(s > 900 for s, _, _ in points)
 
     has_short = any(180 <= s < 300 for s, _, _ in points)
     has_long = any(720 <= s <= 1200 for s, _, _ in points)
@@ -653,13 +759,15 @@ def solve_cp_w_prime(mmp_dict: dict[str, int | float]) -> dict[str, Any]:
             "w_prime_j": None,
             "w_prime_kj": None,
             "r2": 0.0,
+            "see_cp_pct": None,
+            "see_wp_pct": None,
+            "used_20m_fallback": used_20m_fallback,
+            "authenticity_ok": False if provenance is not None else True,
             "anchors": [p[2] for p in points],
             "quality_flag": "insufficient anchors in 3m–20m window (need >=1 <5m and >=1 >=12m)",
         }
 
-    ts = [float(p[0]) for p in points]
-    works = [float(p[0]) * p[1] for p in points]
-    cp, w_prime, r2 = _ols_linear(ts, works)
+    cp, w_prime, r2, see_cp_pct, see_wp_pct = _fit_subset(points)
 
     p_short = points[0][1]
     p_long = points[-1][1]
@@ -670,10 +778,65 @@ def solve_cp_w_prime(mmp_dict: dict[str, int | float]) -> dict[str, Any]:
         reasons.append("missing >=12m maximal anchor (e.g. 12m/20m)")
     if r2 < 0.98:
         reasons.append(f"R^2={r2:.3f} < 0.98 (uneven effort across durations)")
+    if see_cp_pct is not None and see_cp_pct > 5.0:
+        reasons.append(f"SEE_CP={see_cp_pct:.1f}% > 5.0%")
+    if see_wp_pct is not None and see_wp_pct > 10.0:
+        reasons.append(f"SEE_W'={see_wp_pct:.1f}% > 10.0%")
     if cp <= 50 or w_prime < 2000.0 or p_short <= p_long * 1.05:
         reasons.append("non-maximal flat curve (need true all-out short & long efforts)")
     if w_prime > 55000.0 or (p_long > 0 and cp < 0.62 * p_long):
         reasons.append("unpaced submaximal long anchor skewed 2-parameter slope (W' > 55 kJ or CP << P_long)")
+
+    # Deadlock-free authenticity gate (always evaluated when provenance is supplied)
+    authenticity_ok = True
+    if provenance is not None:
+        eff_auths: list[float] = []
+        sig_paced_cnt = 0
+        hr_max_f = float(hr_max) if (hr_max and float(hr_max) >= 140.0) else None
+        has_contradictory_submax = False
+        for sec_p, w_p, lbl_p in points:
+            pe_p = provenance.get(lbl_p) or {}
+            a_val = float(pe_p.get("authenticity") or 0.0)
+            eff_auths.append(a_val)
+            # Check for explicit contradictory submaximal HR or RPE
+            p_max_hr = pe_p.get("max_hr")
+            p_rpe = pe_p.get("rpe")
+            if hr_max_f and p_max_hr and float(p_max_hr) < 0.85 * hr_max_f:
+                has_contradictory_submax = True
+            if p_rpe is not None and float(p_rpe) <= 6.0:
+                has_contradictory_submax = True
+            # Self-consistent paced effort signature against candidate (cp, w_prime)
+            p_vi = pe_p.get("vi")
+            p_drift = pe_p.get("split_drift_pct")
+            p_lead_ratio = pe_p.get("lead_in_ratio")
+            p_fresh = bool(pe_p.get("fresh_start"))
+            cand_w_dep = (w_p - cp) * sec_p
+            if (
+                p_vi is not None and float(p_vi) <= 1.05
+                and (p_drift is None or float(p_drift) <= 8.0)
+                and cand_w_dep >= 0.80 * w_prime
+                and (p_fresh or (p_lead_ratio is not None and float(p_lead_ratio) >= 1.20) or bool(pe_p.get("field_test_bypass")))
+            ):
+                sig_paced_cnt += 1
+
+        # Self-consistent curve signature upgrade (HR-free & peak-free honest detrained field test!)
+        if (
+            not has_contradictory_submax
+            and len(points) >= 3
+            and r2 >= 0.99
+            and (see_cp_pct is not None and see_cp_pct <= 4.0)
+            and (see_wp_pct is not None and see_wp_pct <= 8.0)
+            and w_prime >= 8000.0
+            and p_short >= cp * 1.15
+            and sig_paced_cnt >= 2
+        ):
+            eff_auths = [max(a, 0.72) for a in eff_auths]
+
+        n_ge_55 = sum(1 for a in eff_auths if a >= 0.55)
+        has_ge_70 = any(a >= 0.70 for a in eff_auths)
+        if not (n_ge_55 >= 2 and has_ge_70):
+            authenticity_ok = False
+            reasons.append("submaximal_efforts_only")
 
     valid = len(reasons) == 0
     return {
@@ -682,6 +845,10 @@ def solve_cp_w_prime(mmp_dict: dict[str, int | float]) -> dict[str, Any]:
         "w_prime_j": int(round(w_prime)) if w_prime > 0 else None,
         "w_prime_kj": round(w_prime / 1000.0, 1) if w_prime > 0 else None,
         "r2": round(r2, 4),
+        "see_cp_pct": see_cp_pct,
+        "see_wp_pct": see_wp_pct,
+        "used_20m_fallback": used_20m_fallback,
+        "authenticity_ok": authenticity_ok,
         "anchors": [p[2] for p in points],
         "quality_flag": "OK" if valid else "; ".join(reasons),
     }
@@ -1421,6 +1588,7 @@ def compute_stream_metrics(
     title: str = "",
     creatine_flag: bool | None = None,
     tau_w_mult: float = 1.0,
+    hr_max: int | float | None = None,
 ) -> dict[str, Any]:
     """Full 0-token 1Hz stream analyzer for cycling & running.
 
@@ -1448,10 +1616,8 @@ def compute_stream_metrics(
             cadence=cad if len(cad) == len(watts) else None,
         )
         out["spike_filter_version"] = int(spike_meta.get("spike_filter_version") or pillars_engine.SPIKE_FILTER_VERSION)
-        if spike_meta.get("spike_count"):
-            out["spike_count"] = spike_meta["spike_count"]
-        if spike_meta.get("locked_for_records"):
-            out["locked_for_records"] = True
+        out["spike_count"] = int(spike_meta.get("spike_count") or 0)
+        out["locked_for_records"] = bool(spike_meta.get("locked_for_records"))
         n = len(watts)
         joules = sum(max(0.0, w) for w in watts)
         out["work_kj"] = int(round(joules / 1000.0))
@@ -1548,14 +1714,21 @@ def compute_stream_metrics(
         out["fat_burn_g"] = sub["fat_burn_g"]
         out["fueling_g_h"] = sub["fueling_g_h"]
 
-        # Enriched Rider DNA key peaks (0 LLM tokens, cached in activities.json)
+        # Enriched Rider DNA key peaks (0 LLM tokens, cached in activities.json; includes 12m for 7-Pillar CP core)
         e_peaks: dict[str, Any] = {}
-        for ep_lbl, ep_sec in (("3m", 180), ("5m", 300), ("20m", 1200)):
+        for ep_lbl, ep_sec in (("3m", 180), ("5m", 300), ("12m", 720), ("20m", 1200)):
             ep_data = enrich_cycling_peak(watts, hr if len(hr) == n else [], ep_sec)
             if ep_data:
                 e_peaks[ep_lbl] = ep_data
         if e_peaks:
             out["enriched_peaks"] = e_peaks
+
+        # Standardized LSCT warmup detector (6m@60% -> 6m@80% -> 3m@90% HRmax + 60s HRR)
+        eff_hm = hr_max or streams.get("hr_max")
+        if eff_hm and len(hr) == n:
+            lsct_res = pillars_engine.detect_lsct_warmup(watts, hr, eff_hm)
+            if lsct_res:
+                out["lsct"] = lsct_res
 
     if hr:
         valid_hr = [x for x in hr if x > 30]
@@ -2026,6 +2199,162 @@ def _time_overlaps_window(time_str: str, win: tuple[float, float]) -> bool:
     return False
 
 
+_LOWER_BODY_STRENGTH_RX = re.compile(
+    r"(?i)\b(?:squat\w*|kniebeug\w*|deadlift\w*|kreuzheb\w*|rdl|bulgarian|split\s*squat|lunge\w*|ausfallschritt\w*|"
+    r"leg\s*press|beinpress\w*|hip\s*thrust|leg\s*curl|leg\s*ext\w*|bein\w*|lower\s*body|unterk[öo]rper|uk\b|"
+    r"calf|waden|step-?up|box\s*jump|plyo\w*|full\s*body|ganzk[öo]rper|gk\b)\b"
+)
+_UPPER_CORE_STRENGTH_RX = re.compile(
+    r"(?i)\b(?:upper\s*body|oberk[öo]rper|ok\b|push|pull|bench|bankdr[üu]ck\w*|dip\w*|pull-?up|klimmz[üu]g\w*|"
+    r"chin-?up|row\w*|ruder\w*|ohp|overhead\s*press|shoulder\w*|delts?|deltoid\w*|seitheben|bizeps|trizeps|biceps|triceps|"
+    r"chest|brust|back|r[üu]cken|arm\w*|core|abs|bauch|plank\w*|rumpf|mobil\w*|stabi\w*)\b"
+)
+_SET_E1RM_RX = re.compile(
+    r"(?i)(?:([A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß0-9 /\-]{1,28})\s*[:\-]\s*)?"
+    r"(?:(?:\d+\s*[x×]\s*)?(\d{1,2})\s*(?:reps?|wdh)?\s*@\s*(\d{2,3}(?:[.,]\d+)?)\s*kg|"
+    r"(\d{2,3}(?:[.,]\d+)?)\s*kg\s*[x×]\s*(\d{1,2}))"
+)
+
+
+def classify_strength_session(
+    text: str = "",
+    exercises: list[dict[str, Any]] | list[str] | None = None,
+) -> dict[str, Any]:
+    """Classify strength workout into `lower | upper | full | core | unknown`, `lower_body_heavy_flag`, and Epley `e1RM`."""
+    parts: list[str] = [str(text or "")]
+    e1rm_by_lift: dict[str, float] = {}
+
+    for ex in exercises or []:
+        if isinstance(ex, str):
+            parts.append(ex)
+        elif isinstance(ex, dict):
+            ex_name = str(ex.get("name") or ex.get("exercise") or ex.get("lift") or "").strip()
+            if ex_name:
+                parts.append(ex_name)
+            if ex.get("muscle_group"):
+                parts.append(str(ex["muscle_group"]))
+            # Extract Epley e1RM = weight * (1 + reps / 30) from structured sets or top-level weight/reps
+            sets_list = ex.get("sets") if isinstance(ex.get("sets"), list) else [ex]
+            for st in sets_list:
+                if not isinstance(st, dict):
+                    continue
+                wt = st.get("weight_kg") if st.get("weight_kg") is not None else st.get("weight")
+                rp = st.get("reps")
+                try:
+                    wt_f = float(wt)
+                    rp_i = int(rp)
+                except (TypeError, ValueError):
+                    continue
+                if wt_f > 0 and 1 <= rp_i <= 20:
+                    est = round(wt_f * (1.0 + rp_i / 30.0), 1)
+                    key = ex_name or "lift"
+                    if est > e1rm_by_lift.get(key, 0.0):
+                        e1rm_by_lift[key] = est
+
+    blob = " ".join(p for p in parts if p).strip()
+    for m in _SET_E1RM_RX.finditer(blob):
+        lift_nm = (m.group(1) or "lift").strip(" -:,")
+        if m.group(2) and m.group(3):
+            rp_i = int(m.group(2))
+            wt_f = float(m.group(3).replace(",", "."))
+        else:
+            wt_f = float(m.group(4).replace(",", "."))
+            rp_i = int(m.group(5))
+        if wt_f > 0 and 1 <= rp_i <= 20:
+            est = round(wt_f * (1.0 + rp_i / 30.0), 1)
+            if est > e1rm_by_lift.get(lift_nm, 0.0):
+                e1rm_by_lift[lift_nm] = est
+
+    has_lower = bool(_LOWER_BODY_STRENGTH_RX.search(blob))
+    has_upper = bool(_UPPER_CORE_STRENGTH_RX.search(blob))
+    is_full = bool(re.search(r"(?i)\b(?:full\s*body|ganzk[öo]rper|gk)\b", blob))
+    is_core_only = bool(re.search(r"(?i)\b(?:core|abs|bauch|plank|rumpf|stabi|mobil)\b", blob)) and not has_lower and not re.search(
+        r"(?i)\b(?:bench|bankdr|pull-?up|klimmz|dip|row|ruder|ohp|push|pull|upper|oberk)\b", blob
+    )
+
+    if is_full or (has_lower and has_upper):
+        split = "full"
+        lower_heavy = True
+    elif has_lower:
+        split = "lower"
+        lower_heavy = True
+    elif is_core_only:
+        split = "core"
+        lower_heavy = False
+    elif has_upper:
+        split = "upper"
+        lower_heavy = False
+    else:
+        split = "unknown"
+        # Unlabeled generic strength defaults conservative True (preserves legacy guardrail) unless explicitly upper/core
+        lower_heavy = True
+
+    return {
+        "split": split,
+        "lower_body_heavy_flag": lower_heavy,
+        "e1rm_by_lift": e1rm_by_lift,
+    }
+
+
+def compute_strength_e1rm_trends(
+    activities: list[dict[str, Any]],
+    strength_logs: list[dict[str, Any]] | None = None,
+    today: dt.date | None = None,
+) -> dict[str, Any]:
+    """Summarize 14d Lower vs Upper/Core strength split and per-lift Epley `e1RM` trends."""
+    ref_today = today or dt.date.today()
+    cutoff_14d = (ref_today - dt.timedelta(days=14)).isoformat()
+    lower_14d = 0
+    upper_14d = 0
+    lift_series: dict[str, list[tuple[str, float]]] = {}
+
+    sources = [a for a in (activities or []) if isinstance(a, dict) and str(a.get("sport") or "").lower() == "strength"]
+    for sl in strength_logs or []:
+        if isinstance(sl, dict):
+            sources.append(sl)
+
+    for s in sources:
+        d_iso = str(s.get("date") or "")[:10]
+        text_blob = " ".join(str(s.get(k) or "") for k in ("name", "title", "feedback", "notes", "split"))
+        cls = classify_strength_session(text_blob, exercises=s.get("exercises"))
+        if d_iso and d_iso >= cutoff_14d:
+            if cls["lower_body_heavy_flag"]:
+                lower_14d += 1
+            else:
+                upper_14d += 1
+        for lift_k, e1 in cls["e1rm_by_lift"].items():
+            if d_iso:
+                lift_series.setdefault(lift_k, []).append((d_iso, e1))
+
+    trends: dict[str, dict[str, Any]] = {}
+    for lift_k, pts in lift_series.items():
+        pts.sort(key=lambda x: x[0])
+        latest_d, latest_v = pts[-1]
+        delta = round(latest_v - pts[0][1], 1) if len(pts) >= 2 else 0.0
+        trends[lift_k] = {
+            "latest_e1rm_kg": latest_v,
+            "latest_date": latest_d,
+            "delta_kg": delta,
+            "sessions": len(pts),
+        }
+
+    return {
+        "lower_body_sessions_14d": lower_14d,
+        "upper_core_sessions_14d": upper_14d,
+        "e1rm_trends": trends,
+    }
+
+
+def _strength_is_lower_heavy(item: dict[str, Any], is_activity: bool = False) -> bool:
+    if item.get("lower_body_heavy_flag") is not None:
+        return bool(item["lower_body_heavy_flag"])
+    if is_activity:
+        blob = " ".join(str(item.get(k) or "") for k in ("name", "feedback", "notes", "split"))
+    else:
+        blob = str(item.get("what") or "")
+    return bool(classify_strength_session(blob, exercises=item.get("exercises"))["lower_body_heavy_flag"])
+
+
 def evaluate_readiness_and_guardrails(
     readiness_rows: list[dict[str, Any]],
     profile: dict[str, Any],
@@ -2201,17 +2530,22 @@ def evaluate_readiness_and_guardrails(
                 guardrails.append(
                     f"Concurrent day {d_plan.isoformat()}: keep >=6h gap between endurance & hypertrophy/strength"
                 )
-        # Check eccentric/CNS lag 24h before key cycling VO2max/Threshold
+        # Check eccentric/CNS lag 24h before key cycling VO2max/Threshold (upper-body/core strength excluded!)
         for w in w_list:
             if (w.get("subkind") or "cycling").lower() == "cycling" and _is_key_hiit(w.get("what", "")):
                 prev_d = d_plan - dt.timedelta(days=1)
                 prev_planned = by_day_planned.get(prev_d, [])
-                if any((pw.get("subkind") or "").lower() in ("strength", "running") for pw in prev_planned):
+                has_leg_interf = any(
+                    ((pw.get("subkind") or "").lower() == "running")
+                    or ((pw.get("subkind") or "").lower() == "strength" and _strength_is_lower_heavy(pw, is_activity=False))
+                    for pw in prev_planned
+                )
+                if has_leg_interf:
                     guardrails.append(
                         f"Protect {d_plan.isoformat()} key cycling session: avoid heavy lower-body strength / eccentric run <24–48h prior"
                     )
 
-    # Also check yesterday/today completed strength/run before today/tomorrow key cycling
+    # Also check yesterday/today completed lower-body strength/run before today/tomorrow key cycling
     for a in (activities or [])[:5]:
         if not isinstance(a, dict) or not a.get("date"):
             continue
@@ -2219,7 +2553,9 @@ def evaluate_readiness_and_guardrails(
             ad = dt.date.fromisoformat(str(a["date"])[:10])
         except ValueError:
             continue
-        if (ref_today - ad).days in (0, 1) and str(a.get("sport", "")).lower() in ("strength", "running"):
+        sp_a = str(a.get("sport", "")).lower()
+        is_leg_act = (sp_a == "running") or (sp_a == "strength" and _strength_is_lower_heavy(a, is_activity=True))
+        if (ref_today - ad).days in (0, 1) and is_leg_act:
             for check_d in (ad + dt.timedelta(days=1),):
                 for w in by_day_planned.get(check_d, []):
                     if (w.get("subkind") or "cycling").lower() == "cycling" and _is_key_hiit(w.get("what", "")):
@@ -2283,14 +2619,252 @@ compute_readiness_and_guardrails = evaluate_readiness_and_guardrails
 # 7. End-to-End Telemetry Builder & Context Formatters (`Simple` vs `Pro`)
 # ---------------------------------------------------------------------------
 
+_FIELD_TEST_TITLE_RX = re.compile(
+    r"(?i)\b(?:field[- ]?test|cp[- ]?test|ftp[- ]?test|all[- ]?out|time[- ]?trial|tt|ramp[- ]?test|"
+    r"race|rennen|krit|criterium|kom|qom|unit\s*[12][ab]?|test\s*(?:3m|5m|12m|20m))\b"
+)
+_INDOOR_TITLE_RX = re.compile(r"(?i)\b(?:zwift|indoor|rouvy|trainerroad|mywhoosh|kickr|wahoo|tacx|rolle|erg)\b")
+_ILLNESS_TEXT_RX = re.compile(
+    r"(?i)(?:\[sick\]|\b(?:krank|sick|fieber|fever|infekt\w*|grippe|flu|covid|verletz\w*|injury|illness|"
+    r"erk[aä]lt\w*|magen-?darm|antibiot\w*|seuche|auskurier\w*|operation)\b)"
+)
+
+
+def _activity_is_indoor(act: dict[str, Any]) -> bool:
+    if act.get("indoor") is True or act.get("trainer") is True:
+        return True
+    if act.get("indoor") is False and act.get("trainer") is False:
+        return False
+    return bool(_INDOOR_TITLE_RX.search(str(act.get("name") or "")))
+
+
+def _extract_activity_rpe(act: dict[str, Any]) -> float | None:
+    if act.get("rpe") is not None:
+        try:
+            return float(act["rpe"])
+        except (TypeError, ValueError):
+            pass
+    fb = str(act.get("feedback") or "")
+    if fb:
+        m = re.search(r"\brpe\s*[:=]?\s*(\d{1,2}(?:[.,]\d)?)", fb, re.I)
+        if m:
+            try:
+                return float(m.group(1).replace(",", "."))
+            except ValueError:
+                pass
+    return None
+
+
+def _score_peak_provenance(
+    act: dict[str, Any],
+    dur_lbl: str,
+    w_val: int,
+    age_days: int,
+    best_365d_w: int = 0,
+    hr_max: float | None = None,
+    field_test_dates: set[str] | None = None,
+) -> dict[str, Any]:
+    """Compute deadlock-free authenticity score & provenance metadata for a single peak effort."""
+    dur_sec = DURATION_SECONDS.get(dur_lbl, 0)
+    d_iso = str(act.get("date") or "")[:10]
+    nm_raw = str(act.get("name") or "")
+    is_indoor = _activity_is_indoor(act)
+    ep = (act.get("enriched_peaks") or {}).get(dur_lbl)
+    ep = ep if isinstance(ep, dict) else {}
+
+    ride_avg_w = float(act.get("avg_w") or 0.0)
+    ride_np_w = float(act.get("np_w") or 0.0)
+    vi_seg = ep.get("vi")
+    vi_val = float(vi_seg) if vi_seg is not None else (round(ride_np_w / ride_avg_w, 2) if (ride_np_w > 0 and ride_avg_w > 0) else None)
+    kj_before = ep.get("kj_before")
+    split_drift_pct: float | None = None
+    if ep.get("drift_w") is not None and ep.get("avg_w") and float(ep["avg_w"]) > 0:
+        split_drift_pct = round(abs(float(ep["drift_w"])) / float(ep["avg_w"]) * 100.0, 1)
+    lead_in_ratio: float | None = None
+    if ep.get("lead_in_w") is not None and float(ep["lead_in_w"]) >= 50.0 and ep.get("avg_w"):
+        lead_in_ratio = round(float(ep["avg_w"]) / float(ep["lead_in_w"]), 2)
+    fresh_start = bool(ep and ep.get("start_s") is not None and int(ep["start_s"]) <= 900)
+
+    eff_avg_hr = ep.get("avg_hr") or act.get("avg_hr") or act.get("intraday_avg_hr")
+    eff_max_hr = ep.get("max_hr") or act.get("max_hr") or act.get("intraday_max_hr")
+    rpe = _extract_activity_rpe(act)
+    w_bal_min = act.get("w_bal_min_pct")
+    if_val = float(act.get("if") or 0.0)
+
+    # Deadlock-free Field-Test / Race / Planned-Test bypass (`auth_floor = 0.85`)
+    wt_str = str(act.get("workout_type") or "").strip().lower()
+    field_test_bypass = bool(
+        act.get("maximal_effort") is True
+        or wt_str in ("1", "11", "race")
+        or _FIELD_TEST_TITLE_RX.search(nm_raw)
+        or (field_test_dates and d_iso in field_test_dates)
+    )
+
+    score = 0.0
+    has_effort_indicator = False
+    explicit_submax = False
+
+    # 1. Physiological HR signal (for >= 3m durations; sprints lag HR)
+    if dur_sec >= 180 and hr_max and hr_max >= 140.0:
+        if eff_max_hr is not None and float(eff_max_hr) > 60.0:
+            hr_frac = float(eff_max_hr) / hr_max
+            if hr_frac >= 0.93:
+                score += 0.45
+                has_effort_indicator = True
+            elif hr_frac >= 0.89:
+                score += 0.30
+                has_effort_indicator = True
+            elif hr_frac >= 0.85:
+                score += 0.12
+                has_effort_indicator = True
+            elif hr_frac < 0.82:
+                score -= 0.20
+                explicit_submax = True
+        elif eff_avg_hr is not None and float(eff_avg_hr) > 60.0:
+            hr_frac = float(eff_avg_hr) / hr_max
+            if hr_frac >= 0.88:
+                score += 0.35
+                has_effort_indicator = True
+            elif hr_frac >= 0.83:
+                score += 0.15
+                has_effort_indicator = True
+            elif hr_frac < 0.78:
+                score -= 0.18
+                explicit_submax = True
+
+    # 2. Subjective RPE signal
+    if rpe is not None:
+        if rpe >= 9.0:
+            score += 0.45
+            has_effort_indicator = True
+        elif rpe >= 8.0:
+            score += 0.30
+            has_effort_indicator = True
+        elif rpe >= 7.0:
+            score += 0.10
+            has_effort_indicator = True
+        elif rpe <= 5.5:
+            score -= 0.25
+            explicit_submax = True
+
+    # 3. Effort structure, W'bal depletion, Intensity & Pacing (never promotes flat Z2 cruises or choppy long slices!)
+    if dur_sec >= 180:
+        w_over_ride = (float(w_val) / ride_avg_w) if ride_avg_w > 60.0 else 1.0
+        seg_paced_clean = bool(
+            vi_seg is not None and float(vi_seg) <= 1.06
+            and (split_drift_pct is None or split_drift_pct <= 8.0)
+        )
+        is_dedicated_effort = bool(
+            (lead_in_ratio is not None and lead_in_ratio >= 1.20)
+            or w_over_ride >= 1.18
+            or (dur_sec < 600 and (if_val >= 0.85 or (w_bal_min is not None and float(w_bal_min) <= 40.0)))
+            or (dur_sec >= 600 and seg_paced_clean and w_over_ride >= 1.12)
+        )
+        if not explicit_submax:
+            # Ride-level W'bal & IF prove *some* hard bout occurred, but for >=10m durations require segment pacing
+            # or sustained elevation so a single short climb doesn't falsely certify a casual 20m slice!
+            long_scale = 1.0 if (dur_sec < 600 or seg_paced_clean) else 0.45
+            if w_bal_min is not None:
+                wb = float(w_bal_min)
+                if wb <= 15.0:
+                    score += 0.35 * long_scale
+                    has_effort_indicator = True
+                elif wb <= 25.0:
+                    score += 0.22 * long_scale
+                    has_effort_indicator = True
+                elif wb <= 40.0:
+                    score += 0.10 * long_scale
+                    has_effort_indicator = True
+            if if_val >= 0.90:
+                score += 0.20 * long_scale
+                has_effort_indicator = True
+            elif if_val >= 0.85:
+                score += 0.10 * long_scale
+                has_effort_indicator = True
+            kj_sup = float(act.get("kj_above_cp") or 0.0)
+            if kj_sup >= 20.0 and w_bal_min is None:
+                # Legacy/minimal activity without W'bal stream but verified high supra-CP work
+                score += 0.40 if kj_sup >= 25.0 else 0.25
+                has_effort_indicator = True
+            if lead_in_ratio is not None and lead_in_ratio >= 1.25:
+                score += 0.15
+                has_effort_indicator = True
+            elif w_over_ride >= 1.22:
+                score += 0.10
+                has_effort_indicator = True
+            # Award steady-pacing credit ONLY on dedicated efforts (not flat Z2 cruises)
+            if is_dedicated_effort and vi_seg is not None:
+                if float(vi_seg) <= 1.05:
+                    score += 0.18
+                elif float(vi_seg) <= 1.10:
+                    score += 0.08
+                elif float(vi_seg) > 1.22:
+                    score -= 0.08
+                if split_drift_pct is not None and split_drift_pct <= 8.0:
+                    score += 0.12
+    else:
+        # Short sprint efforts (5s..1m): HR lags; evaluate surge over ride average & proximity
+        if ride_avg_w > 60.0 and (float(w_val) / ride_avg_w) >= 2.2:
+            score += 0.45
+            has_effort_indicator = True
+        elif w_val >= 650:
+            score += 0.35
+            has_effort_indicator = True
+
+    # 4. Positive-only 365d proximity bonus (NEVER a negative veto!)
+    if best_365d_w > 0 and has_effort_indicator and not explicit_submax:
+        rel_365 = float(w_val) / float(best_365d_w)
+        if rel_365 >= 0.96:
+            score += 0.30
+        elif rel_365 >= 0.92:
+            score += 0.15
+
+    score = max(0.0, min(1.0, score))
+    if field_test_bypass:
+        score = max(score, 0.85)
+    score = round(score, 2)
+
+    if score >= 0.70:
+        auth_class = "verified_max"
+    elif score >= 0.50:
+        auth_class = "likely_max"
+    else:
+        auth_class = "submax"
+
+    return {
+        "w": int(w_val),
+        "date": d_iso,
+        "act_id": str(act.get("id") or ""),
+        "name": nm_raw[:60],
+        "age_days": int(age_days),
+        "indoor": is_indoor,
+        "kj_before": int(kj_before) if kj_before is not None else None,
+        "vi": round(float(vi_val), 2) if vi_val is not None else None,
+        "avg_hr": int(round(float(eff_avg_hr))) if eff_avg_hr is not None else None,
+        "max_hr": int(round(float(eff_max_hr))) if eff_max_hr is not None else None,
+        "rpe": round(float(rpe), 1) if rpe is not None else None,
+        "authenticity": score,
+        "auth_class": auth_class,
+        "field_test_bypass": field_test_bypass,
+        "split_drift_pct": split_drift_pct,
+        "lead_in_ratio": lead_in_ratio,
+        "fresh_start": fresh_start,
+        "w_bal_min_pct": float(w_bal_min) if w_bal_min is not None else None,
+    }
+
+
 def aggregate_epoch_curves(
     activities: list[dict[str, Any]],
     today: dt.date | None = None,
+    profile: dict[str, Any] | None = None,
+    cal_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compute multi-epoch (`42d`, `90d`, `365d`, `all_time`) Fresh MMP, Fatigued MMP, Durability, Run Splits & yearly buckets."""
+    """Compute multi-epoch (`42d`, `90d`, `180d`, `365d`, `all_time`) Fresh MMP, Peak Provenance, Fatigued MMP, Durability, Run Splits & yearly buckets."""
     ref_today = today or dt.date.today()
-    epochs = (("42d", 42), ("90d", 90), ("365d", 365))
+    epochs = (("42d", 42), ("90d", 90), ("180d", 180), ("365d", 365))
+    all_epoch_names = ("42d", "90d", "180d", "365d", "all_time")
     fresh_ep: dict[str, dict[str, int]] = {lbl: {} for lbl, _ in COACH_DURATIONS}
+    fresh_winners: dict[str, dict[str, tuple[int, dict[str, Any], int]]] = {ep: {} for ep in all_epoch_names}
     fatig_ep: dict[str, dict[str, int]] = {lbl: {} for lbl, _ in COACH_DURATIONS}
     dur_ep: dict[str, dict[str, dict[str, int]]] = {
         tier_k: {lbl: {} for lbl in ("5s", "15s", "1m", "5m", "10m", "20m", "60m")}
@@ -2299,6 +2873,18 @@ def aggregate_epoch_curves(
     run_ep: dict[str, dict[str, tuple[float, str]]] = {d: {} for d, _ in RUN_SPLIT_DISTANCES}
     quarterly: dict[str, dict[str, Any]] = {}
     yearly: dict[str, dict[str, Any]] = {}
+
+    field_test_dates: set[str] = set()
+    for it in cal_items or []:
+        if not isinstance(it, dict):
+            continue
+        if it.get("kind") == "workout" and str(it.get("subkind") or "").lower() == "cycling":
+            if _FIELD_TEST_TITLE_RX.search(str(it.get("what") or "")):
+                st_d = it.get("start")
+                if isinstance(st_d, dt.date):
+                    field_test_dates.add(st_d.isoformat())
+                elif isinstance(st_d, str) and len(st_d) >= 10:
+                    field_test_dates.add(st_d[:10])
 
     for a in activities or []:
         if not isinstance(a, dict) or not a.get("date"):
@@ -2368,11 +2954,16 @@ def aggregate_epoch_curves(
                 val = pf.get(dur_lbl)
                 if val:
                     ival = int(val)
-                    if ival > fresh_ep[dur_lbl].get("all_time", 0):
+                    cur_at = fresh_winners["all_time"].get(dur_lbl)
+                    if cur_at is None or ival > cur_at[0] or (ival == cur_at[0] and age < cur_at[2]):
                         fresh_ep[dur_lbl]["all_time"] = ival
+                        fresh_winners["all_time"][dur_lbl] = (ival, a, age)
                     for ep_name, ep_days in epochs:
-                        if age <= ep_days and ival > fresh_ep[dur_lbl].get(ep_name, 0):
-                            fresh_ep[dur_lbl][ep_name] = ival
+                        if age <= ep_days:
+                            cur_ep = fresh_winners[ep_name].get(dur_lbl)
+                            if cur_ep is None or ival > cur_ep[0] or (ival == cur_ep[0] and age < cur_ep[2]):
+                                fresh_ep[dur_lbl][ep_name] = ival
+                                fresh_winners[ep_name][dur_lbl] = (ival, a, age)
                 fval = p_fat.get(dur_lbl)
                 if fval:
                     ifval = int(fval)
@@ -2407,6 +2998,22 @@ def aggregate_epoch_curves(
                     if age <= ep_days and (cur_best is None or spk < cur_best[0]):
                         run_ep[d_lbl][ep_name] = (spk, fmt_s or format_pace(spk))
 
+    # Second pass: compute deadlock-free Peak Provenance & Authenticity per epoch
+    hr_max_val = float((profile or {}).get("hr_max")) if (profile and profile.get("hr_max")) else None
+    epoch_provenance: dict[str, dict[str, dict[str, Any]]] = {ep: {} for ep in all_epoch_names}
+    for ep_name in all_epoch_names:
+        for dur_lbl, (w_win, act_win, age_win) in fresh_winners[ep_name].items():
+            best_365 = int(fresh_ep.get(dur_lbl, {}).get("365d") or fresh_ep.get(dur_lbl, {}).get("all_time") or 0)
+            epoch_provenance[ep_name][dur_lbl] = _score_peak_provenance(
+                act=act_win,
+                dur_lbl=dur_lbl,
+                w_val=w_win,
+                age_days=age_win,
+                best_365d_w=best_365,
+                hr_max=hr_max_val,
+                field_test_dates=field_test_dates,
+            )
+
     q_sorted = {
         qk: {
             "sessions": qv["sessions"],
@@ -2436,13 +3043,1114 @@ def aggregate_epoch_curves(
     }
 
     return {
+        "epochs": list(all_epoch_names),
         "fresh": fresh_ep,
+        "epoch_provenance": epoch_provenance,
         "fatigued_1500kj": fatig_ep,
         "durability_tiers": dur_ep,
         "run_splits": run_ep,
         "quarterly": q_sorted,
         "yearly": y_sorted,
     }
+
+
+# ---------------------------------------------------------------------------
+# 7B. Hybrid Multi-Horizon Capability Engine (Stage 1 — 0 LLM Tokens, Non-Circular)
+# ---------------------------------------------------------------------------
+
+def _detect_illness_days(
+    activities: list[dict[str, Any]],
+    readiness_rows: list[dict[str, Any]] | None,
+    cal_items: list[dict[str, Any]] | None,
+    start_date: dt.date,
+    end_date: dt.date,
+) -> set[dt.date]:
+    """Detect illness/injury days from wearables, `[sick]` notes, calendar `[blocked]`, and Strava-only >=10d gaps."""
+    illness_days: set[dt.date] = set()
+    keyword_dates: set[dt.date] = set()
+
+    # 1. Readiness rows (`[sick]` / illness text or severe multi-marker biometric anomaly)
+    for r in readiness_rows or []:
+        if not isinstance(r, dict) or not r.get("date"):
+            continue
+        try:
+            rd = dt.date.fromisoformat(str(r["date"])[:10])
+        except ValueError:
+            continue
+        if rd < start_date - dt.timedelta(days=14) or rd > end_date:
+            continue
+        notes = str(r.get("notes") or "")
+        if _ILLNESS_TEXT_RX.search(notes) or r.get("illness_alert") is True:
+            illness_days.add(rd)
+            keyword_dates.add(rd)
+        elif (
+            r.get("skin_temp_delta_c") is not None and float(r["skin_temp_delta_c"]) >= 0.50
+            and r.get("resp_rate_brpm") is not None and float(r["resp_rate_brpm"]) >= 17.5
+        ):
+            illness_days.add(rd)
+
+    # 2. Calendar `[blocked]` illness/injury ranges
+    for it in cal_items or []:
+        if not isinstance(it, dict) or it.get("kind") != "blocked":
+            continue
+        if not _ILLNESS_TEXT_RX.search(str(it.get("what") or "")):
+            continue
+        st_d = it.get("start")
+        en_d = it.get("end") or st_d
+        if isinstance(st_d, str):
+            try:
+                st_d = dt.date.fromisoformat(st_d[:10])
+            except ValueError:
+                continue
+        if isinstance(en_d, str):
+            try:
+                en_d = dt.date.fromisoformat(en_d[:10])
+            except ValueError:
+                en_d = st_d
+        if not isinstance(st_d, dt.date) or not isinstance(en_d, dt.date):
+            continue
+        cur = max(start_date, st_d)
+        stop = min(end_date, en_d)
+        while cur <= stop:
+            illness_days.add(cur)
+            keyword_dates.add(cur)
+            cur += dt.timedelta(days=1)
+
+    # 3. Activity titles/feedback illness keywords + Strava-only >=10d gap attribution
+    act_dates: set[dt.date] = set()
+    for a in activities or []:
+        if not isinstance(a, dict) or not a.get("date"):
+            continue
+        try:
+            ad = dt.date.fromisoformat(str(a["date"])[:10])
+        except ValueError:
+            continue
+        act_dates.add(ad)
+        blob = f"{a.get('name') or ''} {a.get('feedback') or ''}"
+        if _ILLNESS_TEXT_RX.search(blob):
+            keyword_dates.add(ad)
+
+    # Any unbroken >= 10d zero-activity gap adjacent (within 3d) to an illness/injury keyword marks the gap as illness
+    if keyword_dates:
+        cur = start_date
+        while cur <= end_date:
+            if cur in act_dates:
+                cur += dt.timedelta(days=1)
+                continue
+            gap_start = cur
+            while cur <= end_date and cur not in act_dates:
+                cur += dt.timedelta(days=1)
+            gap_end = cur - dt.timedelta(days=1)
+            if (gap_end - gap_start).days + 1 >= 10:
+                if any(gap_start - dt.timedelta(days=3) <= kd <= gap_end + dt.timedelta(days=3) for kd in keyword_dates):
+                    gd = gap_start
+                    while gd <= gap_end:
+                        illness_days.add(gd)
+                        gd += dt.timedelta(days=1)
+
+    return illness_days
+
+
+def compute_detraining_ode(
+    activities: list[dict[str, Any]],
+    t_ref: dt.date,
+    peak_cp_w: float,
+    profile: dict[str, Any] | None = None,
+    readiness_rows: list[dict[str, Any]] | None = None,
+    cal_items: list[dict[str, Any]] | None = None,
+    today: dt.date | None = None,
+) -> dict[str, Any]:
+    """Continuous 3-pool daily detraining/retraining ODE over `[t_ref .. today]` (Fast / Structural / Long-Layoff).
+
+    Never depends on `working_cp_w` (strictly non-circular).
+    """
+    ref_today = today or dt.date.today()
+    if ref_today <= t_ref:
+        return {
+            "t_ref": t_ref.isoformat(),
+            "days_since_max": 0,
+            "days_since_aerobic": 0,
+            "r_detrain": 1.0,
+            "loss_fast": 0.0,
+            "loss_struct": 0.0,
+            "loss_long": 0.0,
+            "ctl_ref": None,
+            "ctl_now_eff": None,
+            "hi_14d_now": 0,
+            "illness_days": 0,
+            "low_vol_streak_days": 0,
+        }
+
+    hr_max = float((profile or {}).get("hr_max")) if (profile and profile.get("hr_max")) else None
+    warm_start = t_ref - dt.timedelta(days=90)
+
+    daily_cyc_tss: dict[dt.date, float] = {}
+    daily_run_tss: dict[dt.date, float] = {}
+    daily_aero_h: dict[dt.date, float] = {}
+    hi_days: set[dt.date] = set()
+    str_days: set[dt.date] = set()
+    aero_days: set[dt.date] = set()
+
+    for a in activities or []:
+        if not isinstance(a, dict) or not a.get("date"):
+            continue
+        try:
+            ad = dt.date.fromisoformat(str(a["date"])[:10])
+        except ValueError:
+            continue
+        if ad < warm_start or ad > ref_today:
+            continue
+        sp = str(a.get("sport") or "cycling").strip().lower()
+        dur_m = float(a.get("duration_min") or 0.0)
+        tss_v, _m = compute_activity_load(a, profile=profile, cp_watts=peak_cp_w)
+        if sp == "cycling":
+            daily_cyc_tss[ad] = daily_cyc_tss.get(ad, 0.0) + tss_v
+            if dur_m >= 15.0:
+                aero_days.add(ad)
+                daily_aero_h[ad] = daily_aero_h.get(ad, 0.0) + (dur_m / 60.0)
+            np_v = float(a.get("np_w") or a.get("avg_w") or 0.0)
+            if_v = (np_v / peak_cp_w) if (np_v > 0 and peak_cp_w > 0) else float(a.get("if") or 0.0)
+            eff_max_hr = a.get("max_hr") or a.get("intraday_max_hr")
+            rpe_v = _extract_activity_rpe(a)
+            if (
+                (dur_m >= 20.0 and if_v >= 0.82)
+                or float(a.get("kj_above_cp") or 0.0) >= 5.0
+                or (hr_max and eff_max_hr and float(eff_max_hr) >= 0.88 * hr_max)
+                or (rpe_v is not None and rpe_v >= 7.5)
+            ):
+                hi_days.add(ad)
+        elif sp == "running":
+            daily_run_tss[ad] = daily_run_tss.get(ad, 0.0) + tss_v
+            if dur_m >= 15.0:
+                aero_days.add(ad)
+                daily_aero_h[ad] = daily_aero_h.get(ad, 0.0) + (dur_m / 60.0)
+            eff_max_hr = a.get("max_hr") or a.get("intraday_max_hr")
+            rpe_v = _extract_activity_rpe(a)
+            if (hr_max and eff_max_hr and float(eff_max_hr) >= 0.88 * hr_max) or (rpe_v is not None and rpe_v >= 7.5) or tss_v >= 65.0:
+                hi_days.add(ad)
+        elif sp == "strength":
+            if dur_m >= 20.0 or tss_v >= 15.0:
+                str_days.add(ad)
+
+    illness_days = _detect_illness_days(activities, readiness_rows, cal_items, t_ref, ref_today)
+
+    # Warm-start rolling 42d CTL_cyc & CTL_run from `warm_start` through `t_ref`
+    ctl_cyc = 0.0
+    ctl_run = 0.0
+    cur = warm_start
+    last_aero: dt.date | None = None
+    while cur <= t_ref:
+        ctl_cyc += (daily_cyc_tss.get(cur, 0.0) - ctl_cyc) / 42.0
+        ctl_run += (daily_run_tss.get(cur, 0.0) - ctl_run) / 42.0
+        if cur in aero_days:
+            last_aero = cur
+        cur += dt.timedelta(days=1)
+
+    ctl_ref = max(25.0, ctl_cyc + 0.55 * ctl_run)
+    loss_fast = 0.0
+    loss_struct = 0.0
+    loss_long = 0.0
+    low_vol_streak = 0
+    illness_cnt = 0
+    hi_14d_now = 0
+    days_since_aero = 0
+
+    span_days = (ref_today - t_ref).days
+    for step in range(1, span_days + 1):
+        d = t_ref + dt.timedelta(days=step)
+        ctl_cyc += (daily_cyc_tss.get(d, 0.0) - ctl_cyc) / 42.0
+        ctl_run += (daily_run_tss.get(d, 0.0) - ctl_run) / 42.0
+        if d in aero_days:
+            last_aero = d
+        days_since_aero = (d - last_aero).days if last_aero is not None else step
+
+        w14_lo = d - dt.timedelta(days=13)
+        w7_lo = d - dt.timedelta(days=6)
+        hi_14d = sum(1 for hd in hi_days if w14_lo <= hd <= d)
+        str_7d = sum(1 for sd in str_days if w7_lo <= sd <= d)
+        vol_7d_h = sum(daily_aero_h.get(d - dt.timedelta(days=k), 0.0) for k in range(7))
+        hi_14d_now = hi_14d
+
+        if vol_7d_h < 1.5:
+            low_vol_streak += 1
+        else:
+            low_vol_streak = 0
+
+        if days_since_aero >= 7:
+            s_d = 0.0
+        else:
+            ctl_eff = ctl_cyc + 0.55 * ctl_run
+            vol_ratio = min(1.0, ctl_eff / ctl_ref)
+            hi_ratio = min(1.0, hi_14d / 2.0)
+            str_bonus = 0.08 if str_7d >= 1 else 0.0
+            s_d = max(0.0, min(1.0, 0.45 * vol_ratio + 0.55 * hi_ratio + str_bonus))
+
+        is_sick = d in illness_days
+        if is_sick:
+            illness_cnt += 1
+        decay_mult = 1.4 if is_sick else 1.0
+
+        # Pool 1: Fast (plasma volume / sharpness, max -6%, tau_decay=14d, tau_rebound=7d)
+        target_fast = 0.06 * (1.0 - s_d)
+        if target_fast > loss_fast:
+            loss_fast += (target_fast - loss_fast) * (1.0 - math.exp(-decay_mult / 14.0))
+        else:
+            loss_fast += (target_fast - loss_fast) * (1.0 - math.exp(-1.0 / 7.0))
+
+        # Pool 2: Structural (mitochondria / enzymes, max -14%, tau_decay=45d after day 14, tau_rebound=35d)
+        target_struct = (0.14 * (1.0 - 0.85 * s_d)) if step > 14 else 0.0
+        if target_struct > loss_struct:
+            loss_struct += (target_struct - loss_struct) * (1.0 - math.exp(-decay_mult / 45.0))
+        else:
+            loss_struct += (target_struct - loss_struct) * (1.0 - math.exp(-1.0 / 35.0))
+
+        # Pool 3: Long-Layoff (>90d deep inactivity <1.5 h/wk, max additional -15%, tau_decay=120d, tau_rebound=60d)
+        target_long = 0.15 if low_vol_streak > 90 else 0.0
+        if target_long > loss_long:
+            loss_long += (target_long - loss_long) * (1.0 - math.exp(-decay_mult / 120.0))
+        else:
+            loss_long += (target_long - loss_long) * (1.0 - math.exp(-1.0 / 60.0))
+
+    r_detrain = max(0.65, min(1.00, 1.0 - (loss_fast + loss_struct + loss_long)))
+    return {
+        "t_ref": t_ref.isoformat(),
+        "days_since_max": span_days,
+        "days_since_aerobic": days_since_aero,
+        "r_detrain": round(r_detrain, 4),
+        "loss_fast": round(loss_fast, 4),
+        "loss_struct": round(loss_struct, 4),
+        "loss_long": round(loss_long, 4),
+        "ctl_ref": round(ctl_ref, 1),
+        "ctl_now_eff": round(ctl_cyc + 0.55 * ctl_run, 1),
+        "hi_14d_now": hi_14d_now,
+        "illness_days": illness_cnt,
+        "low_vol_streak_days": low_vol_streak,
+    }
+
+
+def compute_submax_ef_likelihood(
+    activities: list[dict[str, Any]],
+    t_ref: dt.date,
+    peak_cp_w: float,
+    profile: dict[str, Any] | None = None,
+    readiness_rows: list[dict[str, Any]] | None = None,
+    today: dt.date | None = None,
+) -> dict[str, Any]:
+    """Confounder-safe Submaximal EF (`NP/HR`), `HR(P)` linear regression & LSCT likelihood for Bayesian fusion.
+
+    Enforces:
+      - Strict intensity bin matching (`Z2: 60–75% CP_peak`, `Tempo: 76–88% CP_peak`), `VI <= 1.06`, `dur >= 30m`, `|dec| <= 6%`
+      - Strict thermal gate: `temp_c in [8.0, 24.0] °C` & `temp_max_c <= 26.0 °C` (else tagged & excluded from auto-update!)
+      - Altitude gate: `elev_avg_m <= 1200 m`
+      - Strict Indoor vs Outdoor separation (indoor also requires `|ΔT| <= 3.0 °C`)
+      - Autonomic exclusion (`illness_alert`, `RHR >= base + 5`, `ln_rmssd < base - 1.5 * SD`)
+      - Plasma-volume transient damping (`0.35x` weight for first `<= 3` rides after `>= 14d` low-volume gap)
+      - Source weighting: chest strap `1.0x`, wearable intraday 5m `0.6x`, LSCT `2.0x`
+    """
+    ref_today = today or dt.date.today()
+    hr_max = float((profile or {}).get("hr_max")) if (profile and profile.get("hr_max")) else None
+    rhr_prof = float((profile or {}).get("rhr")) if (profile and profile.get("rhr")) else None
+
+    # Build autonomic readiness index per date (28d baseline RHR & ln RMSSD)
+    rdy_by_d: dict[str, dict[str, Any]] = {}
+    rhr_all: list[float] = []
+    ln_hrv_all: list[float] = []
+    for r in readiness_rows or []:
+        if not isinstance(r, dict) or not r.get("date"):
+            continue
+        dk = str(r["date"])[:10]
+        rdy_by_d[dk] = r
+        if r.get("rhr") is not None and float(r["rhr"]) > 25.0:
+            rhr_all.append(float(r["rhr"]))
+        if r.get("hrv_rmssd") is not None and float(r["hrv_rmssd"]) > 5.0:
+            ln_hrv_all.append(math.log(float(r["hrv_rmssd"])))
+    base_rhr = statistics.median(rhr_all) if len(rhr_all) >= 3 else rhr_prof
+    ln_hrv_mean = (sum(ln_hrv_all) / len(ln_hrv_all)) if len(ln_hrv_all) >= 4 else None
+    ln_hrv_sd = statistics.pstdev(ln_hrv_all) if len(ln_hrv_all) >= 4 else None
+
+    # Track daily aerobic hours for plasma-volume transient detection (>= 14d low-vol < 1.5 h/wk)
+    daily_aero_h: dict[dt.date, float] = {}
+    cyc_dates_sorted: list[dt.date] = []
+    for a in activities or []:
+        if not isinstance(a, dict) or not a.get("date"):
+            continue
+        try:
+            ad = dt.date.fromisoformat(str(a["date"])[:10])
+        except ValueError:
+            continue
+        sp = str(a.get("sport") or "cycling").lower()
+        if sp in ("cycling", "running"):
+            daily_aero_h[ad] = daily_aero_h.get(ad, 0.0) + float(a.get("duration_min") or 0.0) / 60.0
+        if is_valid_cycling_power_activity(a):
+            cyc_dates_sorted.append(ad)
+    cyc_dates_sorted = sorted(set(cyc_dates_sorted))
+
+    def _is_plasma_transient(ad: dt.date) -> bool:
+        # Check if prior 14d had < 3.0 h total (<1.5 h/wk avg) and <= 3 rides since that gap
+        recent_rides = [d for d in cyc_dates_sorted if (ad - dt.timedelta(days=10)) <= d <= ad]
+        if len(recent_rides) > 3:
+            return False
+        first_reentry = recent_rides[0] if recent_rides else ad
+        prior_14_h = sum(daily_aero_h.get(first_reentry - dt.timedelta(days=k), 0.0) for k in range(1, 15))
+        return prior_14_h < 3.0
+
+    recent_lo = ref_today - dt.timedelta(days=28)
+    base_lo = t_ref - dt.timedelta(days=60)
+    base_hi = t_ref + dt.timedelta(days=14)
+    year_lo = ref_today - dt.timedelta(days=365)
+
+    clean_recent: list[dict[str, Any]] = []
+    clean_base: list[dict[str, Any]] = []
+    clean_base_365: list[dict[str, Any]] = []
+    lsct_recent: list[dict[str, Any]] = []
+    lsct_base: list[dict[str, Any]] = []
+    confounder_tags: list[str] = []
+    excluded_recent = 0
+
+    def _add_tag(tag: str) -> None:
+        if tag not in confounder_tags:
+            confounder_tags.append(tag)
+
+    for a in activities or []:
+        if not is_valid_cycling_power_activity(a) or not a.get("date"):
+            continue
+        try:
+            ad = dt.date.fromisoformat(str(a["date"])[:10])
+        except ValueError:
+            continue
+        if ad > ref_today or ad < year_lo:
+            continue
+        d_iso = ad.isoformat()
+        env = "indoor" if _activity_is_indoor(a) else "outdoor"
+        is_recent = ad >= recent_lo and (ad > t_ref or (ref_today - t_ref).days <= 14)
+
+        # Autonomic exclusion check on ride date
+        r_row = rdy_by_d.get(d_iso)
+        autonomic_bad = False
+        if r_row:
+            if r_row.get("illness_alert") is True or _ILLNESS_TEXT_RX.search(str(r_row.get("notes") or "")):
+                autonomic_bad = True
+            elif base_rhr and r_row.get("rhr") is not None and float(r_row["rhr"]) >= base_rhr + 5.0:
+                autonomic_bad = True
+            elif ln_hrv_mean is not None and ln_hrv_sd is not None and r_row.get("hrv_rmssd") and float(r_row["hrv_rmssd"]) > 5.0:
+                if math.log(float(r_row["hrv_rmssd"])) < (ln_hrv_mean - 1.5 * ln_hrv_sd):
+                    autonomic_bad = True
+
+        # Check LSCT (standardized warmup: 2.0x weight)
+        lc = a.get("lsct")
+        if isinstance(lc, dict) and lc.get("stage2_80pct_w") and not autonomic_bad:
+            lc_pt = {
+                "date": d_iso,
+                "env": env,
+                "s2_w": float(lc["stage2_80pct_w"]),
+                "s3_w": float(lc["stage3_90pct_w"]) if lc.get("stage3_90pct_w") else None,
+                "temp_c": a.get("temp_c"),
+                "weight": 2.0,
+            }
+            if is_recent:
+                lsct_recent.append(lc_pt)
+            if base_lo <= ad <= base_hi:
+                lsct_base.append(lc_pt)
+
+        # Resolve HR & source weight
+        if a.get("avg_hr") and float(a["avg_hr"]) > 60.0:
+            avg_hr = float(a["avg_hr"])
+            src_w = 1.0
+        elif a.get("intraday_avg_hr") and float(a["intraday_avg_hr"]) > 60.0:
+            avg_hr = float(a["intraday_avg_hr"])
+            src_w = 0.6
+        else:
+            continue
+
+        np_w = float(a.get("np_w") or a.get("avg_w") or 0.0)
+        avg_w = float(a.get("avg_w") or np_w)
+        dur_m = float(a.get("duration_min") or 0.0)
+        if np_w <= 60.0 or avg_w <= 60.0 or dur_m < 30.0:
+            continue
+        vi = np_w / avg_w
+        dec = a.get("steady_decoupling_pct") if a.get("steady_decoupling_pct") is not None else a.get("decoupling_pct")
+        if vi > 1.06 or (dec is not None and abs(float(dec)) > 6.0):
+            continue
+
+        rel_p = np_w / max(1.0, peak_cp_w)
+        if 0.60 <= rel_p <= 0.75:
+            p_bin = "z2"
+        elif 0.76 <= rel_p <= 0.88:
+            p_bin = "tempo"
+        else:
+            continue
+
+        # Environmental & Autonomic confounder gates
+        t_c = a.get("temp_c")
+        t_max = a.get("temp_max_c")
+        elev = a.get("elev_avg_m")
+        excl_reason = None
+        if autonomic_bad:
+            excl_reason = "autonomic_stress_excluded"
+        elif elev is not None and float(elev) > 1200.0:
+            excl_reason = "altitude_bias"
+        elif t_c is None:
+            excl_reason = "temp_unknown"
+        elif float(t_c) < 8.0:
+            excl_reason = "cold_vasoconstriction_bias"
+        elif float(t_c) > 24.0 or (t_max is not None and float(t_max) > 26.0):
+            excl_reason = "heat_drift_bias"
+
+        if excl_reason:
+            if is_recent:
+                _add_tag(excl_reason)
+                excluded_recent += 1
+            continue
+
+        w_eff = src_w
+        is_pv = False
+        if is_recent and _is_plasma_transient(ad):
+            w_eff *= 0.35
+            is_pv = True
+            _add_tag("plasma_volume_transient")
+
+        pt = {
+            "date": d_iso,
+            "env": env,
+            "bin": p_bin,
+            "np_w": np_w,
+            "avg_hr": avg_hr,
+            "ef": np_w / avg_hr,
+            "temp_c": float(t_c),
+            "weight": round(w_eff, 3),
+            "plasma_transient": is_pv,
+        }
+        if is_recent:
+            clean_recent.append(pt)
+        if base_lo <= ad <= base_hi:
+            clean_base.append(pt)
+        if ad < recent_lo:
+            clean_base_365.append(pt)
+
+    # Compare LSCT first (2.0x weight), then linear HR(P) regression (>=3 pts spanning >=35W), else bin-matched EF
+    ratios_weighted: list[tuple[float, float]] = []
+    methods_used: list[str] = []
+
+    # 1. LSCT matched comparison (same env)
+    for lr in lsct_recent:
+        lb_same = [x for x in lsct_base if x["env"] == lr["env"]]
+        if lb_same:
+            b_med = statistics.median(x["s2_w"] for x in lb_same)
+            if b_med > 50.0:
+                ratios_weighted.append((lr["s2_w"] / b_med, lr["weight"]))
+                if "lsct" not in methods_used:
+                    methods_used.append("lsct")
+
+    # 2. Same-environment HR(P) regression or bin-matched EF ratio
+    base_pool = clean_base if clean_base else clean_base_365
+    for env in ("outdoor", "indoor"):
+        r_env = [p for p in clean_recent if p["env"] == env]
+        b_env = [p for p in base_pool if p["env"] == env]
+        if not r_env or not b_env:
+            if r_env and not b_env:
+                _add_tag(f"no_{env}_baseline")
+            continue
+
+        # Indoor thermal matching: require |ΔT| <= 3.0 °C against baseline median temp
+        if env == "indoor":
+            b_temp_med = statistics.median(p["temp_c"] for p in b_env)
+            r_matched_t = [p for p in r_env if abs(p["temp_c"] - b_temp_med) <= 3.0]
+            if len(r_matched_t) < len(r_env):
+                _add_tag("indoor_temp_mismatch")
+            r_env = r_matched_t
+            if not r_env:
+                continue
+
+        # Try linear HR(P) = HR_0 + k*P if >= 3 recent points span >= 35W AND baseline also spans >= 35W
+        r_span = (max(p["np_w"] for p in r_env) - min(p["np_w"] for p in r_env)) if len(r_env) >= 3 else 0.0
+        b_span = (max(p["np_w"] for p in b_env) - min(p["np_w"] for p in b_env)) if len(b_env) >= 3 else 0.0
+        reg_ok = False
+        if len(r_env) >= 3 and len(b_env) >= 3 and r_span >= 35.0 and b_span >= 35.0:
+            kr, h0r, r2r = _ols_linear([p["np_w"] for p in r_env], [p["avg_hr"] for p in r_env])
+            kb, h0b, r2b = _ols_linear([p["np_w"] for p in b_env], [p["avg_hr"] for p in b_env])
+            if kr > 0.05 and kb > 0.05 and r2r >= 0.60 and r2b >= 0.60:
+                if hr_max and rhr_prof and hr_max > rhr_prof + 30:
+                    hr_tgt = rhr_prof + 0.75 * (hr_max - rhr_prof)
+                elif hr_max:
+                    hr_tgt = 0.80 * hr_max
+                else:
+                    hr_tgt = statistics.median(p["avg_hr"] for p in b_env)
+                p_r_tgt = (hr_tgt - h0r) / kr
+                p_b_tgt = (hr_tgt - h0b) / kb
+                if p_r_tgt > 80.0 and p_b_tgt > 80.0:
+                    w_sum_env = sum(p["weight"] for p in r_env)
+                    ratios_weighted.append((p_r_tgt / p_b_tgt, w_sum_env))
+                    methods_used.append(f"hr_power_reg_{env}")
+                    reg_ok = True
+
+        if not reg_ok:
+            for p_bin in ("z2", "tempo"):
+                rb = [p for p in r_env if p["bin"] == p_bin]
+                bb = [p for p in b_env if p["bin"] == p_bin]
+                if not rb or not bb:
+                    continue
+                b_ef_med = statistics.median(p["ef"] for p in bb)
+                if b_ef_med > 0.3:
+                    for rp in rb:
+                        ratios_weighted.append((rp["ef"] / b_ef_med, rp["weight"]))
+                    m_lbl = f"bin_{env}_{p_bin}"
+                    if m_lbl not in methods_used:
+                        methods_used.append(m_lbl)
+
+    if not ratios_weighted:
+        return {
+            "ef_ratio": None,
+            "mu_ef_w": None,
+            "sigma_ef_w": None,
+            "n_eff": 0.0,
+            "matched_pairs": 0,
+            "method": None,
+            "confounder_tags": confounder_tags,
+            "excluded_recent": excluded_recent,
+        }
+
+    w_tot = sum(w for _r, w in ratios_weighted)
+    raw_ratio = sum(r * w for r, w in ratios_weighted) / max(1e-6, w_tot)
+    ef_ratio = max(0.75, min(1.12, raw_ratio))
+    mu_ef = peak_cp_w * ef_ratio
+    sigma_ef = max(8.0, peak_cp_w * 0.055 / math.sqrt(max(0.35, w_tot)))
+
+    return {
+        "ef_ratio": round(ef_ratio, 4),
+        "mu_ef_w": round(mu_ef, 1),
+        "sigma_ef_w": round(sigma_ef, 1),
+        "n_eff": round(w_tot, 2),
+        "matched_pairs": len(ratios_weighted),
+        "method": "+".join(methods_used),
+        "confounder_tags": confounder_tags,
+        "excluded_recent": excluded_recent,
+    }
+
+
+def resolve_active_working_cp(
+    profile: dict[str, Any],
+    deterministic_prior: dict[str, Any],
+    cp_model_90d: dict[str, Any],
+    peak_potential: dict[str, Any],
+    recent_field_test: dict[str, Any] | None = None,
+    today: dt.date | None = None,
+) -> dict[str, Any]:
+    """4-Stage deterministic precedence cascade for Active Working CP/W' (TTL, Bridge Anchor & Downward Field Test)."""
+    ref_today = today or dt.date.today()
+    w_cp = profile.get("working_cp_w")
+    w_wp = profile.get("working_w_prime_kj")
+    w_src = profile.get("working_cp_source") or "profile"
+    w_date = profile.get("working_cp_date")
+    w_exp = profile.get("working_cp_expires")
+    w_note = profile.get("working_cp_note")
+    auto_accept = bool(profile.get("auto_accept_field_tests"))
+
+    mu_post = deterministic_prior.get("prior_cp_w")
+    floor_w = deterministic_prior.get("floor_w")
+    ceiling_w = deterministic_prior.get("ceiling_w")
+    pk_wp = peak_potential.get("peak_w_prime_kj")
+
+    # Priority 1: Explicit verified field test within <= 14d (valid=True, SEE_CP <= 5%, SEE_W' <= 10%)
+    if isinstance(recent_field_test, dict) and recent_field_test.get("valid") and recent_field_test.get("cp_w"):
+        ft_cp = int(round(float(recent_field_test["cp_w"])))
+        ft_wp = recent_field_test.get("w_prime_kj")
+        ft_date = recent_field_test.get("date") or ref_today.isoformat()
+        if w_cp is None or ft_cp >= int(w_cp):
+            is_up = w_cp is not None and ft_cp > int(w_cp)
+            return {
+                "active_cp_w": ft_cp,
+                "active_w_prime_kj": ft_wp if ft_wp is not None else (w_wp or pk_wp),
+                "active_source": "field_test_upgrade" if is_up else "field_test_verified",
+                "working_cp_status": "upgraded_by_field_test" if is_up else "verified_field_test",
+                "status_banner": (
+                    f"[FIELD_TEST BREAKTHROUGH {ft_date}] Verified CP {ft_cp}W > working {w_cp}W -> auto-upgraded!"
+                    if is_up else ""
+                ),
+            }
+        # Honest downward field test (`CP_test < working_cp_w`): immediately protect zones & prescriptions!
+        return {
+            "active_cp_w": ft_cp,
+            "active_w_prime_kj": ft_wp if ft_wp is not None else (w_wp or pk_wp),
+            "active_source": "field_test_auto_accepted" if auto_accept else "field_test_supersedes_working",
+            "working_cp_status": "superseded_by_field_test",
+            "status_banner": (
+                f"[FIELD_TEST SUPERSEDES WORKING_CP {ft_date}] Verified field test {ft_cp}W < working {w_cp}W "
+                f"-> using {ft_cp}W for zones/push"
+                + (" (auto_accept_field_tests=true)" if auto_accept else "; confirm update via `coach set-profile --working-cp`!")
+            ),
+        }
+
+    # Priority 2 & 3: Explicit `working_cp_w` set in profile.md (unexpired vs expired TTL)
+    if w_cp is not None and int(w_cp) > 50:
+        w_cp_i = int(w_cp)
+        eff_wp = w_wp if w_wp is not None else (
+            cp_model_90d.get("w_prime_kj") if cp_model_90d.get("valid") else (pk_wp or profile.get("w_prime_kj"))
+        )
+        expired = False
+        if w_exp:
+            try:
+                expired = ref_today > dt.date.fromisoformat(str(w_exp)[:10])
+            except ValueError:
+                expired = False
+
+        drift_pct = (abs(w_cp_i - float(mu_post)) / float(w_cp_i) * 100.0) if mu_post else 0.0
+
+        if not expired:
+            banner = ""
+            if mu_post and drift_pct > 5.0:
+                banner = (
+                    f"[WORKING_CP DRIFT ADVISORY] Working {w_cp_i}W vs Prior {int(round(float(mu_post)))}W "
+                    f"({drift_pct:.1f}% delta) — keeping {w_cp_i}W until {w_exp or 'manual update'}; consider LSCT check."
+                )
+            return {
+                "active_cp_w": w_cp_i,
+                "active_w_prime_kj": eff_wp,
+                "active_source": f"working_anchor:{w_src}",
+                "working_cp_status": "active",
+                "status_banner": banner,
+            }
+
+        # Priority 3: Expired `working_cp_w`
+        if not mu_post or drift_pct <= 5.0:
+            return {
+                "active_cp_w": w_cp_i,
+                "active_w_prime_kj": eff_wp,
+                "active_source": "working_cp_expired_stable",
+                "working_cp_status": "expired_stable",
+                "status_banner": (
+                    f"[WORKING_CP EXPIRED {w_exp}] Drift {drift_pct:.1f}% <= 5% -> keeping {w_cp_i}W; renew TTL or run LSCT."
+                ),
+            }
+        # Drift > 5% on expired working anchor -> conservative Bridge Anchor clamped to [floor_w, ceiling_w]
+        raw_bridge = round(0.5 * w_cp_i + 0.5 * float(mu_post))
+        lo_b = int(floor_w) if floor_w is not None else raw_bridge
+        hi_b = int(ceiling_w) if ceiling_w is not None else raw_bridge
+        bridge_w = int(max(lo_b, min(hi_b, raw_bridge)))
+        return {
+            "active_cp_w": bridge_w,
+            "active_w_prime_kj": eff_wp,
+            "active_source": "working_cp_expired_bridge",
+            "working_cp_status": "expired_bridge",
+            "status_banner": (
+                f"[WORKING_CP EXPIRED BRIDGE {w_exp}] Working {w_cp_i}W vs Prior {int(round(float(mu_post)))}W "
+                f"({drift_pct:.1f}% drift > 5%) -> bridge anchor {bridge_w}W (confirm via `coach set-profile --working-cp`)."
+            ),
+        }
+
+    # Priority 4: No `working_cp_w` set -> authentic 90d fit -> deterministic prior -> profile CP/FTP
+    if cp_model_90d.get("valid") and cp_model_90d.get("cp_w"):
+        return {
+            "active_cp_w": int(cp_model_90d["cp_w"]),
+            "active_w_prime_kj": cp_model_90d.get("w_prime_kj"),
+            "active_source": "cp_90d_verified",
+            "working_cp_status": "unset",
+            "status_banner": "",
+        }
+    if mu_post is not None and int(round(float(mu_post))) > 50:
+        return {
+            "active_cp_w": int(round(float(mu_post))),
+            "active_w_prime_kj": pk_wp or profile.get("w_prime_kj"),
+            "active_source": "deterministic_prior",
+            "working_cp_status": "unset",
+            "status_banner": (
+                f"[NO MAX EFFORTS IN 90D] Using deterministic prior {int(round(float(mu_post)))}W "
+                f"(band {floor_w}–{ceiling_w}W) instead of stale/submax 90d data — confirm or set `--working-cp`."
+            ),
+        }
+    prof_cp = profile.get("cp_w") or profile.get("ftp_w")
+    return {
+        "active_cp_w": int(prof_cp) if prof_cp else None,
+        "active_w_prime_kj": profile.get("w_prime_kj"),
+        "active_source": "profile_anchor" if prof_cp else "uncalibrated",
+        "working_cp_status": "unset",
+        "status_banner": "",
+    }
+
+
+def compute_capability_state(
+    activities: list[dict[str, Any]],
+    curves: dict[str, Any],
+    profile: dict[str, Any],
+    readiness_rows: list[dict[str, Any]] | None = None,
+    cal_items: list[dict[str, Any]] | None = None,
+    cp_model_90d: dict[str, Any] | None = None,
+    today: dt.date | None = None,
+) -> dict[str, Any]:
+    """Compute the complete non-circular Hybrid Multi-Horizon Capability State (Peak Potential + Prior + Active Working)."""
+    ref_today = today or dt.date.today()
+    hr_max = float(profile.get("hr_max")) if profile.get("hr_max") else None
+    fresh = (curves or {}).get("fresh") or {}
+    ep_prov = (curves or {}).get("epoch_provenance") or {}
+
+    # 1. Solve authentic CP/W' across every horizon (90d, 180d, 365d, all_time)
+    horizon_fits: dict[str, dict[str, Any]] = {}
+    for ep in ("90d", "180d", "365d", "all_time"):
+        mmp_ep = {lbl: fresh[lbl][ep] for lbl, _ in COACH_DURATIONS if fresh.get(lbl, {}).get(ep)}
+        prov_ep = ep_prov.get(ep) or {}
+        if ep == "90d" and cp_model_90d is not None:
+            fit = cp_model_90d
+        else:
+            fit = solve_cp_w_prime(mmp_ep, provenance=prov_ep if prov_ep else None, hr_max=hr_max)
+        # Attach latest anchor date among used anchors
+        used_dates = [
+            prov_ep[a_lbl]["date"]
+            for a_lbl in (fit.get("anchors") or [])
+            if isinstance(prov_ep.get(a_lbl), dict) and prov_ep[a_lbl].get("date")
+        ]
+        endurance_dates = [
+            prov_ep[a_lbl]["date"]
+            for a_lbl in (fit.get("anchors") or [])
+            if a_lbl in ("5m", "8m", "10m", "12m", "20m")
+            and isinstance(prov_ep.get(a_lbl), dict)
+            and prov_ep[a_lbl].get("date")
+        ]
+        fit_copy = dict(fit)
+        fit_copy["anchor_date"] = max(endurance_dates) if endurance_dates else (max(used_dates) if used_dates else None)
+        horizon_fits[ep] = fit_copy
+
+    # 2. Detect explicit verified field test within last <= 14 days (supports 3-day split tests!)
+    recent_field_test: dict[str, Any] | None = None
+    ft_cutoff = (ref_today - dt.timedelta(days=14)).isoformat()
+    ft_dates_cal: set[str] = set()
+    for it in cal_items or []:
+        if isinstance(it, dict) and it.get("kind") == "workout" and str(it.get("subkind") or "").lower() == "cycling":
+            if _FIELD_TEST_TITLE_RX.search(str(it.get("what") or "")):
+                sd = it.get("start")
+                if isinstance(sd, dt.date):
+                    ft_dates_cal.add(sd.isoformat())
+                elif isinstance(sd, str) and len(sd) >= 10:
+                    ft_dates_cal.add(sd[:10])
+    ft_acts = []
+    for a in activities or []:
+        if not is_valid_cycling_power_activity(a) or a.get("locked_for_records") or not a.get("date"):
+            continue
+        ad_s = str(a["date"])[:10]
+        if ad_s < ft_cutoff or ad_s > ref_today.isoformat():
+            continue
+        wt_s = str(a.get("workout_type") or "").strip().lower()
+        is_ft = bool(
+            a.get("maximal_effort") is True
+            or wt_s in ("1", "11", "race")
+            or _FIELD_TEST_TITLE_RX.search(str(a.get("name") or ""))
+            or ad_s in ft_dates_cal
+        )
+        if is_ft:
+            ft_acts.append(a)
+    if ft_acts:
+        ft_curves = aggregate_epoch_curves(ft_acts, today=ref_today, profile=profile, cal_items=cal_items)
+        ft_mmp = {lbl: ft_curves["fresh"][lbl]["42d"] for lbl, _ in COACH_DURATIONS if ft_curves["fresh"].get(lbl, {}).get("42d")}
+        ft_prov = (ft_curves.get("epoch_provenance") or {}).get("42d") or {}
+        ft_fit = solve_cp_w_prime(ft_mmp, provenance=ft_prov, hr_max=hr_max)
+        if (
+            ft_fit.get("valid")
+            and (ft_fit.get("see_cp_pct") is None or float(ft_fit["see_cp_pct"]) <= 5.0)
+            and (ft_fit.get("see_wp_pct") is None or float(ft_fit["see_wp_pct"]) <= 10.0)
+        ):
+            ft_dt = max(str(a["date"])[:10] for a in ft_acts)
+            recent_field_test = {
+                "valid": True,
+                "cp_w": ft_fit["cp_w"],
+                "w_prime_kj": ft_fit["w_prime_kj"],
+                "date": ft_dt,
+                "r2": ft_fit["r2"],
+                "see_cp_pct": ft_fit["see_cp_pct"],
+                "see_wp_pct": ft_fit["see_wp_pct"],
+            }
+
+    # 3. Select Peak Potential (Season/Career ceiling) AND ODE Reference Anchor `(ref_cp_w, ref_wp_kj, t_ref)`
+    valid_season = [(ep, horizon_fits[ep]) for ep in ("90d", "180d", "365d") if horizon_fits[ep].get("valid") and horizon_fits[ep].get("cp_w")]
+    valid_all = valid_season + ([("all_time", horizon_fits["all_time"])] if (horizon_fits["all_time"].get("valid") and horizon_fits["all_time"].get("cp_w")) else [])
+
+    if valid_season:
+        peak_ep, peak_fit = max(valid_season, key=lambda kv: int(kv[1]["cp_w"]))
+    elif valid_all:
+        peak_ep, peak_fit = valid_all[0]
+    else:
+        peak_ep, peak_fit = None, None
+
+    peak_cp_w: int | None = int(peak_fit["cp_w"]) if peak_fit else None
+    peak_wp_kj: float | None = peak_fit.get("w_prime_kj") if peak_fit else None
+    peak_date_str: str | None = peak_fit.get("anchor_date") if peak_fit else None
+
+    # Career all-time ceiling if higher than season ceiling
+    at_fit = horizon_fits["all_time"]
+    career_cp_w = int(at_fit["cp_w"]) if (at_fit.get("valid") and at_fit.get("cp_w")) else peak_cp_w
+
+    # Reference anchor for ODE: most recent valid verified anchor (recent_field_test -> 90d -> 180d -> 365d -> all_time)
+    ref_cp_w: float | None = None
+    ref_wp_kj: float | None = None
+    t_ref: dt.date | None = None
+    ref_win: str | None = None
+    if recent_field_test and recent_field_test.get("valid"):
+        ref_cp_w = float(recent_field_test["cp_w"])
+        ref_wp_kj = recent_field_test.get("w_prime_kj") or peak_wp_kj
+        t_ref = dt.date.fromisoformat(recent_field_test["date"])
+        ref_win = "field_test_14d"
+        if peak_cp_w is None or int(round(ref_cp_w)) > peak_cp_w:
+            peak_cp_w = int(round(ref_cp_w))
+            peak_wp_kj = ref_wp_kj
+            peak_date_str = recent_field_test["date"]
+            peak_ep = "field_test_14d"
+    else:
+        for ep in ("90d", "180d", "365d", "all_time"):
+            hf = horizon_fits[ep]
+            if hf.get("valid") and hf.get("cp_w"):
+                ref_cp_w = float(hf["cp_w"])
+                ref_wp_kj = hf.get("w_prime_kj")
+                ref_win = ep
+                if hf.get("anchor_date"):
+                    try:
+                        t_ref = dt.date.fromisoformat(hf["anchor_date"])
+                    except ValueError:
+                        t_ref = None
+                break
+
+    # Fallback if no multi-anchor valid fit exists anywhere: check single verified >=12m/20m effort or profile cp_w/ftp_w (NEVER working_cp_w!)
+    if ref_cp_w is None:
+        prov_365 = ep_prov.get("365d") or ep_prov.get("all_time") or {}
+        best_single_cp = None
+        best_single_dt = None
+        for d_k, t_s in (("20m", 1200.0), ("12m", 720.0)):
+            pe_s = prov_365.get(d_k)
+            if isinstance(pe_s, dict) and pe_s.get("w") and float(pe_s.get("authenticity") or 0.0) >= 0.70:
+                est_cp = float(pe_s["w"]) - 20000.0 / t_s
+                if best_single_cp is None or est_cp > best_single_cp:
+                    best_single_cp = est_cp
+                    best_single_dt = pe_s.get("date")
+        if best_single_cp and best_single_cp > 80.0:
+            ref_cp_w = best_single_cp
+            peak_cp_w = int(round(best_single_cp))
+            peak_ep = "single_anchor"
+            peak_date_str = best_single_dt
+            if best_single_dt:
+                try:
+                    t_ref = dt.date.fromisoformat(best_single_dt)
+                except ValueError:
+                    t_ref = None
+        else:
+            p_anc = profile.get("cp_w") or (profile.get("ftp_w") if profile.get("has_explicit_ftp") else None)
+            if p_anc:
+                ref_cp_w = float(p_anc)
+                peak_cp_w = int(p_anc)
+                peak_wp_kj = profile.get("w_prime_kj")
+                peak_ep = "profile_only"
+
+    peak_potential = {
+        "peak_cp_w": peak_cp_w,
+        "peak_w_prime_kj": peak_wp_kj,
+        "peak_date": peak_date_str,
+        "peak_window": peak_ep,
+        "career_cp_w": career_cp_w,
+    }
+
+    # 4. Deterministic Prior (3-Pool ODE + Submax-EF Bayesian Fusion + 7-Pillar Physical W'-Floor)
+    if ref_cp_w is None or ref_cp_w <= 50.0:
+        detraining: dict[str, Any] = {}
+        submax_ef: dict[str, Any] = {"ef_ratio": None, "n_eff": 0.0, "confounder_tags": []}
+        det_prior = {
+            "floor_w": None,
+            "prior_cp_w": None,
+            "ceiling_w": None,
+            "sigma_w": None,
+            "cp_phys_floor_42d": None,
+            "confidence": "low",
+            "evidence_state": "uncalibrated",
+        }
+    else:
+        eff_t_ref = t_ref or ref_today
+        detraining = compute_detraining_ode(
+            activities=activities,
+            t_ref=eff_t_ref,
+            peak_cp_w=ref_cp_w,
+            profile=profile,
+            readiness_rows=readiness_rows,
+            cal_items=cal_items,
+            today=ref_today,
+        )
+        submax_ef = compute_submax_ef_likelihood(
+            activities=activities,
+            t_ref=eff_t_ref,
+            peak_cp_w=ref_cp_w,
+            profile=profile,
+            readiness_rows=readiness_rows,
+            today=ref_today,
+        )
+
+        age_ref = int(detraining.get("days_since_max") or 0)
+        mu_prior = ref_cp_w * float(detraining.get("r_detrain") or 1.0)
+        sigma_prior = max(6.0, ref_cp_w * min(0.085, 0.02 + 0.0005 * max(0, age_ref)))
+
+        # Normal-Normal Bayesian update when clean matched submax EF / LSCT likelihood exists
+        if submax_ef.get("mu_ef_w") is not None and submax_ef.get("sigma_ef_w") is not None and float(submax_ef.get("n_eff") or 0.0) > 0.0:
+            tau_p = 1.0 / (sigma_prior ** 2)
+            tau_e = 1.0 / (float(submax_ef["sigma_ef_w"]) ** 2)
+            mu_post = (tau_p * mu_prior + tau_e * float(submax_ef["mu_ef_w"])) / (tau_p + tau_e)
+            sigma_post = math.sqrt(1.0 / (tau_p + tau_e))
+        else:
+            mu_post = mu_prior
+            sigma_post = sigma_prior
+
+        # 7-Pillar Physical W'-Floor over 42d observed 20m / 30m / 60m (NEVER 0.95 * P_20m!)
+        wp_ref_j = float((ref_wp_kj or peak_wp_kj or profile.get("w_prime_kj") or 20.0)) * 1000.0
+        phys_cands: list[float] = []
+        for dur_k, t_s in (("20m", 1200.0), ("30m", 1800.0), ("60m", 3600.0)):
+            p_obs = (fresh.get(dur_k) or {}).get("42d")
+            if p_obs and float(p_obs) > 0.0:
+                phys_cands.append(float(p_obs) - (1.10 * wp_ref_j) / t_s)
+        cp_phys_floor_42d = round(max(phys_cands), 1) if phys_cands else 0.0
+
+        # Breakthrough-safe 90% CI envelope (Verifier-corrected)
+        cap_peak = float(peak_cp_w or ref_cp_w)
+        ceiling_f = max(min(cap_peak * 1.03, mu_post + 1.64 * sigma_post), cp_phys_floor_42d)
+        floor_f = min(ceiling_f, max(cp_phys_floor_42d, mu_post - 1.64 * sigma_post))
+        prior_f = max(floor_f, min(ceiling_f, mu_post))
+
+        n_eff = float(submax_ef.get("n_eff") or 0.0)
+        if recent_field_test and recent_field_test.get("valid"):
+            conf, ev_state = "high", "verified_field_test"
+        elif horizon_fits["90d"].get("valid") and age_ref <= 42:
+            conf, ev_state = "high", "verified_recent"
+        elif n_eff >= 1.5:
+            conf, ev_state = ("medium-high" if age_ref <= 90 else "medium"), "submax_calibrated"
+        elif age_ref <= 60:
+            conf, ev_state = "medium", "detraining_prior_only"
+        elif age_ref <= 120:
+            conf, ev_state = "low", "stale_max_efforts"
+        else:
+            conf, ev_state = "low", "long_horizon_prior"
+
+        det_prior = {
+            "floor_w": int(round(floor_f)),
+            "prior_cp_w": int(round(prior_f)),
+            "ceiling_w": int(round(ceiling_f)),
+            "mu_prior_ode_w": round(mu_prior, 1),
+            "mu_post_w": round(mu_post, 1),
+            "sigma_w": round(sigma_post, 1),
+            "cp_phys_floor_42d": cp_phys_floor_42d if cp_phys_floor_42d > 0 else None,
+            "confidence": conf,
+            "evidence_state": ev_state,
+            "ref_window": ref_win,
+        }
+
+    # 5. Resolve Active Working CP/W' via 4-Stage Precedence Cascade
+    resolved = resolve_active_working_cp(
+        profile=profile,
+        deterministic_prior=det_prior,
+        cp_model_90d=horizon_fits["90d"],
+        peak_potential=peak_potential,
+        recent_field_test=recent_field_test,
+        today=ref_today,
+    )
+
+    working_anchor = {
+        "working_cp_w": profile.get("working_cp_w"),
+        "working_w_prime_kj": profile.get("working_w_prime_kj"),
+        "source": profile.get("working_cp_source"),
+        "set_date": profile.get("working_cp_date"),
+        "expires_date": profile.get("working_cp_expires"),
+        "note": profile.get("working_cp_note"),
+        "status": resolved["working_cp_status"],
+    }
+
+    return {
+        "peak_potential": peak_potential,
+        "deterministic_prior": det_prior,
+        "working_anchor": working_anchor,
+        "active_cp_w": resolved["active_cp_w"],
+        "active_w_prime_kj": resolved["active_w_prime_kj"],
+        "active_source": resolved["active_source"],
+        "status_banner": resolved["status_banner"],
+        "detraining": detraining,
+        "submax_ef": submax_ef,
+        "recent_field_test": recent_field_test,
+        "horizon_fits": {
+            ep: {
+                "valid": hf.get("valid"),
+                "cp_w": hf.get("cp_w"),
+                "w_prime_kj": hf.get("w_prime_kj"),
+                "r2": hf.get("r2"),
+                "see_cp_pct": hf.get("see_cp_pct"),
+                "see_wp_pct": hf.get("see_wp_pct"),
+                "anchor_date": hf.get("anchor_date"),
+                "quality_flag": hf.get("quality_flag"),
+            }
+            for ep, hf in horizon_fits.items()
+        },
+    }
+
+
+def format_peak_badge(prov_entry: dict[str, Any] | None) -> str:
+    """Format a compact peak provenance badge (`✓ max (YYYY-MM-DD)` / `~ likely` / `~ submax`)."""
+    if not isinstance(prov_entry, dict) or not prov_entry.get("w"):
+        return "—"
+    ac = str(prov_entry.get("auth_class") or "submax")
+    d_str = str(prov_entry.get("date") or "").strip()
+    if ac == "verified_max":
+        tag = "✓ max"
+    elif ac == "likely_max":
+        tag = "~ likely"
+    else:
+        tag = "~ submax"
+    return f"{tag} ({d_str})" if d_str else tag
+
+
+def format_capability_envelope_md(cap_state: dict[str, Any] | None) -> str:
+    """Render the Hybrid Multi-Horizon Capability Envelope as a clean Markdown block for `power-curve.md` & `dna.md`."""
+    if not isinstance(cap_state, dict):
+        return ""
+    pk = cap_state.get("peak_potential") or {}
+    pr = cap_state.get("deterministic_prior") or {}
+    wa = cap_state.get("working_anchor") or {}
+    det = cap_state.get("detraining") or {}
+    sef = cap_state.get("submax_ef") or {}
+
+    if not cap_state.get("active_cp_w") and not pk.get("peak_cp_w"):
+        return ""
+
+    pk_cp = f"`{pk['peak_cp_w']} W`" if pk.get("peak_cp_w") else "`—`"
+    pk_wp = f"`{pk['peak_w_prime_kj']} kJ`" if pk.get("peak_w_prime_kj") is not None else "`—`"
+    pk_meta = f"{pk.get('peak_date') or '—'} ({pk.get('peak_window') or '—'})"
+
+    pr_cp = f"`{pr['prior_cp_w']} W`" if pr.get("prior_cp_w") else "`—`"
+    pr_band = f"`{pr.get('floor_w') or '—'} – {pr.get('ceiling_w') or '—'} W` (±{pr.get('sigma_w') or '—'} W)" if pr.get("prior_cp_w") else "—"
+    pr_meta = f"{pr.get('confidence') or 'low'} · `{pr.get('evidence_state') or 'uncalibrated'}`"
+
+    act_cp = f"`{cap_state['active_cp_w']} W`" if cap_state.get("active_cp_w") else "`—`"
+    act_wp = f"`{cap_state['active_w_prime_kj']} kJ`" if cap_state.get("active_w_prime_kj") is not None else "`—`"
+    exp_s = f" · expires `{wa['expires_date']}`" if wa.get("expires_date") else ""
+    act_meta = f"`{cap_state.get('active_source') or '—'}`{exp_s}"
+
+    r_det = det.get("r_detrain")
+    det_txt = (
+        f"R = `{r_det:.3f}` (Fast `-{float(det.get('loss_fast') or 0)*100:.1f}%`, "
+        f"Struct `-{float(det.get('loss_struct') or 0)*100:.1f}%`, "
+        f"Long `-{float(det.get('loss_long') or 0)*100:.1f}%` · `{det.get('days_since_max') or 0} d` since verified max)"
+        if r_det is not None else "—"
+    )
+    ef_txt = (
+        f"Ratio `{sef['ef_ratio']:.3f}` (`{sef.get('method') or 'bin'}`, n_eff=`{sef.get('n_eff')}`)"
+        if sef.get("ef_ratio") is not None else "No clean matched submax EF"
+    )
+    if sef.get("confounder_tags"):
+        ef_txt += " · Confounders: `" + ", ".join(sef["confounder_tags"]) + "`"
+
+    lines = [
+        "### Capability Envelope (Hybrid Multi-Horizon)",
+        "",
+        "| Tier | CP / W' | Band / Retention | Status & Provenance |",
+        "|---|---|---|---|",
+        f"| **Peak Potential (Ceiling)** | {pk_cp} / {pk_wp} | Career: `{pk.get('career_cp_w') or '—'} W` | {pk_meta} |",
+        f"| **Deterministic Prior** | {pr_cp} | {pr_band} | {pr_meta} |",
+        f"| **Active Working Anchor** | {act_cp} / {act_wp} | Phys Floor 42d: `{pr.get('cp_phys_floor_42d') or '—'} W` | {act_meta} |",
+        "",
+        f"- **3-Pool Detraining:** {det_txt}",
+        f"- **Submax EF / LSCT:** {ef_txt}",
+    ]
+    if wa.get("note"):
+        lines.append(f"- **Calibration Note:** {wa['note']}")
+    if cap_state.get("status_banner"):
+        lines.append(f"- **Alert:** {cap_state['status_banner']}")
+    return "\n".join(lines)
 
 
 def parse_dna_snapshot(dna_text: str) -> dict[str, Any]:
@@ -2645,27 +4353,54 @@ def build_coach_telemetry(
         query_text=query_text,
     )
 
-    curves = aggregate_epoch_curves(activities, today=ref_today)
+    curves = aggregate_epoch_curves(activities, today=ref_today, profile=prof, cal_items=cal_items)
     mmp_90d = {lbl: curves["fresh"][lbl]["90d"] for lbl, _ in COACH_DURATIONS if curves["fresh"][lbl].get("90d")}
+    prov_90d = (curves.get("epoch_provenance") or {}).get("90d") or {}
     run_90d = {
         d_lbl: {"sec_per_km": curves["run_splits"][d_lbl]["90d"][0], "fmt": curves["run_splits"][d_lbl]["90d"][1]}
         for d_lbl, _ in RUN_SPLIT_DISTANCES
         if curves["run_splits"][d_lbl].get("90d")
     }
 
-    cp_model = solve_cp_w_prime(mmp_90d)
+    cp_model = solve_cp_w_prime(mmp_90d, provenance=prov_90d if prov_90d else None, hr_max=prof.get("hr_max"))
     cs_model = solve_cs_d_prime(run_90d)
 
-    has_cycling_anchor = bool(cp_model["valid"] or prof.get("cp_w") or prof.get("has_explicit_ftp") or mmp_90d)
+    capability_state = compute_capability_state(
+        activities=activities,
+        curves=curves,
+        profile=prof,
+        readiness_rows=readiness_rows,
+        cal_items=cal_items,
+        cp_model_90d=cp_model,
+        today=ref_today,
+    )
+    strength_summary = compute_strength_e1rm_trends(activities, today=ref_today)
+
+    has_cycling_anchor = bool(
+        capability_state.get("active_cp_w")
+        or cp_model["valid"]
+        or prof.get("working_cp_w")
+        or prof.get("cp_w")
+        or prof.get("has_explicit_ftp")
+        or mmp_90d
+    )
     eff_cp = (
-        cp_model["cp_w"]
-        if cp_model["valid"] and cp_model["cp_w"]
-        else ((prof.get("cp_w") or prof.get("ftp_w") or 275) if has_cycling_anchor else None)
+        capability_state["active_cp_w"]
+        if capability_state.get("active_cp_w")
+        else (
+            cp_model["cp_w"]
+            if cp_model["valid"] and cp_model["cp_w"]
+            else ((prof.get("cp_w") or prof.get("ftp_w") or 275) if has_cycling_anchor else None)
+        )
     )
     eff_wp_j = (
-        cp_model["w_prime_j"]
-        if cp_model["valid"] and cp_model["w_prime_j"]
-        else ((prof["w_prime_kj"] * 1000.0) if (has_cycling_anchor and prof.get("w_prime_kj")) else None)
+        round(float(capability_state["active_w_prime_kj"]) * 1000.0)
+        if capability_state.get("active_w_prime_kj")
+        else (
+            cp_model["w_prime_j"]
+            if cp_model["valid"] and cp_model["w_prime_j"]
+            else ((prof["w_prime_kj"] * 1000.0) if (has_cycling_anchor and prof.get("w_prime_kj")) else None)
+        )
     )
     eff_cs = (
         cs_model["cs_mps"]
@@ -2875,6 +4610,8 @@ def build_coach_telemetry(
         "profile": prof,
         "cp_model": cp_model,
         "cs_model": cs_model,
+        "capability_state": capability_state,
+        "strength_summary": strength_summary,
         "effective_cp_w": eff_cp,
         "effective_w_prime_kj": round(eff_wp_j / 1000.0, 1) if eff_wp_j else None,
         "effective_cs_mps": eff_cs,
@@ -3021,7 +4758,7 @@ def format_pro_telemetry_block(telemetry: dict[str, Any]) -> str:
         elif la.get("thermal_drift"):
             la_bits.append(f"Temp {la.get('temp_c')}C [HEAT DRIFT]")
         if la.get("hypoxia_loss_pct"):
-            la_bits.append(f"Alt {la.get('elev_avg_m')}m (-{la['hypoxia_loss_pct']}% Peronnet hypoxia)")
+            la_bits.append(f"Alt {la.get('elev_avg_m')}m (-{la['hypoxia_loss_pct']}% Townsend hypoxia)")
         lines.append("Last Session: " + " | ".join(la_bits))
 
     all_guards = list(pmc.get("warnings") or []) + list(rdy.get("guardrails") or [])

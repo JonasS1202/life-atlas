@@ -59,6 +59,7 @@ def default_root():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=default_root())
+    ap.add_argument("--modules", default="developer", help="comma-separated modules for init (default: developer)")
     ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args()
     root = os.path.abspath(args.root)
@@ -69,7 +70,7 @@ def main():
         print(f"old test Atlas kept as {old}")
     if not os.path.isdir(os.path.join(brain, "_atlas")):
         run(TOOL, "--root", root, "init", "--source", REPO, "--name", "Dev", "--language", "Deutsch",
-            "--modules", "developer", "--execute")
+            "--modules", args.modules, "--execute")
         soon = (dt.date.today() + dt.timedelta(days=10)).isoformat()
         for rel, text in DEMO.items():
             p = os.path.join(brain, rel)
@@ -88,7 +89,7 @@ def main():
         run(os.path.join(brain, "_atlas", "tools", "atlas.py"), "--root", root, "core-apply", "--source", REPO,
             "--execute")
     for agent in ("claude", "antigravity"):
-        run(os.path.join(brain, "_atlas", "tools", "atlas.py"), "--root", root, "probe", "--agent", agent, check=False)
+        run(os.path.join(brain, "_atlas", "tools", "atlas.py"), "--root", root, "probe", "--agent", agent, check=True)
     print(f"\nOpen {root} as a project (Claude Code) or workspace (Antigravity) to try it live.")
 
 

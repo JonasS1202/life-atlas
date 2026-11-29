@@ -14,7 +14,7 @@ Combines **strict Read-Only inspection by default** (`readonly=True`, `BODY.PEEK
 - Each account is configured with the prefix `MAIL_<ID>_*`:
   - `MAIL_<ID>_LABEL` — Display name of the mailbox
   - `MAIL_<ID>_HOST` — IMAP server (auto-detected for Gmail, iCloud, Outlook/Office365, GMX, Web.de, T-Online, Posteo, Mailbox.org, Fastmail, Strato, IONOS; required for custom domains)
-  - `MAIL_<ID>_PORT` — IMAP port (default: `993` SSL/TLS)
+  - `MAIL_<ID>_PORT` — IMAP port (default: `993` SSL/TLS; set `MAIL_<ID>_SSL=false` for port `143` with automatic `STARTTLS`)
   - `MAIL_<ID>_USER` — Login / email address
   - `MAIL_<ID>_PASSWORD` — Password or 16-character App Password (for Gmail / Google Workspace / iCloud)
   - `MAIL_<ID>_ALLOW_WRITE` — Optional (`true`/`false`, default: `true`). Setting `false` hard-blocks all write commands on that account.
@@ -32,7 +32,7 @@ You can invoke the mail engine either via `atlas.py mail ...` or directly via `a
    ```bash
    python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail folders -a <account>
    ```
-3. **List messages in a folder (fast header-only `BODY.PEEK[HEADER.FIELDS (...)]` by default; pass `--with-body` or `--body-chars 1000` for clean body excerpts in a single IMAP call):**
+3. **List messages in a folder (batched header-only `UID FETCH` in 25–50 UID chunks by default; pass `--with-body` or `--body-chars 1000` for clean body excerpts in minimal IMAP roundtrips):**
    ```bash
    python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail list -a <account> -f INBOX -n 50 [--unread] [--flagged] [--since YYYY-MM-DD] [--with-body] [--body-chars 800]
    ```
@@ -49,10 +49,10 @@ You can invoke the mail engine either via `atlas.py mail ...` or directly via `a
    python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail audit -a <account> -n 200 [--since YYYY-MM-DD]
    ```
 7. **Deterministic 0-token Inbox Bridge (`mail ingest` -> `brain/inbox/`):**
-   Scans new messages in `readonly=True` mode using an incremental `UIDVALIDITY` + `last_uid` + `Message-ID` cursor in `brain/_atlas/state.json`, extracts `.ics` calendar invites (including inline `text/calendar`) and `.pdf` documents into `brain/inbox/`, and writes a provenance-linked `.md` stub (`verified:`, `sources:`) ready for `/atlas-sort` or `atlas.py calendar --sync-ics`:
+   Scans new messages in `readonly=True` mode using an incremental `UIDVALIDITY` + `last_uid` + `Message-ID` cursor in `brain/_atlas/state.json` (advancing only up to `min(failed_uids) - 1` on partial errors; supports `--reset-cursor` / `--backfill` and background scheduling via `atlas.py pulse --job mail-ingest --execute`), extracts `.ics` calendar invites (including inline `text/calendar`) and `.pdf` documents into `brain/inbox/`, and writes a provenance-linked `.md` stub (`verified:`, `sources:`) ready for `/atlas-sort` or `atlas.py calendar --sync-ics`:
    ```bash
    # Preview new actionable messages without writing files:
-   python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail ingest -a <account> [-f INBOX] [--since YYYY-MM-DD] [--include-all]
+   python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail ingest -a <account> [-f INBOX] [--since YYYY-MM-DD] [--include-all] [--backfill]
 
    # Save .ics / .pdf attachments + provenance .md stubs into brain/inbox/ and advance cursor:
    python -I "<ROOT>/brain/_atlas/tools/atlas.py" mail ingest --all-accounts --execute
@@ -65,7 +65,7 @@ Every write operation in `atlas_mail.py` enforces a **3-Stage Safety Gate**:
 2. **Stage 2 (Pre-Flight Preview):** Opens the source folder in `readonly=True` first, fetches `Subject`, `From`, `Date`, `FLAGS`, and `LABELS` of all target UIDs, and prints the exact summary.
 3. **Stage 3 (Execution Gate):**
    - `--dry-run` prints the preview and exits `0` without touching the mailbox.
-   - Calling any write command non-interactively **without `--yes`** blocks execution (`exit 2`, `CONFIRMATION_REQUIRED`) after printing the preview.
+   - Calling any write command non-interactively **without `--yes`** blocks execution (`exit 2`, `CONFIRMATION_REQUIRED`) after printing the preview; interactive terminal confirmation is available via `-i/--interactive`, and bulk writes affecting `> 5` UIDs require explicit confirmation (`--force-bulk`).
 
 ### 3.1 Move / Sort / Copy (`move` & `copy` -> `target_folder`)
 Uses atomic **RFC 6851 `UID MOVE`** when supported by the server, or automatically falls back to **RFC 3501 `COPY` + `STORE (\Deleted)` + RFC 4315 `UID EXPUNGE`**:

@@ -767,13 +767,63 @@ def align_activities_with_biometrics(
                 if 0.0 <= gap_h <= 18.0:
                     link["finish_to_bedtime_h"] = round(gap_h, 2)
 
+        # Workout-Window Intraday HR Fusion (5-min wearable HR -> fills missing avg_hr/max_hr when coverage >= 60%)
+        hr_day_pts = _get_intraday_hr(d_iso)
+        hr_next_pts = _get_intraday_hr(next_iso)
+        hr_pts = hr_day_pts + hr_next_pts
+        if start_utc and end_utc and end_utc > start_utc and hr_pts:
+            w_dur_s = max(1.0, (end_utc - start_utc).total_seconds())
+            ov_weighted_sum = 0.0
+            ov_total_s = 0.0
+            ov_max_bpm = 0.0
+            for pt in hr_pts:
+                if not isinstance(pt, dict):
+                    continue
+                pt_s = parse_iso_utc(pt.get("start_utc"))
+                avg_b = safe_float(pt.get("avg"))
+                if not pt_s or avg_b is None or avg_b < 35.0:
+                    continue
+                pt_e = parse_iso_utc(pt.get("end_utc")) or (pt_s + dt.timedelta(minutes=5))
+                if pt_e <= pt_s:
+                    pt_e = pt_s + dt.timedelta(minutes=5)
+                if pt_e <= start_utc or pt_s >= end_utc:
+                    continue
+                ov_s = (min(pt_e, end_utc) - max(pt_s, start_utc)).total_seconds()
+                if ov_s <= 0.0:
+                    continue
+                ov_weighted_sum += avg_b * ov_s
+                ov_total_s += ov_s
+                hi_b = safe_float(pt.get("max")) or avg_b
+                if hi_b > ov_max_bpm:
+                    ov_max_bpm = hi_b
+            cov = min(1.0, ov_total_s / w_dur_s)
+            if cov >= 0.60 and ov_total_s > 0.0:
+                intra_avg = int(round(ov_weighted_sum / ov_total_s))
+                intra_max = int(round(max(ov_max_bpm, float(intra_avg))))
+                link["intraday_avg_hr"] = intra_avg
+                link["intraday_max_hr"] = intra_max
+                link["intraday_hr_coverage"] = round(cov, 2)
+                if not act.get("avg_hr"):
+                    act["intraday_avg_hr"] = intra_avg
+                    act["intraday_max_hr"] = intra_max
+                    act["hr_source"] = "wearable_intraday_5m"
+        elif prev_wl.get("intraday_avg_hr") is not None:
+            link["intraday_avg_hr"] = prev_wl["intraday_avg_hr"]
+            if prev_wl.get("intraday_max_hr") is not None:
+                link["intraday_max_hr"] = prev_wl["intraday_max_hr"]
+            if prev_wl.get("intraday_hr_coverage") is not None:
+                link["intraday_hr_coverage"] = prev_wl["intraday_hr_coverage"]
+            if not act.get("avg_hr") and not act.get("intraday_avg_hr"):
+                act["intraday_avg_hr"] = prev_wl["intraday_avg_hr"]
+                if prev_wl.get("intraday_max_hr") is not None:
+                    act["intraday_max_hr"] = prev_wl["intraday_max_hr"]
+                act["hr_source"] = "wearable_intraday_5m"
+
         # Post-Workout Intraday HR Recovery (compute live if cached, else preserve prior permanent extract)
         base_rhr = _baseline_before(d_iso, rhr_by_d) or safe_float((day_rec.get("autonomic") or {}).get("rhr_bpm"))
         post_hr_calc: dict[str, Any] = {}
-        if end_utc:
-            hr_pts = _get_intraday_hr(d_iso) + _get_intraday_hr(next_iso)
-            if hr_pts:
-                post_hr_calc = compute_post_workout_hr_recovery(end_utc, hr_pts, baseline_rhr=base_rhr)
+        if end_utc and hr_pts:
+            post_hr_calc = compute_post_workout_hr_recovery(end_utc, hr_pts, baseline_rhr=base_rhr)
         for pk in ("post_hr_avg_0_30m", "post_hr_avg_0_2h", "post_hr_return_min"):
             if pk in post_hr_calc:
                 link[pk] = post_hr_calc[pk]

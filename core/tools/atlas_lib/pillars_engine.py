@@ -2433,14 +2433,14 @@ def compute_pillar7_and_stage2_readiness(
             if avg_w > 50.0 and eff_cp > 50.0:
                 q_rpe_pos.append(round(float(rpe) / (avg_w / eff_cp), 2))
 
-        # HRmax-Deckelung (Overreaching signature): hard/maximal session in last 7d with blunted peak HR (>=10 bpm / >=7% below HRmax)
+        # HRmax-Deckelung (Overreaching signature): genuinely maximal effort in last 7d with blunted peak HR (>=10 bpm / >=7% below HRmax)
         if hrmax and float(hrmax) >= 140.0 and act_d >= cutoff_7d:
             act_max_hr = float(a.get("max_hr") or 0.0)
+            wbal_min = a.get("w_bal_min_pct")
             is_hard = bool(
-                (rpe is not None and float(rpe) >= 8.0)
-                or float(a.get("if") or 0.0) >= 0.90
-                or float(a.get("kj_above_cp") or 0.0) >= 12.0
+                (rpe is not None and float(rpe) >= 8.5)
                 or a.get("maximal_effort") is True
+                or (wbal_min is not None and float(wbal_min) <= 25.0)
             )
             if is_hard and act_max_hr > 80.0 and act_max_hr <= min(float(hrmax) - 10.0, float(hrmax) * 0.93):
                 hrmax_blunted = True
@@ -2533,6 +2533,29 @@ def compute_pillar7_and_stage2_readiness(
     rhr = (today_row or {}).get("rhr") or base_readiness.get("baseline_rhr") or profile.get("rhr")
     hrr_span = int(round(float(hrmax) - float(rhr))) if (hrmax and rhr and float(hrmax) > float(rhr) + 20) else None
 
+    # LSCT longitudinal warmup tracker (Lamberts Submaximal Cycle Test)
+    lsct_history: list[dict[str, Any]] = []
+    for a in sorted(
+        [x for x in (activities or []) if isinstance(x, dict) and isinstance(x.get("lsct"), dict) and x.get("date")],
+        key=lambda x: str(x.get("date") or ""),
+        reverse=True,
+    ):
+        lc = a["lsct"]
+        lsct_history.append({
+            "date": str(a["date"])[:10],
+            "activity_id": str(a.get("id") or ""),
+            "stage2_80pct_w": lc.get("stage2_80pct_w"),
+            "stage3_90pct_w": lc.get("stage3_90pct_w"),
+            "hrr_60s_bpm": lc.get("hrr_60s_bpm"),
+            "indoor": bool(a.get("indoor")),
+        })
+    lsct_latest = lsct_history[0] if lsct_history else None
+    lsct_hrr60_delta = None
+    if len(lsct_history) >= 2 and lsct_latest and lsct_latest.get("hrr_60s_bpm") is not None:
+        prior_hrr = [float(x["hrr_60s_bpm"]) for x in lsct_history[1:8] if x.get("hrr_60s_bpm") is not None]
+        if prior_hrr:
+            lsct_hrr60_delta = round(float(lsct_latest["hrr_60s_bpm"]) - statistics.median(prior_hrr), 1)
+
     return {
         "readiness_flag_4stage": flag_4,
         "physiological_flag_4stage": phys_flag,
@@ -2547,6 +2570,9 @@ def compute_pillar7_and_stage2_readiness(
         "k_leg_drop_pct": detected_k_leg_drop,
         "k_leg_collapsed": k_leg_collapsed,
         "hrr_karvonen_bpm": hrr_span,
+        "lsct_history": lsct_history[:12],
+        "lsct_latest": lsct_latest,
+        "lsct_hrr60_delta": lsct_hrr60_delta,
         "q_strain_srpe_tss": latest_q_strain,
         "q_rpe_po": latest_q_rpe_po,
         "leg_pain_today": leg_pain,
@@ -3160,6 +3186,47 @@ def format_seven_pillar_blocks(telemetry: dict[str, Any], include_actions: bool 
                 f"Mader FatMax={fm_str} ({p2.get('mfo_g_min') or '—'}g/min), LT1={p2.get('p_lt1_w') or '—'}W, MLSS={p2.get('p_mlss_w') or '—'}W | "
                 f"CarbMax@90g/h={p2.get('p_carbmax_90_w') or '—'}W"
             )
+        cap = telemetry.get("capability_state") or {}
+        if isinstance(cap, dict) and (cap.get("active_cp_w") or (cap.get("peak_potential") or {}).get("peak_cp_w")):
+            pk = cap.get("peak_potential") or {}
+            pr = cap.get("deterministic_prior") or {}
+            det = cap.get("detraining") or {}
+            sef = cap.get("submax_ef") or {}
+            pk_cp = pk.get("peak_cp_w")
+            pk_wp = pk.get("peak_w_prime_kj")
+            pk_str = (
+                f"{pk_cp}W/{pk_wp if pk_wp is not None else '—'}kJ "
+                f"({pk.get('peak_date') or '—'}, {pk.get('peak_window') or '—'})"
+                if pk_cp else "—"
+            )
+            pr_cp = pr.get("prior_cp_w")
+            pr_str = (
+                f"{pr_cp}W [{pr.get('floor_w') or '—'}–{pr.get('ceiling_w') or '—'}W, "
+                f"±{pr.get('sigma_w') or '—'}W, {pr.get('confidence') or 'low'}, {pr.get('evidence_state') or 'uncalibrated'}]"
+                if pr_cp else f"— ({pr.get('evidence_state') or 'uncalibrated'})"
+            )
+            r_det = det.get("r_detrain")
+            det_str = (
+                f"R={r_det:.3f} (fast -{float(det.get('loss_fast') or 0.0)*100:.1f}%, "
+                f"struct -{float(det.get('loss_struct') or 0.0)*100:.1f}%, "
+                f"long -{float(det.get('loss_long') or 0.0)*100:.1f}%, {det.get('days_since_max') or 0}d since max)"
+                if r_det is not None else "—"
+            )
+            ef_bits: list[str] = []
+            if sef.get("ef_ratio") is not None:
+                ef_bits.append(f"ratio={sef['ef_ratio']:.3f} ({sef.get('method') or 'bin'}, n_eff={sef.get('n_eff')})")
+            else:
+                ef_bits.append("unmatched")
+            if sef.get("confounder_tags"):
+                ef_bits.append("confounders=" + ",".join(sef["confounder_tags"][:4]))
+            act_wp = cap.get("active_w_prime_kj")
+            lines.append(
+                f"  [3_capability S3] Peak={pk_str} | Prior={pr_str} | "
+                f"Active={cap.get('active_cp_w') or '—'}W/{act_wp if act_wp is not None else '—'}kJ ({cap.get('active_source') or '—'}) | "
+                f"Detrain {det_str} | SubmaxEF={' '.join(ef_bits)}"
+            )
+            if cap.get("status_banner"):
+                lines.append(f"  [!] CAPABILITY BANNER: {cap['status_banner']}")
         cp_valid = bool(cp_m.get("valid"))
         disp_cp = cp_m.get("cp_w") if (cp_valid and cp_m.get("cp_w")) else telemetry.get("effective_cp_w")
         disp_wp = cp_m.get("w_prime_kj") if (cp_valid and cp_m.get("w_prime_kj")) else telemetry.get("effective_w_prime_kj")
@@ -3257,10 +3324,16 @@ def format_seven_pillar_blocks(telemetry: dict[str, Any], include_actions: bool 
             s7_hdr = f"4-Stage=BLOCKED (Physiology={p7.get('physiological_flag_4stage')}, today_logged={p7.get('today_logged')})"
         else:
             s7_hdr = f"4-Stage={s7_flag} (today_logged={p7.get('today_logged')})"
+        lsct_lat = p7.get("lsct_latest")
+        lsct_bit = ""
+        if isinstance(lsct_lat, dict) and lsct_lat.get("stage2_80pct_w"):
+            hrr_d = p7.get("lsct_hrr60_delta")
+            hrr_s = f", dHRR60={hrr_d:+.1f}" if hrr_d is not None else ""
+            lsct_bit = f" | LSCT({lsct_lat.get('date')}): S2={lsct_lat.get('stage2_80pct_w')}W, S3={lsct_lat.get('stage3_90pct_w')}W, HRR60={lsct_lat.get('hrr_60s_bpm')}bpm{hrr_s}"
         lines.append(
             f"  [7_readiness_feelings S7] {s7_hdr} | "
             f"lnRMSSD_7d={p7.get('ln_rmssd_7d') or '—'} (CV={p7.get('cv_ln_rmssd_pct') or '—'}%) | "
-            f"Q_Strain(sRPE/TSS)={p7.get('q_strain_srpe_tss') or '—'} | Q_RPE:PO={p7.get('q_rpe_po') or '—'} | "
+            f"Q_Strain(sRPE/TSS)={p7.get('q_strain_srpe_tss') or '—'} | Q_RPE:PO={p7.get('q_rpe_po') or '—'}{lsct_bit} | "
             f"Directive: {p7.get('coaching_directive')}"
         )
         if p7.get("illness_alert"):

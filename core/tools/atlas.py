@@ -64,7 +64,7 @@ DEFAULT_UPSTREAM = "https://github.com/JonasS1202/life-atlas.git"
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
-from atlas_lib import cal_engine, cal_sync, caldav_provider, coach_connectors, coach_engine, fit_writer, gcal_provider, graph_engine, health_engine, pillars_engine
+from atlas_lib import cal_engine, cal_sync, caldav_provider, coach_connectors, coach_engine, fit_writer, gcal_provider, graph_engine, health_engine, pillars_engine, workout_dsl
 
 INSTALLED_BRAIN = os.path.normpath(os.path.join(TOOLS_DIR, "..", ".."))
 HOOK_FILE = os.path.normpath(os.path.join(TOOLS_DIR, "..", "hooks", "atlas_hook.py"))
@@ -89,6 +89,33 @@ SECRET_RX = re.compile(
 
 def now_iso():
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _age_days(iso):
+    """Safe UTC age in days for an ISO-8601 timestamp (handles trailing `Z`, naive dates, malformed strings)."""
+    if not iso:
+        return None
+    try:
+        then = dt.datetime.fromisoformat(str(iso).strip().replace("Z", "+00:00"))
+        if then.tzinfo is None:
+            then = then.replace(tzinfo=dt.timezone.utc)
+        return (dt.datetime.now(dt.timezone.utc) - then).total_seconds() / 86400.0
+    except (ValueError, TypeError):
+        return None
+
+
+def _yaml_quote_scalar(val):
+    """Quote a YAML scalar safely with JSON double-quotes if it contains special YAML syntax characters."""
+    s = str(val or "").replace("\r", " ").replace("\n", " ").strip()
+    if not s:
+        return '""'
+    if (
+        any(ch in s for ch in (":", "#", '"', "'", "[", "]", "{", "}", ","))
+        or s[0] in ("-", "?", "!", "*", "&", "@", "`", "|", ">", "%")
+        or s.lower() in ("true", "false", "null", "yes", "no", "on", "off")
+    ):
+        return json.dumps(s, ensure_ascii=False)
+    return s
 
 
 def stamp():
@@ -436,9 +463,10 @@ def _targets(agent, scope, root, user_home):
                 "skills": os.path.join(root, ".agents", "skills"), "rules": os.path.join(root, ".agents", "rules"),
                 "ag_plugin": os.path.join(root, ".agents", "plugins", "atlas-subagents"), "ag_plugin_name": pname}
     g = os.path.join(user_home, ".gemini")
+    pname_user = f"{pname}-user"
     return {"router": os.path.join(g, "AGENTS.md"), "hooks": os.path.join(g, "config", "hooks.json"),
             "skills": os.path.join(g, "config", "skills"), "rules": None,
-            "ag_plugin": os.path.join(g, "config", "plugins", pname), "ag_plugin_name": pname}
+            "ag_plugin": os.path.join(g, "config", "plugins", pname_user), "ag_plugin_name": pname_user}
 
 
 def cmd_wire(args, remove=False):
@@ -448,10 +476,13 @@ def cmd_wire(args, remove=False):
     key = f"{args.agent}:{args.scope}"
     if not remove and not os.path.isfile(os.path.join(brain, HOOK_REL)):
         sys.exit(f"No Atlas brain at {brain} (missing {HOOK_REL}).")
+    st_pre = get_state(brain)
+    prev_wired_entry = (st_pre.get("wired") or {}).get(key) if isinstance(st_pre.get("wired"), dict) else None
+    prev_managed_skills = list(prev_wired_entry.get("skills") or []) if isinstance(prev_wired_entry, dict) else []
     t = _targets(args.agent, args.scope, root, user_home)
     changes = (_wire_claude if args.agent == "claude" else _wire_antigravity)(args, root, brain, user_home, python,
                                                                               remove, t)
-    changes += _skill_changes(brain, t["skills"], remove)
+    changes += _skill_changes(brain, t["skills"], remove, managed_skills=prev_managed_skills)
     if t["rules"]:
         changes += _rule_changes(brain, root, args.agent, t["rules"], remove)
     if t.get("agents"):
@@ -479,13 +510,25 @@ def cmd_wire(args, remove=False):
             "python": fwd(python),
             "router_mode": args.router_mode,
             "grant": bool(getattr(args, "grant", False)),
+            "skills": [name for name, _folder in _skills(brain)],
         }
         if os.path.isdir(os.path.join(brain, "coach")):
             os.makedirs(os.path.join(brain, "coach", "workouts"), exist_ok=True)
             _ensure_coach_index_link(brain, execute=True)
     extra = {}
     if args.agent == "antigravity":
-        extra["antigravity_router_copy"] = fwd(t["router"]) if (not remove and args.router_mode == "copy") else ""
+        prev_rc = st.get("antigravity_router_copy")
+        if isinstance(prev_rc, dict):
+            rc_map = dict(prev_rc)
+        elif isinstance(prev_rc, str) and prev_rc:
+            rc_map = {"project": prev_rc}
+        else:
+            rc_map = {}
+        if not remove and args.router_mode == "copy":
+            rc_map[args.scope] = fwd(t["router"])
+        else:
+            rc_map.pop(args.scope, None)
+        extra["antigravity_router_copy"] = rc_map
         if not remove:  # global Antigravity rules that existed before Atlas are the user's, not /learn output
             pre = [os.path.normcase(i["path"]) for i in hook_module(brain).foreign_items(root, user_home) if i["global"]]
             extra["gemini_snapshot"] = sorted(set(st.get("gemini_snapshot", [])) | set(pre))
@@ -621,14 +664,18 @@ def _wire_antigravity(args, root, brain, user_home, python, remove, t):
     return changes
 
 
-def _skill_changes(brain, target_dir, remove):
+def _skill_changes(brain, target_dir, remove, managed_skills=None):
     out = []
     values = {"BRAIN": fwd(brain)}
-    for name, folder in _skills(brain):
-        dst = os.path.join(target_dir, name, "SKILL.md")
+    cur_skills = _skills(brain)
+    keep_names = {name for name, _folder in cur_skills}
+    managed_set = set(managed_skills or []) | keep_names
+    for name, folder in cur_skills:
+        skill_dst_dir = os.path.join(target_dir, name)
+        dst = os.path.join(skill_dst_dir, "SKILL.md")
         if remove:
-            if os.path.exists(dst):
-                out.append((os.path.join(target_dir, name), None, f"remove skill {name}"))
+            if os.path.exists(dst) or os.path.isdir(skill_dst_dir):
+                out.append((skill_dst_dir, None, f"remove skill {name}"))
             continue
         text = render(read(os.path.join(folder, "SKILL.md")), values)
         grown_md = os.path.join(brain, "skills", name, "SKILL.md")
@@ -654,11 +701,34 @@ def _skill_changes(brain, target_dir, remove):
                     if rel_sub in seen_rel:
                         continue
                     seen_rel.add(rel_sub)
-                    d2 = os.path.join(target_dir, name, *rel_sub.split("/"))
+                    d2 = os.path.join(skill_dst_dir, *rel_sub.split("/"))
                     if not os.path.exists(d2) or sha256_file(d2) != sha256_file(src):
                         with open(src, "rb") as fh:
                             raw_bytes = fh.read()
                         out.append((d2, raw_bytes, f"skill file {name}/{rel_sub}"))
+        # Clean up deleted/stale asset files inside this Atlas-managed skill directory
+        if os.path.isdir(skill_dst_dir):
+            expected_files = {"SKILL.md"} | seen_rel
+            for dp, dns, fns in os.walk(skill_dst_dir):
+                dns[:] = sorted(d for d in dns if not d.startswith(".") and d != "__pycache__")
+                for fn in sorted(fns):
+                    if fn.startswith(".") or fn.endswith((".pyc", ".pyo")):
+                        continue
+                    full_d = os.path.join(dp, fn)
+                    rel_d = fwd(os.path.relpath(full_d, skill_dst_dir))
+                    if rel_d not in expected_files:
+                        out.append((full_d, None, f"remove stale skill file {name}/{rel_d}"))
+    # Clean up orphaned Atlas-managed skills (removed from core or brain/skills); never touch foreign user skills
+    if os.path.isdir(target_dir):
+        for entry in sorted(os.listdir(target_dir)):
+            full_e = os.path.join(target_dir, entry)
+            if not os.path.isdir(full_e):
+                continue
+            if remove:
+                if entry in managed_set and entry not in keep_names:
+                    out.append((full_e, None, f"remove skill {entry}"))
+            elif entry not in keep_names and (entry in managed_set or entry.startswith(RULE_PREFIX)):
+                out.append((full_e, None, f"remove orphaned skill {entry}"))
     return out
 
 
@@ -1107,14 +1177,287 @@ def cmd_probe(args):
             detail = "" if valid else " -> " + ("; ".join(fail_why) or (out or err)[:300])
             say(f"{'OK  ' if valid else 'FAIL'} {agent}:{scope} {ev}: exit {res.returncode}, {ms} ms, "
                 f"{len(out)} bytes{detail}")
+    if getattr(args, "diagnose", False):
+        _probe_diagnose(root, brain, user_home)
     sys.exit(0 if ok else 1)
+
+
+def _probe_diagnose(root, brain, user_home):
+    """Extended read-only diagnostics: hook fast-path latency, git sync state, `.base/` integrity, `hook_errors.log`."""
+    say("\n=== PROBE DIAGNOSE ===")
+    # 1. Hook latency: invocationNum=0 (cold/probe) vs invocationNum=1 (fast-path)
+    hook_py = os.path.join(brain, HOOK_REL)
+    if os.path.isfile(hook_py):
+        lat = {}
+        for inv_n, env_extra in ((0, {"ATLAS_PROBE": "1"}), (1, {})):
+            payload = json.dumps({"conversationId": "probe-diag", "invocationNum": inv_n, "lastUserInput": "hi", "workspacePaths": [fwd(root)]})
+            env = dict(os.environ)
+            env.pop("ATLAS_PROBE", None)
+            env.update(env_extra)
+            samples_ms = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                subprocess.run([sys.executable, "-I", hook_py, "antigravity", "prompt"], input=payload,
+                               capture_output=True, text=True, timeout=15, cwd=root, env=env)
+                samples_ms.append((time.perf_counter() - t0) * 1000.0)
+            samples_ms.sort()
+            lat[inv_n] = samples_ms[len(samples_ms) // 2]
+        say(f"Hook latency (median of 3): invocationNum=0 {lat[0]:.1f} ms | invocationNum=1 (fast-path) {lat[1]:.1f} ms")
+    else:
+        say(f"Hook latency: hook missing at {fwd(hook_py)}")
+
+    # 2. Git sync status (plain text, read-only)
+    git_dir = os.path.join(brain, ".git")
+    if os.path.isdir(git_dir):
+        br = _git(brain, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "(detached)"
+        rem = _git(brain, "remote", "get-url", "origin").stdout.strip()
+        rem_disp = _redact_url(rem) if rem else "(no origin remote)"
+        dirty_n = len([ln for ln in _git(brain, "status", "--porcelain").stdout.splitlines() if ln.strip()])
+        ab = _git(brain, "rev-list", "--left-right", "--count", "HEAD...@{u}")
+        if ab.returncode == 0 and len(ab.stdout.split()) == 2:
+            ahead, behind = ab.stdout.split()
+            ab_s = f"ahead={ahead}, behind={behind}"
+        else:
+            ab_s = "no upstream tracking branch"
+        idx_lock = os.path.join(git_dir, "index.lock")
+        lock_s = f", index.lock present ({int(time.time() - os.path.getmtime(idx_lock))}s)" if os.path.exists(idx_lock) else ""
+        say(f"Git sync: branch={br}, remote={rem_disp}, {ab_s}, dirty={dirty_n}{lock_s}")
+    else:
+        say("Git sync: brain is not a Git repository")
+
+    # 3. `_atlas/.base/` integrity
+    atlas_dir = os.path.join(brain, "_atlas")
+    base_dir = os.path.join(atlas_dir, BASE)
+    if os.path.isdir(base_dir):
+        cur_f = _core_files(atlas_dir)
+        base_f = _core_files(base_dir)
+        missing_base = sorted(k for k in cur_f if k not in base_f and not k.startswith("upgrades/"))
+        drifted = sorted(k for k in cur_f if k in base_f and cur_f[k] != base_f[k])
+        has_rb = os.path.isfile(os.path.join(base_dir, ROUTER_BASE))
+        say(f".base/ integrity: {len(base_f)}/{len(cur_f)} base files, missing={len(missing_base)}, "
+            f"local_drift={len(drifted)}, router_base={'ok' if has_rb else 'missing'}")
+    else:
+        say(".base/ integrity: missing (`_atlas/.base/` not found)")
+
+    # 4. Recent hook_errors.log summary (7d)
+    try:
+        hk = hook_module(brain)
+        groups = hk._parse_hook_error_groups(max_age_days=7.0)
+    except Exception:
+        groups = []
+    if not groups:
+        say("hook_errors.log (7d): clean (0 errors)")
+    else:
+        code_n = sum(g["count"] for g in groups if not g["is_timeout"])
+        to_n = sum(g["count"] for g in groups if g["is_timeout"])
+        top = "; ".join(f"{g['where']}:{g['exc_type']}({g['count']}x)" for g in groups[:4])
+        say(f"hook_errors.log (7d): {code_n} code error(s), {to_n} timeout(s) -> {top}")
+
+
+def cmd_trace(args):
+    """0-token read-only hook debugger: routing, domain routers, capture signals, entity leads & FTS5 bm25 scores."""
+    root, brain = paths(args)
+    hk = hook_module(brain)
+    prompt = " ".join(args.prompt or []).strip()
+    cwd = os.path.abspath(os.path.expanduser(args.cwd)) if getattr(args, "cwd", None) else root
+    idx = hk.load_index()
+
+    routes = hk.route(prompt, cwd, idx)
+    route_items = [{"slug": p["slug"], "title": p["title"], "page": p["page"], "reason": why} for p, why in routes]
+    c_mode, c_why = workout_dsl.classify_coach_prompt(prompt)
+    mail_hit = bool(hk.MAIL_RX.search(prompt))
+    todo_hit = bool(hk.TODO_RX.search(prompt))
+    ext_hits = [{"name": n, "page": rel, "cli": cmd} for n, rel, cmd in hk._detect_user_extensions(prompt)]
+
+    do_not_store = bool(hk.SIGNAL_DO_NOT_STORE.search(prompt))
+    sig_kind = ""
+    if not do_not_store:
+        if hk.SIGNAL_EXPLICIT.search(prompt):
+            sig_kind = "explicit"
+        elif hk.SIGNAL_CORRECTION.search(prompt):
+            sig_kind = "correction"
+        elif not routes and hk.SIGNAL_FACT.search(prompt) and not hk.SIGNAL_META_SKIP.search(prompt):
+            sig_kind = "fact"
+
+    skip = {p["page"] for p, _ in routes}
+    plain = re.sub(r"[A-Za-z]:[\\/][^\s\"'`]*|~?/[\w.-]+/[^\s\"'`]*", " ", prompt)
+    leads_raw, _linked = graph_engine.compute_prompt_hints(
+        brain, plain, idx, hk.tag_vocab(), graph_engine.build_entity_vocab(idx, skip), skip,
+        max_hints=hk.MAX_HINTS, max_df_share=hk.MAX_DF_SHARE, db_path=hk.CACHE,
+    ) if len(plain.strip()) >= 3 else ([], [])
+    leads = [{"rel": rel, "summary": summ, "terms": list(terms)} for rel, summ, terms in leads_raw]
+
+    # Direct FTS5 bm25 query (strictly read-only, never mutates state.json)
+    fts_hits = []
+    tokens = [
+        t for t in re.findall(r"[A-Za-z0-9ÄÖÜäöüß_-]{2,}", plain)
+        if graph_engine.norm_text(t) not in graph_engine.PROMPT_STOPWORDS
+    ][:8]
+    if tokens:
+        try:
+            conn = graph_engine.open_graph_db(brain, db_path=hk.CACHE)
+            try:
+                q_parts = [f'"{t.replace(chr(34), "")}"' for t in tokens]
+                fts_q = " OR ".join(q_parts)
+                rows = conn.execute(
+                    "SELECT rel, bm25(pages_fts, 10.0, 6.0, 5.0, 4.0, 1.0) AS score "
+                    "FROM pages_fts WHERE pages_fts MATCH ? ORDER BY score LIMIT 8",
+                    (fts_q,),
+                ).fetchall()
+                for r in rows:
+                    rel_r = r["rel"]
+                    fts_hits.append({
+                        "rel": rel_r,
+                        "bm25": round(float(r["score"]), 4),
+                        "title": (idx.get(rel_r) or {}).get("title", ""),
+                    })
+            finally:
+                conn.close()
+        except Exception:
+            fts_hits = []
+
+    report = {
+        "prompt": prompt,
+        "cwd": fwd(cwd),
+        "project_routes": route_items,
+        "domain_routers": {
+            "coach": {"mode": c_mode, "reason": c_why} if c_mode else None,
+            "mail": mail_hit,
+            "todo_calendar": todo_hit,
+            "user_extensions": ext_hits,
+        },
+        "capture_signal": {"do_not_store": do_not_store, "kind": sig_kind},
+        "entity_leads": leads,
+        "fts5_scores": fts_hits,
+    }
+    if getattr(args, "json", False):
+        say(json.dumps(report, indent=2, ensure_ascii=False))
+        return
+    say(f"=== ATLAS TRACE (read-only) ===")
+    say(f"Prompt: {prompt!r} | cwd: {fwd(cwd)}")
+    if route_items:
+        say("Project routes: " + "; ".join(f"{r['slug']} ({r['reason']} -> {r['page']})" for r in route_items))
+    else:
+        say("Project routes: (none)")
+    doms = []
+    if c_mode:
+        doms.append(f"coach:{c_mode} ({c_why})")
+    if mail_hit:
+        doms.append("mail")
+    if todo_hit:
+        doms.append("todo/calendar")
+    for e in ext_hits:
+        doms.append(f"ext:{e['name']} ({e['page']})")
+    say("Domain routers: " + (", ".join(doms) if doms else "(none)"))
+    sig_s = "do-not-store" if do_not_store else (sig_kind or "(none)")
+    say(f"Capture signal: {sig_s}")
+    if leads:
+        say("Entity leads:")
+        for ld in leads:
+            say(f"  - {ld['rel']} [{', '.join(ld['terms'])}]" + (f" — {ld['summary']}" if ld["summary"] else ""))
+    else:
+        say("Entity leads: (none)")
+    if fts_hits:
+        say("FTS5 bm25 top matches:")
+        for fh in fts_hits:
+            say(f"  - {fh['rel']} (bm25={fh['bm25']:.4f})" + (f" — {fh['title']}" if fh["title"] else ""))
+    else:
+        say("FTS5 bm25 top matches: (none)")
+
+
+def cmd_pulse(args):
+    """Idempotent, fail-open, 0-token background/cron entry point (`warmup|coach-sync|cal-sync|mail-ingest|health-check`)."""
+    root, brain = paths(args)
+    hk = hook_module(brain)
+    quiet = bool(getattr(args, "quiet", False))
+    execute = bool(getattr(args, "execute", False))
+    all_jobs = ("warmup", "coach-sync", "cal-sync", "mail-ingest", "health-check")
+    if getattr(args, "all", False):
+        jobs = list(all_jobs)
+    elif getattr(args, "job", None):
+        jobs = [args.job]
+    else:
+        jobs = ["warmup"]
+
+    def _p(msg):
+        if not quiet:
+            say(msg)
+
+    for job in jobs:
+        try:
+            if job == "warmup":
+                pull_msg = hk.pull() if execute else "(dry-run)"
+                idx = hk.load_index()
+                _p(f"pulse warmup: index={len(idx)} page(s), pull={pull_msg or 'ok'}")
+            elif job == "coach-sync":
+                lock_p = os.path.join(brain, "_atlas", "cache", "warmup_coach_sync.lock")
+                try:
+                    conn_s = coach_connectors.connector_status_summary(brain)
+                    has_src = bool(
+                        conn_s.get("strava_connected")
+                        or conn_s.get("google_health_connected")
+                        or conn_s.get("garmin_connected")
+                        or conn_s.get("intervals_connected")
+                    )
+                    if not has_src:
+                        _p("pulse coach-sync: skipped (no coach connector configured)")
+                    else:
+                        cnt = _coach_sync(root, brain, hk, days=30, execute=execute, quiet=True)
+                        _p(f"pulse coach-sync ({'applied' if execute else 'dry-run'}): {cnt} activity/ies processed")
+                finally:
+                    try:
+                        if os.path.isfile(lock_p):
+                            os.remove(lock_p)
+                    except OSError:
+                        pass
+            elif job == "cal-sync":
+                cs_ui = cal_sync.get_sync_ui_summary(brain)
+                if not cs_ui.get("enabled"):
+                    _p("pulse cal-sync: skipped (external calendar sync not enabled)")
+                else:
+                    sres = cal_sync.run_sync(brain, execute=execute)
+                    if not sres.get("ok"):
+                        _p(f"pulse cal-sync: note ({sres.get('error')})")
+                    else:
+                        if execute:
+                            hk.load_index()
+                        _p(
+                            f"pulse cal-sync ({'applied' if execute else 'dry-run'}): "
+                            f"pull +{sres['pulled_new']}/~{sres['pulled_updated']}/-{sres['pulled_cancelled']} | "
+                            f"push +{sres['pushed_new']}/~{sres['pushed_updated']}/-{sres['pushed_deleted']} | "
+                            f"conflicts={sres['open_conflicts']}"
+                        )
+            elif job == "mail-ingest":
+                mail_env = os.path.join(brain, "_secrets", "mail.env")
+                mail_py = os.path.join(TOOLS_DIR, "atlas_mail.py")
+                if not (os.path.isfile(mail_env) and os.path.isfile(mail_py)):
+                    _p("pulse mail-ingest: skipped (mail.env not configured)")
+                else:
+                    cmd = [sys.executable, "-I", "-B", mail_py, "--root", root, "ingest"]
+                    if execute:
+                        cmd.append("--execute")
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
+                    first_ln = next((ln.strip() for ln in (res.stdout or res.stderr or "").splitlines() if ln.strip()), "done")
+                    _p(f"pulse mail-ingest (exit {res.returncode}): {first_ln[:140]}")
+            elif job == "health-check":
+                idx = hk.load_index()
+                errs = hk._parse_hook_error_groups(max_age_days=1.0)
+                code_errs = sum(g["count"] for g in errs if not g["is_timeout"])
+                dirty_n = len([ln for ln in _git(brain, "status", "--porcelain").stdout.splitlines() if ln.strip()]) if os.path.isdir(os.path.join(brain, ".git")) else 0
+                cs_ui = cal_sync.get_sync_ui_summary(brain)
+                confs = int(cs_ui.get("open_conflicts") or 0)
+                gh_renew = coach_connectors.google_health_token_status(brain).get("needs_renew", False)
+                _p(f"pulse health-check: pages={len(idx)}, hook_errors_24h={code_errs}, git_dirty={dirty_n}, "
+                   f"cal_conflicts={confs}, google_health_renew={gh_renew}")
+        except Exception as exc:
+            _p(f"pulse {job}: fail-open ({type(exc).__name__}: {exc})")
 
 
 # ================================================================= check
 
 LINK_RX = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 TICK_RX = re.compile(r"`((?:areas|projects|people|howto|journal|inbox|self|skills|calendar|coach|_atlas)/[^`\s]+\.md)`")
-HUB_SKIP = ("journal/", "inbox/", "_archive/", "_secrets/", "_atlas/")
+HUB_SKIP = ("journal/", "inbox/", "skills/", "_archive/", "_secrets/", "_atlas/")
 
 
 def _pages(brain):
@@ -1155,9 +1498,14 @@ def cmd_check(args):
             warns.append(f"MEMORY.md has {n} lines (loads into every Claude chat): move lessons to howto/, "
                          f"keep < {LIMITS['memory_lines']}")
     desc = 0
+    skill_desc_sizes = []
     for name, folder in _skills(brain):
-        m = re.search(r'description:\s*"(.*?)"', read(os.path.join(folder, "SKILL.md")), re.S)
-        desc += len(m.group(1)) if m else 0
+        fm_sk = graph_engine.parse_frontmatter(read(os.path.join(folder, "SKILL.md")))
+        raw_d = fm_sk.get("description")
+        d_str = " ".join(raw_d) if isinstance(raw_d, list) else str(raw_d or "")
+        d_len = len(d_str)
+        desc += d_len
+        skill_desc_sizes.append((name, d_len))
     if desc > LIMITS["skills_desc"]:
         warns.append(f"skill descriptions total {desc} chars (listed in every chat; aim < {LIMITS['skills_desc']})")
     for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
@@ -1258,9 +1606,9 @@ def cmd_check(args):
         infos.append("tags used by one page only (merge?): " + ", ".join(lonely[:15]))
     st0 = get_state(brain)
     if st0.get("wired") and st0.get("last_hook_run"):
-        age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(st0["last_hook_run"])).days
-        if age > 3:
-            warns.append(f"session hook last ran {age} days ago: are the hooks still firing? (/atlas-update heals)")
+        age_f = _age_days(st0["last_hook_run"])
+        if age_f is not None and age_f > 3:
+            warns.append(f"session hook last ran {int(age_f)} days ago: are the hooks still firing? (/atlas-update heals)")
     try:
         err_groups = hk._parse_hook_error_groups(max_age_days=7.0)
     except Exception:
@@ -1337,9 +1685,9 @@ def cmd_check(args):
             warns.append("no Git remote: the brain has no off-site backup (charter §6)")
         else:
             last = st.get("last_push")
-            age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(last)).days if last else None
-            if age is None or age > 7:
-                warns.append(f"last successful push: {'never' if age is None else f'{age} days ago'}")
+            age_p = _age_days(last) if last else None
+            if age_p is None or age_p > 7:
+                warns.append(f"last successful push: {'never' if age_p is None else f'{int(age_p)} days ago'}")
     else:
         errors.append("brain is not a Git repository")
     if CLOUD.search(root):
@@ -1368,6 +1716,33 @@ def cmd_check(args):
     for title, items in (("ERROR", errors), ("WARN", warns), ("INFO", infos)):
         for it in items:
             say(f"{title:5} {it}")
+    if getattr(args, "tokens", False):
+        router_txt = read(os.path.join(brain, "ROUTER.md")) if rs is not None else ""
+        r_core = _router_core(router_txt) or ""
+        r_core_b = len(r_core.encode("utf-8"))
+        r_pers_b = max(0, (rs or 0) - r_core_b)
+        mem_b = len(read(memf).encode("utf-8")) if os.path.isfile(memf) else 0
+        mem_ln = len(read(memf).splitlines()) if os.path.isfile(memf) else 0
+        # Read-only estimate of Turn-1 hook injection (temporarily enable PROBE so zero state changes occur)
+        t1_b = 0
+        old_probe = getattr(hk, "PROBE", False)
+        try:
+            hk.PROBE = True
+            t1_b = len(hk.session_text(root, "check-tokens", skip_pull=True).encode("utf-8"))
+        except Exception:
+            t1_b = 0
+        finally:
+            hk.PROBE = old_probe
+        always_b = (rs or 0) + desc + mem_b
+        say("=== TOKEN BUDGET BREAKDOWN (~4 bytes/token) ===")
+        say(f"  ROUTER.md: {rs or 0} B (~{(rs or 0) // 4} tok) | core={r_core_b} B, personal={r_pers_b} B")
+        say(f"  Skill descriptions ({len(skill_desc_sizes)}): {desc} chars (~{desc // 4} tok; limit {LIMITS['skills_desc']})")
+        top_sk = sorted(skill_desc_sizes, key=lambda kv: (-kv[1], kv[0]))[:5]
+        if top_sk:
+            say("    top skills: " + ", ".join(f"{nm}={ln}c" for nm, ln in top_sk))
+        say(f"  MEMORY.md: {mem_ln} lines, {mem_b} B (~{mem_b // 4} tok)")
+        say(f"  INDEX.md:  {ix or 0} B (~{(ix or 0) // 4} tok)")
+        say(f"  Always-loaded overhead: ~{always_b} B (~{always_b // 4} tok) | Est. Turn-1 hook injection: {t1_b} B (~{t1_b // 4} tok)")
     say(f"check: {len(errors)} error(s), {len(warns)} warning(s), {len(pages)} pages")
     if args.fix:
         _check_fix(args, root, brain, fixes, synonyms, gcheck["wikilink_files"])
@@ -1429,17 +1804,24 @@ def cmd_deadlines(args):
         _write_ics(args.ics, items)
 
 
+def _ics_escape(text):
+    """RFC-5545 TEXT escaping (`\\`, newline, `,`, `;`)."""
+    s = str(text or "").replace("\\", "\\\\").replace("\r\n", "\n").replace("\r", "\n")
+    return s.replace("\n", "\\n").replace(",", "\\,").replace(";", "\\;")
+
+
 def _write_ics(ics_path, items):
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//life-atlas//calendar//EN", "CALSCALE:GREGORIAN"]
     for when, _d, what, rel in items:
         day = when.replace("-", "")
         nxt = (dt.date.fromisoformat(when) + dt.timedelta(days=1)).strftime("%Y%m%d")
         uid = hashlib.sha1(f"{when}|{what}|{rel}".encode("utf-8")).hexdigest()
-        summary = (what or rel).replace(",", "\\,").replace(";", "\\;")
+        summary = _ics_escape(what or rel)
+        desc = _ics_escape(f"Atlas page: {rel}")
         lines += ["BEGIN:VEVENT", f"UID:{uid}@life-atlas",
                   f"DTSTAMP:{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%SZ}",
                   f"DTSTART;VALUE=DATE:{day}", f"DTEND;VALUE=DATE:{nxt}", f"SUMMARY:{summary}",
-                  f"DESCRIPTION:Atlas page: {rel}", "BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{summary}",
+                  f"DESCRIPTION:{desc}", "BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{summary}",
                   "TRIGGER:-P3D", "END:VALARM", "END:VEVENT"]
     lines.append("END:VCALENDAR")
     with open(ics_path, "w", encoding="utf-8", newline="\r\n") as fh:
@@ -1641,7 +2023,37 @@ def cmd_calendar(args):
                 ics_text = resp.read().decode("utf-8", errors="replace")
         else:
             ics_text = read(os.path.expanduser(src))
-        lines = _parse_ics_text(ics_text, today)
+        lines = []
+        try:
+            t_min = dt.datetime.combine(today, dt.time.min, tzinfo=dt.timezone.utc)
+            t_max = dt.datetime.combine(today + dt.timedelta(days=90), dt.time.max, tzinfo=dt.timezone.utc)
+            evs = caldav_provider.expand_ics_to_provider_events(
+                ics_text, "sync-ics", "", t_min, t_max, single_events=True
+            )
+            parsed_rows = []
+            for ev in evs:
+                if str(ev.get("status") or "").lower() == "cancelled":
+                    continue
+                pe = cal_sync.parse_gcal_event(ev, default_kind="event")
+                if not pe or not pe.get("start"):
+                    continue
+                try:
+                    sd = dt.date.fromisoformat(pe["start"])
+                    ed = dt.date.fromisoformat(pe.get("end") or pe["start"])
+                except ValueError:
+                    continue
+                delta = 0 if sd <= today <= ed else ((sd - today).days if sd > today else (ed - today).days)
+                if not (0 <= delta <= 90):
+                    continue
+                d_part = sd.isoformat() if sd == ed else f"{sd.isoformat()}..{ed.isoformat()}"
+                t_part = f"{pe['time']} " if pe.get("time") else ""
+                kind = "blocked" if sd != ed else "event"
+                parsed_rows.append((sd, f"- [ ] {d_part} {t_part}[{kind}] {pe['what']}"))
+            lines = [ln for _d, ln in sorted(parsed_rows)]
+        except Exception:
+            lines = []
+        if not lines:
+            lines = _parse_ics_text(ics_text, today)
         cal_readme = os.path.join(brain, "calendar", "README.md")
         cur = read(cal_readme) if os.path.isfile(cal_readme) else ""
         added = [ln for ln in lines if ln.lower() not in cur.lower()]
@@ -1649,11 +2061,15 @@ def cmd_calendar(args):
         for ln in added[:25]:
             say(f"  {ln}")
         if args.execute and added and os.path.isfile(cal_readme):
-            if "\n## Timeline" in cur:
-                cur = cur.replace("\n## Timeline", "\n## Timeline\n\n" + "\n".join(added), 1)
-            else:
-                cur = cur.rstrip() + "\n\n## Timeline\n\n" + "\n".join(added) + "\n"
-            write(cal_readme, cur)
+            with cal_engine.brain_write_lock(brain):
+                cur = read(cal_readme)
+                added = [ln for ln in lines if ln.lower() not in cur.lower()]
+                if added:
+                    if "\n## Timeline" in cur:
+                        cur = cur.replace("\n## Timeline", "\n## Timeline\n\n" + "\n".join(added), 1)
+                    else:
+                        cur = cur.rstrip() + "\n\n## Timeline\n\n" + "\n".join(added) + "\n"
+                    write(cal_readme, cur)
             say("Applied to brain/calendar/README.md.")
         return
     if getattr(args, "sync", False):
@@ -1743,15 +2159,22 @@ def _resolve_todo_target(hk, idx, query, file_rel=None, line_no=None):
     if not clean_q:
         sys.exit("todo: specify a task number (e.g. `1`), task text, or `--file <rel> --line <N>`.")
     want = cal_engine._norm_todo_compare(clean_q)
+    def _earliest_open(matches):
+        return min(matches, key=lambda t: (0 if t.get("date") else 1, t.get("date") or "9999-99-99", t.get("num", 0)))
+
     exact = [t for t in tasks if cal_engine._norm_todo_compare(t["what"]) == want]
-    if len(exact) == 1:
-        t = exact[0]
+    if exact:
+        t = _earliest_open(exact)
         return t["rel"], (t["line"] if t["line"] > 0 else 0), t["what"]
     subs = [t for t in tasks if want in cal_engine._norm_todo_compare(t["what"]) or cal_engine._norm_todo_compare(t["what"]) in want]
     if len(subs) == 1:
         t = subs[0]
         return t["rel"], (t["line"] if t["line"] > 0 else 0), t["what"]
     if len(subs) > 1:
+        distinct_titles = {cal_engine._norm_todo_compare(t["what"]) for t in subs}
+        if len(distinct_titles) == 1:
+            t = _earliest_open(subs)
+            return t["rel"], (t["line"] if t["line"] > 0 else 0), t["what"]
         preview = "; ".join(f"#{t['num']} {t['what']} [{t['rel']}]" for t in subs[:5])
         sys.exit(f"todo: ambiguous match '{clean_q}' ({len(subs)} hits: {preview}). Pass task `#num` or `--file`/`--line`.")
     return "calendar/README.md", line_no, clean_q
@@ -2065,6 +2488,8 @@ def cmd_cal(args):
         if not title or not date_s:
             sys.exit("cal create: require `--title <text>` and `--date <YYYY-MM-DD|tomorrow|+Nd>`.")
         target_iso = cal_engine.parse_target_date(date_s)
+        end_date_raw = (getattr(args, "end_date", None) or "").strip()
+        end_date_iso = cal_engine.parse_target_date(end_date_raw) if end_date_raw else ""
         raw_atts = getattr(args, "attendees", None) or ""
         att_list = [x.strip() for x in raw_atts.split(",") if x.strip()]
         rrule_arg = (getattr(args, "rrule", None) or "").strip()
@@ -2073,6 +2498,7 @@ def cmd_cal(args):
             title=title,
             date_iso=target_iso,
             time_spec=getattr(args, "time", None) or "",
+            end_date_iso=end_date_iso,
             account_id=getattr(args, "account", None) or "",
             calendar_id=getattr(args, "calendar_id", None) or "",
             layer_id=getattr(args, "layer", None) or "",
@@ -2082,7 +2508,7 @@ def cmd_cal(args):
             add_meet=bool(getattr(args, "meet", False)),
             recurrence=[rrule_arg] if rrule_arg else None,
             kind=getattr(args, "kind", None) or "event",
-            execute=bool(getattr(args, "yes", False) or getattr(args, "execute", False)),
+            execute=bool(getattr(args, "yes", False)),
         )
         if as_json:
             say(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2116,7 +2542,7 @@ def cmd_cal(args):
             sys.exit("cal rsvp: pass `<query_or_uid>` and `--status accepted|declined|tentative`.")
         res = cal_sync.rsvp_event_guarded(
             brain, q, st_val,
-            execute=bool(getattr(args, "yes", False) or getattr(args, "execute", False)),
+            execute=bool(getattr(args, "yes", False)),
         )
         if as_json:
             say(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2620,6 +3046,7 @@ def _compute_stream_metrics(
     title="",
     creatine_flag=None,
     tau_w_mult=1.0,
+    hr_max=None,
 ):
     """Compute full 1Hz physics & physiological stream metrics via coach_engine."""
     return coach_engine.compute_stream_metrics(
@@ -2633,6 +3060,7 @@ def _compute_stream_metrics(
         title=title,
         creatine_flag=creatine_flag,
         tau_w_mult=tau_w_mult,
+        hr_max=hr_max,
     )
 
 
@@ -2685,14 +3113,22 @@ def _rebuild_coach_markdown_files(brain, activities, ftp_watts=275, weight_kg=67
 
     pc_lines = [
         "---",
-        "summary: 3-Epoch Cycling Power Curve (42d/90d/365d, CP/W', Typology, Multi-Tier Durability) and Running CS/D' Splits",
+        "summary: 4-Epoch Cycling Power Curve (42d/90d/180d/365d, Capability Envelope, Provenance, CP/W', Typology, Multi-Tier Durability) and Running CS/D' Splits",
         "tags: [sport]",
         f"updated: {today.isoformat()}",
         "---",
-        "# 3-Epoch Power & Pace Curve",
+        "# 4-Epoch Power & Pace Curve",
         "",
-        f"Stand: {today.isoformat()}. Precomputed peak performance matrix across 3 time horizons (`42d` Current Form · `90d` Meso Block · `365d` Season/All-Time).",
+        f"Stand: {today.isoformat()}. Precomputed peak performance matrix across 4 horizons (`42d` Current Form · `90d` Meso · `180d` Half-Year · `365d` Season/All-Time).",
         "",
+    ]
+    cap_state = telemetry.get("capability_state")
+    fmt_cap_fn = getattr(coach_engine, "format_capability_envelope_md", None)
+    cap_md = fmt_cap_fn(cap_state).strip() if callable(fmt_cap_fn) and cap_state else ""
+    if cap_md:
+        pc_lines += [cap_md, ""]
+
+    pc_lines += [
         "## 1. Cycling Mean Maximal Power — Fresh (0 kJ+)",
         "",
     ]
@@ -2711,18 +3147,28 @@ def _rebuild_coach_markdown_files(brain, activities, ftp_watts=275, weight_kg=67
     if cp_m.get("valid") or (typ.get("typology") and typ["typology"] != "Unknown"):
         pc_lines.append("")
 
+    ep_prov = curves.get("epoch_provenance") or {}
+    fmt_badge_fn = getattr(coach_engine, "format_peak_badge", None)
     pc_lines += [
-        "| Duration | 42d (Current) | 90d (Meso) | 365d (Season) | All-Time | W/kg (42d) |",
-        "|---|---|---|---|---|---|",
+        "| Duration | 42d (Current) | 90d (Meso) | 180d (Half-Yr) | 365d (Season) | All-Time | W/kg (42d) | Peak Provenance |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for dur_lbl, _sec in COACH_DURATIONS:
         r = fresh_ep[dur_lbl]
         v42 = f"{r['42d']} W" if r.get("42d") else "—"
         v90 = f"{r['90d']} W" if r.get("90d") else "—"
+        v180 = f"{r['180d']} W" if r.get("180d") else "—"
         v365 = f"{r['365d']} W" if r.get("365d") else "—"
         vall = f"{r['all_time']} W" if r.get("all_time") else "—"
         wkg = f"{r['42d'] / eff_bw:.2f} W/kg" if r.get("42d") and eff_bw > 0 else "—"
-        pc_lines.append(f"| **{dur_lbl}** | {v42} | {v90} | {v365} | {vall} | {wkg} |")
+        prov_e = (
+            (ep_prov.get("90d") or {}).get(dur_lbl)
+            or (ep_prov.get("180d") or {}).get(dur_lbl)
+            or (ep_prov.get("365d") or {}).get(dur_lbl)
+            or (ep_prov.get("all_time") or {}).get(dur_lbl)
+        )
+        p_badge = fmt_badge_fn(prov_e) if callable(fmt_badge_fn) and prov_e else "—"
+        pc_lines.append(f"| **{dur_lbl}** | {v42} | {v90} | {v180} | {v365} | {vall} | {wkg} | {p_badge} |")
 
     pc_lines += [
         "",
@@ -2750,8 +3196,8 @@ def _rebuild_coach_markdown_files(brain, activities, ftp_watts=275, weight_kg=67
     for dur_lbl in ("5s", "1m", "5m", "20m"):
         r0 = fresh_ep[dur_lbl]
         rf = fatig_ep[dur_lbl]
-        f90_0 = r0.get("90d") or r0.get("42d") or r0.get("365d")
-        f90_1500 = rf.get("90d") or rf.get("42d") or rf.get("365d")
+        f90_0 = r0.get("90d") or r0.get("180d") or r0.get("42d") or r0.get("365d")
+        f90_1500 = rf.get("90d") or rf.get("180d") or rf.get("42d") or rf.get("365d")
         v0 = f"{f90_0} W" if f90_0 else "—"
         t15 = dur_ep["15kj_kg"][dur_lbl].get("90d")
         t25 = dur_ep["25kj_kg"][dur_lbl].get("90d")
@@ -2786,16 +3232,17 @@ def _rebuild_coach_markdown_files(brain, activities, ftp_watts=275, weight_kg=67
         pc_lines.append("")
 
     pc_lines += [
-        "| Distance | 42d (Current) | 90d (Meso) | 365d (Season) | All-Time |",
-        "|---|---|---|---|---|",
+        "| Distance | 42d (Current) | 90d (Meso) | 180d (Half-Yr) | 365d (Season) | All-Time |",
+        "|---|---|---|---|---|---|",
     ]
     for d_lbl, disp in (("1km", "1 km"), ("3km", "3 km"), ("5km", "5 km"), ("10km", "10 km")):
         rr = run_ep[d_lbl]
         p42 = rr["42d"][1] if rr.get("42d") else "—"
         p90 = rr["90d"][1] if rr.get("90d") else "—"
+        p180 = rr["180d"][1] if rr.get("180d") else "—"
         p365 = rr["365d"][1] if rr.get("365d") else "—"
         pall = rr["all_time"][1] if rr.get("all_time") else "—"
-        pc_lines.append(f"| **{disp}** | {p42} | {p90} | {p365} | {pall} |")
+        pc_lines.append(f"| **{disp}** | {p42} | {p90} | {p180} | {p365} | {pall} |")
 
     yearly_ep = curves.get("yearly") or {}
     if len(yearly_ep) >= 2:
@@ -2819,6 +3266,15 @@ def _rebuild_coach_markdown_files(brain, activities, ftp_watts=275, weight_kg=67
             )
 
     write(os.path.join(brain, "coach", "power-curve.md"), "\n".join(pc_lines) + "\n")
+
+    # Refresh optional managed Capability Envelope block inside brain/coach/dna.md without touching user prose
+    if cap_md and os.path.isfile(dna_path) and dna_text:
+        c_start, c_end = "<!-- atlas:capability:start -->", "<!-- atlas:capability:end -->"
+        if c_start in dna_text and c_end in dna_text:
+            cap_block = f"{c_start}\n{cap_md}\n{c_end}"
+            new_dna = replace_block(dna_text, c_start, c_end, cap_block)
+            if new_dna != dna_text:
+                write(dna_path, new_dna)
 
     # 2. Rebuild brain/coach/activities.md (Tier 1: 0-21d, Tier 2: 22-84d, Tier 3: 85-365d)
     tier1, tier2, tier3_buckets = [], [], {}
@@ -3066,6 +3522,7 @@ def _coach_sync(
     health_days=None,
     stream_days=180,
     max_stream_fetches=65,
+    backfill_peaks=False,
     execute=True,
     quiet=False,
 ):
@@ -3298,6 +3755,7 @@ def _coach_sync(
                 title=str(entry.get("name") or ""),
                 creatine_flag=prof_info.get("creatine_flag"),
                 tau_w_mult=float(prof_info.get("tau_w_mult") or 1.0),
+                hr_max=prof_info.get("hr_max"),
             )
             entry.update(m_calc)
             entry["spike_filter_v"] = target_sf_v
@@ -3343,9 +3801,79 @@ def _coach_sync(
                 title=str(a_old.get("name") or ""),
                 creatine_flag=prof_info.get("creatine_flag"),
                 tau_w_mult=float(prof_info.get("tau_w_mult") or 1.0),
+                hr_max=prof_info.get("hr_max"),
             )
             a_old.update(m_old)
             a_old["spike_filter_v"] = target_sf_v
+
+    # Optional priority peak backfill (`--backfill-peaks`): hydrate top-20 highest-intensity historical rides (180d..1095d) lacking 1Hz streams
+    backfill_hydrated = 0
+    backfill_planned = 0
+    if backfill_peaks:
+        bf_cands = []
+        for aid_bf, a_bf in by_id.items():
+            if not isinstance(a_bf, dict) or not str(aid_bf).isdigit():
+                continue
+            sp_bf = str(a_bf.get("sport") or "").lower()
+            if sp_bf not in ("cycling", "running") or int(a_bf.get("duration_min") or 0) < 10:
+                continue
+            if sp_bf == "cycling" and not coach_engine.is_valid_cycling_power_activity(a_bf):
+                continue
+            try:
+                bf_age = (today - dt.date.fromisoformat(str(a_bf.get("date") or "")[:10])).days
+            except ValueError:
+                continue
+            if not (180 < bf_age <= 1095):
+                continue
+            s_bf_file = os.path.join(stream_cache_dir, f"{aid_bf}.json")
+            if os.path.isfile(s_bf_file):
+                continue
+            score_bf = (
+                float(a_bf.get("np_w") or 0.0),
+                float(a_bf.get("avg_w") or 0.0),
+                float(a_bf.get("work_kj") or 0.0),
+                float(a_bf.get("avg_hr") or 0.0),
+            )
+            bf_cands.append((score_bf, aid_bf, a_bf))
+        bf_cands.sort(key=lambda x: x[0], reverse=True)
+        bf_top = bf_cands[:20]
+        backfill_planned = len(bf_top)
+        if execute and bf_top and not mock_file:
+            env_bf = _load_strava_env(brain)
+            if env_bf.get("STRAVA_ACCESS_TOKEN") or env_bf.get("STRAVA_REFRESH_TOKEN"):
+                import urllib.request
+                token_bf = _strava_refresh_if_needed(brain, env_bf)
+                for _sc, aid_bf, a_bf in bf_top:
+                    if stream_fetches >= int(max_stream_fetches or 65):
+                        break
+                    try:
+                        s_url = (
+                            f"https://www.strava.com/api/v3/activities/{aid_bf}/streams"
+                            "?keys=watts,heartrate,cadence,velocity_smooth,altitude,temp,time&key_by_type=true"
+                        )
+                        req = urllib.request.Request(s_url, headers={"Authorization": f"Bearer {token_bf}"})
+                        with urllib.request.urlopen(req, timeout=20) as resp:
+                            s_raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        stream_fetches += 1
+                        if isinstance(s_raw, dict):
+                            streams_bf = {k: (v.get("data", []) if isinstance(v, dict) else v) for k, v in s_raw.items()}
+                            dump_json(os.path.join(stream_cache_dir, f"{aid_bf}.json"), streams_bf)
+                            synced_streams_mem[aid_bf] = streams_bf
+                            m_bf = _compute_stream_metrics(
+                                streams_bf, ftp_watts=ftp_w, weight_kg=weight_kg,
+                                sport=str(a_bf.get("sport") or "cycling"),
+                                cp_watts=init_cp, w_prime_j=init_wp_j,
+                                device_watts=a_bf.get("device_watts"),
+                                title=str(a_bf.get("name") or ""),
+                                creatine_flag=prof_info.get("creatine_flag"),
+                                tau_w_mult=float(prof_info.get("tau_w_mult") or 1.0),
+                                hr_max=prof_info.get("hr_max"),
+                            )
+                            a_bf.update(m_bf)
+                            a_bf["spike_filter_v"] = target_sf_v
+                            backfill_hydrated += 1
+                    except Exception:
+                        continue
 
     all_acts = sorted(by_id.values(), key=lambda x: (x.get("date", ""), str(x.get("id", ""))), reverse=True)
 
@@ -3387,6 +3915,7 @@ def _coach_sync(
                     title=str(a.get("name") or ""),
                     creatine_flag=prof_info.get("creatine_flag"),
                     tau_w_mult=eff_tau_sync,
+                    hr_max=prof_info.get("hr_max"),
                 ))
 
     # Score Plan-vs-Actual Interval Execution & Z2 Discipline against scheduled calendar workouts
@@ -3503,8 +4032,12 @@ def _coach_sync(
         provs = ",".join(w_sync.get("providers") or [])
         w_bit = f", {wellness_imported} wellness day(s) imported ({provs})" if wellness_imported else ""
         i_bit = f", {w_sync.get('intraday_written', 0)}d intraday cached" if w_sync.get("intraday_written") else ""
+        bf_bit = (
+            f", {backfill_hydrated}/{backfill_planned} historical peak stream(s) backfilled"
+            if backfill_peaks else ""
+        )
         say(f"coach sync ({'applied' if execute else 'dry-run'}): {synced_count} activity/ies processed, "
-            f"{matched} calendar workout(s) marked [x], {pend_cnt} ride check-in(s) pending{w_bit}{i_bit}.")
+            f"{matched} calendar workout(s) marked [x], {pend_cnt} ride check-in(s) pending{w_bit}{i_bit}{bf_bit}.")
         if "google_health_refresh_expired" in wellness_auth_warns:
             say("  [!] Google Health refresh token expired (7d Testing Mode). Run `atlas.py coach auth-google-health --renew` (1 click) to resume.")
     return synced_count
@@ -3529,8 +4062,9 @@ def _coach_note(
     log_workout=False,
     sport=None,
     duration_min=None,
+    sick=False,
 ):
-    """Save subjective ride feedback (RPE, feel) and/or daily readiness check-in (RHR, HRV, sleep, soreness, leg_pain, weight)."""
+    """Save subjective ride feedback (RPE, feel) and/or daily readiness check-in (RHR, HRV, sleep, soreness, leg_pain, weight, sick)."""
     _coach_init(root, brain, hk, execute=True, quiet=True)
     eff_date = (date_str or dt.date.today().isoformat())[:10]
     ftp_w, weight_kg = _extract_profile_numbers(brain, hk)
@@ -3544,7 +4078,7 @@ def _coach_note(
     clean_sq = (sleep_quality or "").strip() or None
     if rpe is not None and clean_text:
         note_str = f"RPE {rpe}/10 — {clean_text}"
-    elif rpe is not None and not clean_text and all(v is None for v in (rhr, sleep_h, clean_sq, soreness, hrv_rmssd, weight_kg_in, leg_pain, fatigue_7d)):
+    elif rpe is not None and not clean_text and all(v is None for v in (rhr, sleep_h, clean_sq, soreness, hrv_rmssd, weight_kg_in, leg_pain, fatigue_7d)) and not sick:
         note_str = f"RPE {rpe}/10"
     else:
         note_str = clean_text
@@ -3554,12 +4088,12 @@ def _coach_note(
     if not isinstance(acts, list):
         acts = []
 
-    has_readiness_args = any(v is not None for v in (rhr, sleep_h, clean_sq, soreness, hrv_rmssd, weight_kg_in, leg_pain, fatigue_7d))
+    has_readiness_args = bool(sick) or any(v is not None for v in (rhr, sleep_h, clean_sq, soreness, hrv_rmssd, weight_kg_in, leg_pain, fatigue_7d))
     explicit_manual = bool(log_workout or sport or duration_min)
-    # Update activity log when workout feedback (`text` or `rpe` without pure morning check-in) is provided
+    # Update activity log when workout feedback (`text` or `rpe` without pure morning check-in / sick log) is provided
     updated_act = False
     matched_sport = (sport or "").strip().lower()
-    if note_str or (rpe is not None and not has_readiness_args) or explicit_manual:
+    if (not sick or explicit_manual or activity_id) and (note_str or (rpe is not None and not has_readiness_args) or explicit_manual):
         targets = []
         if activity_id:
             targets = [a for a in acts if isinstance(a, dict) and str(a.get("id", "")) == str(activity_id)]
@@ -3657,7 +4191,14 @@ def _coach_note(
                 cur_row["soreness"] = int(leg_pain)
         if fatigue_7d is not None:
             cur_row["fatigue_7d"] = int(fatigue_7d)
-        if clean_text:
+        if sick:
+            cur_row["sick"] = True
+            if clean_text:
+                cur_row["notes"] = clean_text if "[sick]" in clean_text.lower() else f"[sick] {clean_text}"
+            else:
+                prev_n = str(cur_row.get("notes") or "").strip()
+                cur_row["notes"] = prev_n if "[sick]" in prev_n.lower() else (f"[sick] {prev_n}".strip())
+        elif clean_text:
             cur_row["notes"] = clean_text
         by_date_r[eff_date] = cur_row
         merged_rows = sorted(by_date_r.values(), key=lambda x: x["date"], reverse=True)
@@ -3692,8 +4233,9 @@ def _coach_note(
 
     _rebuild_coach_markdown_files(brain, acts, ftp_watts=ftp_w, weight_kg=weight_kg)
     hk.load_index()
-    summary_label = note_str or ", ".join(
+    summary_label = (f"[sick] {note_str}".strip() if (sick and "[sick]" not in note_str.lower()) else note_str) or ", ".join(
         s for s in (
+            "[sick]" if sick else "",
             f"RHR {rhr} bpm" if rhr is not None else "",
             f"Sleep {sleep_h}h" if sleep_h is not None else "",
             f"Sleep quality {clean_sq}" if clean_sq is not None else "",
@@ -3852,7 +4394,8 @@ def _coach_context(
     conn_pre = coach_connectors.connector_status_summary(brain)
     if (c_state["strava_connected"] or conn_pre.get("google_health_connected")) and sync_explicit and not no_sync:
         last_sync = st.get("last_strava_sync") or st.get("last_health_sync")
-        age_min = ((dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(last_sync)).total_seconds() / 60.0) if last_sync else 9999
+        age_d = _age_days(last_sync) if last_sync else None
+        age_min = (age_d * 1440.0) if age_d is not None else 9999.0
         if age_min >= 30:
             try:
                 _coach_sync(root, brain, hk, days=30, execute=True, quiet=True)
@@ -4703,15 +5246,25 @@ def _coach_set_profile(
     age=None,
     sex=None,
     tau_w_mult=None,
+    working_cp=None,
+    working_w_prime=None,
+    working_cp_source=None,
+    working_cp_ttl=None,
+    working_cp_note=None,
+    indoor_cp_offset=None,
+    cda_drops=None,
+    bike_weight=None,
+    auto_accept_field_tests=None,
     execute=False,
 ):
-    """Atomic token-saving helper to update biometric/calibration fields in `brain/coach/profile.md`."""
+    """Atomic token-saving helper to update biometric/calibration/working-anchor fields in `brain/coach/profile.md`."""
     _coach_init(root, brain, hk, execute=execute, quiet=True)
     prof_p = os.path.join(brain, "coach", "profile.md")
     if not os.path.isfile(prof_p):
         sys.exit("brain/coach/profile.md not found — run `atlas.py coach context --init --execute` first")
     txt = read(prof_p)
-    today_iso = dt.date.today().isoformat()
+    today_d = dt.date.today()
+    today_iso = today_d.isoformat()
     changes = []
 
     def _upsert_fm(content, key, val_str):
@@ -4742,6 +5295,7 @@ def _coach_set_profile(
         changes.append(f"creatine={c_bool}")
     if rhr is not None or hr_max is not None:
         m_hr_row = re.search(r"(?im)^(\|\s*\*\*Max HR / Rest HR\*\*\s*\|\s*)([^|\n]+?)(\s*\|\s*)([^|\n]*?)(\s*\|)$", txt)
+        m_hr_skel = re.search(r"(?im)^(\|\s*\*\*Max HR, LTHR & Resting HR\*\*\s*\|\s*)([^|\n]+?)(\s*\|\s*)([^|\n]*?)(\s*\|)$", txt)
         if m_hr_row:
             cur_val = m_hr_row.group(2).strip()
             parts = [p.strip() for p in cur_val.split("/", 1)]
@@ -4751,6 +5305,14 @@ def _coach_set_profile(
             new_rest = f"{int(rhr)} bpm" if rhr is not None else cur_rest
             new_row = f"{m_hr_row.group(1)}{new_max} / {new_rest}{m_hr_row.group(3)}Aktualisiert (Stand: {today_iso}){m_hr_row.group(5)}"
             txt = txt[:m_hr_row.start()] + new_row + txt[m_hr_row.end():]
+        elif m_hr_skel:
+            cur_val = m_hr_skel.group(2).strip()
+            if hr_max is not None:
+                cur_val = re.sub(r"(?i)HRmax:\s*[^`·|]+?bpm", f"HRmax: {int(hr_max)} bpm", cur_val, count=1)
+            if rhr is not None:
+                cur_val = re.sub(r"(?i)RHR:\s*[^`·|]+?bpm", f"RHR: {int(rhr)} bpm", cur_val, count=1)
+            new_row = f"{m_hr_skel.group(1)}{cur_val}{m_hr_skel.group(3)}Updated (Stand: {today_iso}){m_hr_skel.group(5)}"
+            txt = txt[:m_hr_skel.start()] + new_row + txt[m_hr_skel.end():]
         else:
             if hr_max is not None:
                 txt = _upsert_fm(txt, "hr_max", str(int(hr_max)))
@@ -4784,9 +5346,73 @@ def _coach_set_profile(
         if re.search(r"(?im)^\|[^\n]*(?:tau_w|w'-erholung|w' recovery|reconstitution)[^\n]*\|$", txt):
             txt = re.sub(r"(?im)^\|[^\n]*(?:tau_w|w'-erholung|w' recovery|reconstitution)[^\n]*\|$", tw_row, txt, count=1)
         changes.append(f"tau_w_mult={tw_f:.2f} (date={today_iso})")
+    if working_cp is not None:
+        wcp_i = int(round(float(working_cp)))
+        if not (50 <= wcp_i <= 700):
+            sys.exit("coach set-profile: `--working-cp` must be between 50 and 700 W")
+        txt = _upsert_fm(txt, "working_cp_w", str(wcp_i))
+        txt = _upsert_fm(txt, "working_cp_date", today_iso)
+        changes.append(f"working_cp_w={wcp_i}W (date={today_iso})")
+    if working_w_prime is not None:
+        wwp_f = round(float(working_w_prime), 1)
+        if not (2.0 <= wwp_f <= 60.0):
+            sys.exit("coach set-profile: `--working-w-prime` must be between 2.0 and 60.0 kJ")
+        txt = _upsert_fm(txt, "working_w_prime_kj", f"{wwp_f:.1f}")
+        changes.append(f"working_w_prime_kj={wwp_f:.1f}kJ")
+    if working_cp_source is not None:
+        wsrc = re.sub(r"[^A-Za-z0-9_.\-]", "", str(working_cp_source).strip())
+        if wsrc:
+            txt = _upsert_fm(txt, "working_cp_source", wsrc)
+            changes.append(f"working_cp_source={wsrc}")
+    if working_cp_ttl is not None:
+        ttl_d = max(1, int(working_cp_ttl))
+        exp_iso = (today_d + dt.timedelta(days=ttl_d)).isoformat()
+        txt = _upsert_fm(txt, "working_cp_expires", exp_iso)
+        changes.append(f"working_cp_expires={exp_iso} ({ttl_d}d)")
+    if working_cp_note is not None:
+        wnote = str(working_cp_note).strip()
+        txt = _upsert_fm(txt, "working_cp_note", _yaml_quote_scalar(wnote))
+        changes.append(f"working_cp_note={wnote[:40]}")
+    if working_cp is not None or working_w_prime is not None:
+        cur_p = coach_engine.parse_athlete_profile(txt)
+        wcp_disp = f"{cur_p['working_cp_w']} W" if cur_p.get("working_cp_w") else "— W"
+        wwp_disp = f"{cur_p['working_w_prime_kj']:.1f} kJ" if cur_p.get("working_w_prime_kj") is not None else "— kJ"
+        wsrc_disp = cur_p.get("working_cp_source") or "manual"
+        wexp_disp = f", exp {cur_p['working_cp_expires']}" if cur_p.get("working_cp_expires") else ""
+        w_row = f"| **Working CP Anchor** | CP: {wcp_disp} · W': {wwp_disp} | {wsrc_disp} (Stand: {today_iso}{wexp_disp}) |"
+        if re.search(r"(?im)^\|[^\n]*Working CP[^\n]*\|$", txt):
+            txt = re.sub(r"(?im)^\|[^\n]*Working CP[^\n]*\|$", w_row, txt, count=1)
+        elif re.search(r"(?im)^(\|\s*\*\*CP\s*&\s*W'[^\n]*\|)$", txt):
+            txt = re.sub(r"(?im)^(\|\s*\*\*CP\s*&\s*W'[^\n]*\|)$", r"\1\n" + w_row, txt, count=1)
+    if indoor_cp_offset is not None:
+        ioff_i = int(indoor_cp_offset)
+        if not (-80 <= ioff_i <= 40):
+            sys.exit("coach set-profile: `--indoor-cp-offset` must be between -80 and +40 W")
+        txt = _upsert_fm(txt, "indoor_cp_offset_w", str(ioff_i))
+        changes.append(f"indoor_cp_offset_w={ioff_i:+d}W")
+    if cda_drops is not None:
+        cda_f = float(cda_drops)
+        if not (0.15 <= cda_f <= 0.60):
+            sys.exit("coach set-profile: `--cda-drops` must be between 0.15 and 0.60 m²")
+        txt = _upsert_fm(txt, "cda_drops", f"{cda_f:.3f}")
+        changes.append(f"cda_drops={cda_f:.3f}")
+    if bike_weight is not None:
+        bw_f = float(bike_weight)
+        if not (4.0 <= bw_f <= 25.0):
+            sys.exit("coach set-profile: `--bike-weight` must be between 4.0 and 25.0 kg")
+        txt = _upsert_fm(txt, "bike_weight_kg", f"{bw_f:.2f}")
+        changes.append(f"bike_weight_kg={bw_f:.2f}kg")
+    if auto_accept_field_tests is not None:
+        aa_bool = str(auto_accept_field_tests).strip().lower() in ("true", "yes", "ja", "1", "on")
+        txt = _upsert_fm(txt, "auto_accept_field_tests", "true" if aa_bool else "false")
+        changes.append(f"auto_accept_field_tests={aa_bool}")
 
     if not changes:
-        sys.exit("coach set-profile requires at least one flag: --rhr, --hr-max, --weight, --kfa, --creatine, --age, --sex, --tau-w-mult")
+        sys.exit(
+            "coach set-profile requires at least one flag: --rhr, --hr-max, --weight, --kfa, --creatine, --age, --sex, "
+            "--tau-w-mult, --working-cp, --working-w-prime, --working-cp-source, --working-cp-ttl, --working-cp-note, "
+            "--indoor-cp-offset, --cda-drops, --bike-weight, --auto-accept-field-tests"
+        )
 
     txt = re.sub(r"(?m)^Stand:\s*\d{4}-\d{2}-\d{2}\.", f"Stand: {today_iso}.", txt, count=1)
     if execute:
@@ -4936,6 +5562,7 @@ def _coach_inspect(brain, hk, target, fetch_stream=True):
                         title=str(ma.get("name") or ""),
                         creatine_flag=prof_info.get("creatine_flag"),
                         tau_w_mult=float(prof_info.get("tau_w_mult") or 1.0),
+                        hr_max=prof_info.get("hr_max"),
                     )
                     ma.update(m_calc)
                     ma["spike_filter_v"] = int(getattr(pillars_engine, "SPIKE_FILTER_VERSION", 2))
@@ -5083,15 +5710,16 @@ def cmd_coach(args):
             wellness_mock=getattr(args, "wellness_mock", None),
             google_health_mock=getattr(args, "google_health_mock", None),
             health_days=getattr(args, "health_days", None),
+            backfill_peaks=bool(getattr(args, "backfill_peaks", False)),
             execute=args.execute, quiet=False,
         )
     elif action == "note":
-        has_rdy = any(getattr(args, k, None) is not None for k in (
+        has_rdy = bool(getattr(args, "sick", False)) or any(getattr(args, k, None) is not None for k in (
             "rhr", "sleep", "sleep_quality", "soreness", "rpe", "hrv", "weight", "leg_pain", "fatigue_7d"
         ))
         has_manual = bool(getattr(args, "log_workout", False) or getattr(args, "sport", None) or getattr(args, "duration", None))
         if not args.text and not has_rdy and not has_manual:
-            sys.exit("coach note requires --text \"...\" and/or readiness flags (--rhr, --hrv, --sleep, --soreness, --leg-pain, --rpe)")
+            sys.exit("coach note requires --text \"...\" and/or readiness flags (--rhr, --hrv, --sleep, --soreness, --leg-pain, --rpe, --sick)")
         if args.text and not args.date and not has_rdy and not getattr(args, "activity_id", None):
             sys.exit("coach note requires --date YYYY-MM-DD when logging workout text without readiness flags")
         _coach_note(
@@ -5113,6 +5741,7 @@ def cmd_coach(args):
             log_workout=bool(getattr(args, "log_workout", False)),
             sport=getattr(args, "sport", None),
             duration_min=getattr(args, "duration", None),
+            sick=bool(getattr(args, "sick", False)),
         )
     elif action == "zwo":
         _coach_zwo(root, brain, hk, date_str=args.date, days=args.days if args.days is not None else 14)
@@ -5185,6 +5814,15 @@ def cmd_coach(args):
             age=getattr(args, "age", None),
             sex=getattr(args, "sex", None),
             tau_w_mult=getattr(args, "tau_w_mult", None),
+            working_cp=getattr(args, "working_cp", None),
+            working_w_prime=getattr(args, "working_w_prime", None),
+            working_cp_source=getattr(args, "working_cp_source", None),
+            working_cp_ttl=getattr(args, "working_cp_ttl", None),
+            working_cp_note=getattr(args, "working_cp_note", None),
+            indoor_cp_offset=getattr(args, "indoor_cp_offset", None),
+            cda_drops=getattr(args, "cda_drops", None),
+            bike_weight=getattr(args, "bike_weight", None),
+            auto_accept_field_tests=getattr(args, "auto_accept_field_tests", None),
             execute=args.execute,
         )
     elif action == "add-rule":
@@ -5844,8 +6482,7 @@ def _apply_upgrade(brain, src, values, data, dry):
 
 
 HARD_CORE_PREFIXES = (
-    "tools/", "hooks/", "skills/", "agents/", "upgrades/",
-    "VERSION", "charter.md", "adapters.md",
+    "tools/", "hooks/", "skills/", "agents/", "upgrades/", "VERSION",
 )
 
 
@@ -5957,12 +6594,20 @@ def cmd_core_diff(args, apply=False):
         ups = _upgrades(src, plan["v_old"], plan["v_new"])
         values = _router_values(brain, root)
         say(f"update: installed {plan['v_old']} -> source {plan['v_new']}")
-        labels = {"update": "update (upstream changed, yours untouched)", "add": "new from upstream",
+        is_hard = bool(getattr(args, "hard", False))
+        local_core = _core_files(os.path.join(brain, "_atlas"))
+        base_core = _core_files(os.path.join(brain, "_atlas", BASE))
+        labels = {"update": "update (forced --hard)" if is_hard else "update (upstream changed, yours untouched)",
+                  "add": "new from upstream",
                   "remove": "dropped upstream", "keep-local": "kept: changed only in this Atlas",
                   "conflict": "CONFLICT: changed here and upstream -> three-way merge"}
         for what in ("update", "add", "remove", "keep-local", "conflict"):
             for rel in groups.get(what, []):
-                say(f"  {labels[what]}: _atlas/{rel}")
+                lbl = labels[what]
+                if what == "update" and not is_hard and rel.startswith(HARD_CORE_PREFIXES):
+                    if base_core.get(rel) and local_core.get(rel) and local_core.get(rel) != base_core.get(rel):
+                        lbl = "update (managed core overwrite)"
+                say(f"  {lbl}: _atlas/{rel}")
         if router not in ("same", "missing"):
             say(f"  router core block: {labels.get(router, router)} (your personal part always stays)")
         notes = []
@@ -6054,7 +6699,7 @@ def _core_apply(args, root, brain, src, plan, ups, values):
             result["updated"].append("ROUTER.md core block")
         if new_block:
             text = read(rp)
-            write(rp, text.replace(local_block, new_block))
+            write(rp, text.replace(local_block, new_block, 1))
     notes = []
     for v, data in ups:
         acts, n = _apply_upgrade(brain, src, values, data, dry=False)
@@ -6062,7 +6707,8 @@ def _core_apply(args, root, brain, src, plan, ups, values):
         notes += [f"{v}: {x}" for x in n]
     try:
         hk_new = hook_module(brain)
-        _coach_init(root, brain, hk_new, execute=True, quiet=True, preserve_existing_profile=True)
+        if "coach" in plan.get("modules", []) or os.path.isdir(os.path.join(brain, "coach")):
+            _coach_init(root, brain, hk_new, execute=True, quiet=True, preserve_existing_profile=True)
         act_json_p = os.path.join(brain, "coach", "activities.json")
         if os.path.isfile(act_json_p):
             raw_acts = load_json(act_json_p, [])
@@ -6404,7 +7050,13 @@ def cmd_adopt(args):
         else:
             always, note = True, "text outside the Atlas block -> router line + howto page"
         prefix = "learned-gemini-" if it["global"] else "learned-"
-        plan.append((it, os.path.join(brain, "howto", f"{prefix}{name}.md"), always, note))
+        planned_dsts = {os.path.normcase(p_dst) for _i, p_dst, _a, _n in plan}
+        cand_dst = os.path.join(brain, "howto", f"{prefix}{name}.md")
+        suffix_n = 2
+        while os.path.exists(cand_dst) or os.path.normcase(cand_dst) in planned_dsts:
+            cand_dst = os.path.join(brain, "howto", f"{prefix}{name}-{suffix_n}.md")
+            suffix_n += 1
+        plan.append((it, cand_dst, always, note))
     say(f"adopt: {len(plan)} item(s)")
     for it, dst, _always, note in plan:
         say(f"  {it['kind']}: {fwd(it['path'])} -> {fwd(os.path.relpath(dst, root))} ({note})")
@@ -6434,7 +7086,9 @@ def cmd_adopt(args):
                 body = text.strip()
                 os.remove(it["path"])
         first = re.sub(r"^[#>*\-\s]+", "", next((l for l in body.splitlines() if l.strip()), "learned rule"))[:110]
-        page = (f"---\nsummary: {first}\ntags: [learned]\nsource: {fwd(it['path'])} (adopted {dt.date.today()})\n---\n"
+        src_note = f"{fwd(it['path'])} (adopted {dt.date.today()})"
+        page = (f"---\nsummary: {_yaml_quote_scalar(first)}\ntags: [learned]\n"
+                f"source: {_yaml_quote_scalar(src_note)}\n---\n"
                 f"# {first}\n\n{body}\n")
         write(dst, page)
         if always:
@@ -6490,9 +7144,9 @@ def cmd_state(args):
 
 BUILTIN_COMMANDS = {
     "init", "wire", "unwire", "routes", "projects", "index", "find", "where", "graph", "context",
-    "link", "conflicts", "mark", "adopt", "code-sync", "probe", "check", "deadlines", "calendar", "cal",
-    "todo", "coach", "inventory", "move", "verify", "undo", "core-diff", "core-apply", "core-accept",
-    "dev-check", "dev-setup", "state", "mail", "ext", "run",
+    "link", "conflicts", "mark", "adopt", "code-sync", "probe", "trace", "pulse", "check", "deadlines",
+    "calendar", "cal", "todo", "coach", "inventory", "move", "verify", "undo", "core-diff", "core-apply",
+    "core-accept", "dev-check", "dev-setup", "state", "mail", "ext", "run",
 }
 
 
@@ -6768,10 +7422,26 @@ def main():
     p.add_argument("--agent", choices=("claude", "antigravity"), help="default: all wired agents")
     p.add_argument("--scope", choices=("project", "user"), default="project")
     p.add_argument("--user-home")
+    p.add_argument("--diagnose", action="store_true",
+                   help="measure hook fast-path latency, git sync status, .base/ integrity, and hook_errors.log")
+
+    p = sub.add_parser("trace", help="0-token read-only hook debugger (routing, domain routers, signals, entity leads, FTS5 bm25)")
+    p.add_argument("prompt", nargs="+", help="prompt text to trace")
+    p.add_argument("--cwd", help="simulated working directory (default: ROOT)")
+    p.add_argument("--json", action="store_true", help="output JSON")
+
+    p = sub.add_parser("pulse", help="idempotent, fail-open 0-token background/cron entry point")
+    p.add_argument("--job", choices=("warmup", "coach-sync", "cal-sync", "mail-ingest", "health-check"),
+                   help="single pulse job to run (default: warmup)")
+    p.add_argument("--all", action="store_true", help="run all pulse jobs in sequence")
+    p.add_argument("--execute", action="store_true", help="apply mutating sync/ingest steps")
+    p.add_argument("--quiet", action="store_true", help="suppress status output")
 
     p = sub.add_parser("check")
     p.add_argument("--fix", action="store_true",
                    help="mechanical repairs: [[wikilinks]], moved-page links, tag synonyms, SQLite cache, routes")
+    p.add_argument("--tokens", action="store_true",
+                   help="print token/byte budget breakdown (ROUTER.md, skill descriptions, MEMORY.md, INDEX.md, Turn-1 hook)")
 
     p = sub.add_parser("deadlines")
     p.add_argument("--days", type=int, default=30)
@@ -6836,6 +7506,7 @@ def main():
     p.add_argument("--past", type=int, default=0, help="include past N days in `list`")
     p.add_argument("--include-done", action="store_true", help="include `[x]`/`[-]` items in `list`")
     p.add_argument("--date", help="date (`YYYY-MM-DD`, `tomorrow`, `+Nd`) for `create` or `freebusy` start")
+    p.add_argument("--end-date", help="optional inclusive end date (`YYYY-MM-DD`, `+Nd`) for multi-day events in `create`")
     p.add_argument("--time", help="time (`HH:MM` or `HH:MM-HH:MM`) for `create`")
     p.add_argument("--title", help="event title for `create`")
     p.add_argument("--location", help="event location for `create`")
@@ -6907,6 +7578,20 @@ def main():
     p.add_argument("--w-prime", type=float, default=None, help="optional W' override (kJ) for hypothetical `simulate` scenarios")
     p.add_argument("--mass-kg", type=float, default=None, help="optional body mass override (kg) for hypothetical `simulate` scenarios")
     p.add_argument("--tau-w-mult", type=float, default=None, help="individual Chorley W'-reconstitution multiplier (0.35-2.50) for `set-profile` or `simulate`")
+    p.add_argument("--working-cp", type=float, default=None, help="working CP anchor (W) for `set-profile`")
+    p.add_argument("--working-w-prime", type=float, default=None, help="working W' anchor (kJ) for `set-profile`")
+    p.add_argument("--working-cp-source", help="working CP source (`field_test`, `manual`, `race`, `prior`) for `set-profile`")
+    p.add_argument("--working-cp-ttl", type=int, default=None, help="working CP validity horizon in days (computes `working_cp_expires`) for `set-profile`")
+    p.add_argument("--working-cp-note", help="short context note for `working_cp_note` in `set-profile`")
+    p.add_argument("--indoor-cp-offset", type=int, default=None, help="indoor CP offset in watts (e.g. `-19`) for `set-profile`")
+    p.add_argument("--cda-drops", type=float, default=None, help="aerodynamic CdA in drops (m², e.g. `0.265`) for `set-profile`")
+    p.add_argument("--bike-weight", type=float, default=None, help="bike mass (kg, e.g. `7.6`) for `set-profile`")
+    p.add_argument("--auto-accept-field-tests", nargs="?", const="true", default=None,
+                   help="automatically accept verified field tests as working CP (`yes`/`no`/`true`/`false`) in `set-profile`")
+    p.add_argument("--backfill-peaks", action="store_true",
+                   help="hydrate top-20 highest-intensity historical rides (180d..1095d) missing 1Hz streams during `sync`")
+    p.add_argument("--sick", action="store_true",
+                   help="record `[sick]` illness marker in `readiness.md` (for Strava-only or manual check-ins) in `note`")
     p.add_argument("--fit-tau", help="invert 2-bout W'-reconstitution test into `tau_w_mult` in `simulate` (e.g. `3m=465,2m=150,3m=390`)")
     p.add_argument("--run-splits", help="running split times for OLS CS/D' bridge (e.g. `1k=3:20,3k=10:55,5k=18:29`)")
     p.add_argument("--grade", default=None, help="running grade decimal(s) for Minetti C_r(g) (e.g. `-0.12` or `0,-0.12,+0.12`)")
@@ -7028,6 +7713,7 @@ def main():
 
     args = ap.parse_args()
     handlers = {"init": cmd_init, "routes": cmd_routes, "projects": cmd_projects, "index": cmd_index, "probe": cmd_probe,
+                "trace": cmd_trace, "pulse": cmd_pulse,
                 "find": cmd_find, "where": cmd_where, "graph": cmd_graph, "context": cmd_context, "link": cmd_link,
                 "conflicts": cmd_conflicts,
                 "mark": cmd_mark, "adopt": cmd_adopt, "code-sync": cmd_code_sync,

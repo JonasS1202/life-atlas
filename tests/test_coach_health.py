@@ -439,6 +439,73 @@ class CoachHealthUnit(unittest.TestCase):
         self.assertIn("2026-11-20", dmap)
         self.assertNotEqual(dmap["2024-06-15"]["atl"], dmap["2026-11-20"]["atl"])
 
+    def test_v190_intraday_hr_fusion_fasted_weight_and_exercises(self):
+        today = dt.date(2026, 11, 20)
+        d0 = today.isoformat()
+        d0_obj = {"year": today.year, "month": today.month, "day": today.day}
+
+        # 1. Google Health: unsorted/evening-first weights -> chronologically earliest fasted morning wins!
+        # Plus exercise DataPoint parsed cleanly when present
+        bundle = {
+            "default_utc_offset_s": 3600,
+            "weight": [
+                {"weight": {"sampleTime": {"physicalTime": f"{d0}T18:30:00Z", "civilTime": {"date": d0_obj}}, "weightGrams": 73400}},
+                {"weight": {"sampleTime": {"physicalTime": f"{d0}T06:15:00Z", "civilTime": {"date": d0_obj}}, "weightGrams": 71800}},
+            ],
+            "exercise": [
+                {
+                    "exercise": {
+                        "exerciseType": "STRENGTH_TRAINING",
+                        "interval": {"startTime": f"{d0}T16:00:00Z", "startUtcOffset": "3600s", "endTime": f"{d0}T16:45:00Z"},
+                        "metricsSummary": {"calories": 320, "heartRateAvg": 124},
+                    }
+                }
+            ],
+        }
+        days, _ = coach_connectors.parse_google_health_payloads(bundle, default_utc_offset_s=3600)
+        by_d = {d["date"]: d for d in days}
+        self.assertAlmostEqual(by_d[d0]["body"]["weight_kg"], 71.8, places=2)
+        self.assertEqual(len(by_d[d0]["exercises"]), 1)
+        self.assertEqual(by_d[d0]["exercises"][0]["type"], "STRENGTH_TRAINING")
+        self.assertEqual(by_d[d0]["exercises"][0]["duration_min"], 45)
+
+        # 2. Intraday 5-min HR fusion: >=60% coverage attaches intraday_avg_hr/max_hr/hr_source directly to act
+        store = health_engine.load_biometrics_store(self.brain)
+        health_engine.merge_biometrics_days(store, [{"date": d0, "rhr": 48}], source="google_health")
+        hr_5m = []
+        # 10:00Z..11:00Z (12 x 5m buckets = 100% coverage of ride A; 20% coverage of ride B at 11:00..12:00)
+        for m_off in range(0, 60, 5):
+            t0 = dt.datetime(2026, 11, 20, 10, 0, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=m_off)
+            t1 = t0 + dt.timedelta(minutes=5)
+            hr_5m.append({
+                "start_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end_utc": t1.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "avg": 146.0 if m_off < 30 else 154.0,
+                "max": 168 if m_off == 45 else 158,
+            })
+        health_engine.save_intraday_day(self.brain, d0, {"source": "google_health", "hr_5m": hr_5m})
+
+        act_full = {
+            "id": "a_full", "date": d0, "name": "No Strap Ride", "sport": "cycling", "device_watts": True,
+            "duration_min": 60, "elapsed_sec": 3600,
+            "start_time_utc": f"{d0}T10:00:00Z", "end_time_utc": f"{d0}T11:00:00Z", "utc_offset_s": 3600,
+            "avg_hr": None,
+        }
+        act_sparse = {
+            "id": "a_sparse", "date": d0, "name": "Sparse Overlap", "sport": "cycling", "device_watts": True,
+            "duration_min": 60, "elapsed_sec": 3600,
+            "start_time_utc": f"{d0}T10:50:00Z", "end_time_utc": f"{d0}T11:50:00Z", "utc_offset_s": 3600,
+            "avg_hr": None,
+        }
+        links = health_engine.align_activities_with_biometrics([act_full, act_sparse], store, brain=self.brain)
+        self.assertEqual(act_full["intraday_avg_hr"], 150)
+        self.assertEqual(act_full["intraday_max_hr"], 168)
+        self.assertEqual(act_full["hr_source"], "wearable_intraday_5m")
+        self.assertEqual(links["a_full"]["intraday_hr_coverage"], 1.0)
+        # Sparse ride (only 10/60m = 16.7% < 60% coverage) must NOT fuse!
+        self.assertNotIn("intraday_avg_hr", act_sparse)
+        self.assertNotIn("hr_source", act_sparse)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

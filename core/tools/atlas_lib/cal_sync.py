@@ -36,10 +36,11 @@ from . import gcal_provider
 SYNC_CONFIG_REL = "calendar/sync.yaml"
 SYNC_DB_FILENAME = "cal_sync.sqlite"
 
-SYNC_ID_RX = re.compile(r"\s*<!--\s*g:([A-Za-z0-9_-]{4,24})\s*-->\s*")
-LOCAL_FLAG_RX = re.compile(r"(?:^|\s)#local(?=\s|$)", re.I)
-FORCE_SYNC_FLAG_RX = re.compile(r"(?:^|\s)#sync(?=\s|$)", re.I)
-LAYER_TAG_RX = re.compile(r"(?:^|\s)@([a-zA-Z0-9_-]{2,24})(?=\s|$)")
+# Shared canonical regexes & kind map from `cal_engine` (3->1 parser consolidation)
+SYNC_ID_RX = cal_engine.SYNC_ID_RX
+LOCAL_FLAG_RX = cal_engine.LOCAL_FLAG_RX
+FORCE_SYNC_FLAG_RX = cal_engine.FORCE_SYNC_FLAG_RX
+LAYER_TAG_RX = cal_engine.LAYER_TAG_RX
 BRAIN_PATH_TAIL_RX = re.compile(
     r"\s*\(((?:areas|projects|people|self|howto|coach|calendar)/[^\s)]+\.md)\)\s*$"
 )
@@ -54,30 +55,15 @@ CANCELLED_TITLE_RX = re.compile(r"^(?:abgesagt|canceled|cancelled|storniert)\s*[
 AUTO_BOOKING_TITLE_RX = re.compile(r"^(?:stay at|übernachtung(?:\s+in|\s+bei)?|hotel\s+reservation|flight\s+to|flug\s+nach)\b", re.I)
 FREEBUSY_EXCLUDE_NAME_RX = re.compile(r"(?:geburtstag|birthday|abfall|müll|muell|waste|trash|bin|feiertag|holiday|ferien)", re.I)
 
-DATE_LINE_RX = re.compile(
-    r"^\s*(?:[-*+]|\d+\.)?\s*(?:(\[[ xX-]\])\s+)?(?:yearly\s+)?"
-    r"(\d{4}-\d{2}-\d{2}|--?\d{2}-\d{2})(?:\.\.(\d{4}-\d{2}-\d{2}))?\s+(.+?)\s*$"
-)
-TIME_PREFIX_RX = re.compile(r"^(\d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?)\s+(.+)$")
-KIND_PREFIX_RX = re.compile(r"^\[([a-zA-Z_-]+)(?::([a-zA-Z0-9_-]+))?\]\s*(.+)$")
+DATE_LINE_RX = cal_engine.DATE_LINE_RX
+TIME_PREFIX_RX = cal_engine.TIME_PREFIX_RX
+KIND_PREFIX_RX = cal_engine.KIND_PREFIX_RX
+_KIND_MAP = cal_engine.KIND_ALIASES
 
-_KIND_MAP = {
-    "workout": ("workout", ""), "training": ("workout", ""),
-    "cycling": ("workout", "cycling"), "ride": ("workout", "cycling"),
-    "rad": ("workout", "cycling"), "rennrad": ("workout", "cycling"),
-    "running": ("workout", "running"), "run": ("workout", "running"), "lauf": ("workout", "running"),
-    "strength": ("workout", "strength"), "kraft": ("workout", "strength"),
-    "gym": ("workout", "strength"), "swim": ("workout", "swim"),
-    "goal": ("goal", ""), "race": ("goal", "A"), "wettkampf": ("goal", "A"), "ziel": ("goal", ""),
-    "blocked": ("blocked", ""), "blocker": ("blocked", ""), "urlaub": ("blocked", "vacation"),
-    "vacation": ("blocked", "vacation"), "reise": ("blocked", "travel"), "trip": ("blocked", "travel"),
-    "busy": ("blocked", ""), "abwesend": ("blocked", ""),
-    "birthday": ("birthday", ""), "geburtstag": ("birthday", ""), "bday": ("birthday", ""),
-    "anniversary": ("birthday", "anniversary"), "jahrestag": ("birthday", "anniversary"),
-    "todo": ("todo", ""), "task": ("todo", ""), "aufgabe": ("todo", ""),
-    "deadline": ("deadline", ""), "frist": ("deadline", ""),
-    "event": ("event", ""), "termin": ("event", ""), "meeting": ("event", ""),
-}
+
+def _get_tzinfo(timezone: str = "") -> dt.tzinfo:
+    """Resolve an IANA/Windows timezone name via stdlib `ZoneInfo` (never blindly relying on OS local TZ)."""
+    return caldav_provider._resolve_tzinfo(timezone)
 
 _DEDUP_STOPWORDS = {
     "und", "oder", "fuer", "für", "der", "die", "das", "mit", "bei", "von", "auf", "des", "dem", "den",
@@ -747,17 +733,8 @@ def get_sync_ui_summary(brain: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def strip_sync_comment(text: str) -> tuple[str, str]:
-    """Strip all `<!-- g:<uid> -->` comments anywhere in line; returns `(clean_text, first_uid_or_empty)`."""
-    s = str(text or "")
-    matches = list(SYNC_ID_RX.finditer(s))
-    if not matches:
-        return s, ""
-    uid = matches[0].group(1)
-    lead_len = len(s) - len(s.lstrip(" \t"))
-    lead = s[:lead_len]
-    body = SYNC_ID_RX.sub(" ", s[lead_len:])
-    body = re.sub(r"[ \t]{2,}", " ", body).strip()
-    return (f"{lead}{body}" if body else lead.rstrip()), uid
+    """Strip all `<!-- g:<uid> -->` comments anywhere in line; delegates to canonical `cal_engine.strip_sync_comment`."""
+    return cal_engine.strip_sync_comment(text)
 
 
 def _new_atlas_uid() -> str:
@@ -776,72 +753,10 @@ def _due_uid(rel: str, raw_line: str) -> str:
 
 
 def parse_atlas_timeline_line(raw: str, rel: str, line_no: int = 0, today: dt.date | None = None) -> dict[str, Any] | None:
-    """Parse one dated Atlas timeline line including `<!-- g:uid -->`, `#local`, `#sync`, and `@layer`."""
-    today = today or dt.date.today()
-    no_id, sync_id = strip_sync_comment(raw)
-    m = DATE_LINE_RX.match(no_id)
-    if not m:
-        return None
-    box = (m.group(1) or "").strip().lower()
-    status = "done" if box == "[x]" else ("skipped" if box == "[-]" else "open")
-    d1_str, d2_str, rest = m.group(2), m.group(3), m.group(4).strip()
-    if len(d1_str) < 10:
-        # Yearly `--MM-DD` entries are treated as recurring birthdays/yearly milestones
-        return None
-    try:
-        start_d = dt.date.fromisoformat(d1_str)
-        end_d = dt.date.fromisoformat(d2_str) if d2_str else start_d
-    except ValueError:
-        return None
-    if end_d < start_d:
-        end_d = start_d
-
-    time_str = ""
-    tm = TIME_PREFIX_RX.match(rest)
-    if tm:
-        time_str, rest = tm.group(1), tm.group(2).strip()
-
-    kind, subkind = "event", ""
-    km = KIND_PREFIX_RX.match(rest)
-    if km:
-        rk = km.group(1).lower()
-        rs = (km.group(2) or "").strip()
-        mk, ms = _KIND_MAP.get(rk, (rk, ""))
-        kind, subkind = mk, rs or ms
-        rest = km.group(3).strip()
-    elif re.search(r"\b(geburtstag|birthday)\b", rest, re.I):
-        kind = "birthday"
-    elif re.search(r"\b(jahrestag|anniversary|hochzeitstag)\b", rest, re.I):
-        kind, subkind = "birthday", "anniversary"
-    elif d2_str and re.search(r"\b(urlaub|dienstreise|trainingslager|reise|blocked|vacation)\b", rest, re.I):
-        kind = "blocked"
-
-    is_local = bool(LOCAL_FLAG_RX.search(rest))
-    force_sync = bool(FORCE_SYNC_FLAG_RX.search(rest))
-    m_layer = LAYER_TAG_RX.search(rest)
-    layer_override = m_layer.group(1).lower() if m_layer else ""
-
-    clean_what = LOCAL_FLAG_RX.sub(" ", rest)
-    clean_what = FORCE_SYNC_FLAG_RX.sub(" ", clean_what)
-    clean_what = re.sub(r"\s+", " ", clean_what).strip()
-
-    return {
-        "rel": rel,
-        "line": line_no,
-        "raw": raw,
-        "sync_id": sync_id,
-        "status": status,
-        "start": start_d.isoformat(),
-        "end": end_d.isoformat(),
-        "time": time_str,
-        "kind": kind,
-        "subkind": subkind,
-        "what": clean_what,
-        "raw_what": rest,
-        "is_local": is_local,
-        "force_sync": force_sync,
-        "layer_override": layer_override,
-    }
+    """Parse one dated Atlas timeline line via canonical `cal_engine.parse_timeline_line`."""
+    return cal_engine.parse_timeline_line(
+        raw, rel=rel, line_no=line_no, today=today, default_kind="event", expand_yearly=False
+    )
 
 
 def parse_calendar_md_items(brain: str, rel: str, today: dt.date | None = None) -> tuple[list[str], list[dict[str, Any]]]:
@@ -875,7 +790,7 @@ def parse_calendar_md_items(brain: str, rel: str, today: dt.date | None = None) 
 
 
 def _parse_time_window(date_start: str, date_end: str, time_str: str, what: str, kind: str) -> tuple[str | None, str | None, int]:
-    """Parse start/end clock times (`HH:MM`, `HH:MM`) and duration in minutes (None for all-day)."""
+    """Parse start/end clock times (`HH:MM`, `HH:MM`) and duration in minutes (handles midnight crossings & multi-day spans)."""
     if not time_str:
         return None, None, 0
     if "-" in time_str:
@@ -883,9 +798,16 @@ def _parse_time_window(date_start: str, date_end: str, time_str: str, what: str,
         try:
             sh, sm = map(int, a.split(":"))
             eh, em = map(int, b.split(":"))
-            dur = (eh * 60 + em) - (sh * 60 + sm)
+            day_span = 0
+            try:
+                sd_d = dt.date.fromisoformat(str(date_start)[:10])
+                ed_d = dt.date.fromisoformat(str(date_end or date_start)[:10])
+                day_span = max(0, (ed_d - sd_d).days)
+            except ValueError:
+                day_span = 0
+            dur = (day_span * 1440) + (eh * 60 + em) - (sh * 60 + sm)
             if dur <= 0:
-                dur = 60
+                dur += 1440
             return f"{sh:02d}:{sm:02d}", f"{eh:02d}:{em:02d}", dur
         except ValueError:
             return None, None, 0
@@ -1054,7 +976,8 @@ def format_atlas_for_gcal(
     if t_start and t_end:
         sd = dt.date.fromisoformat(start_iso)
         sh, sm = map(int, t_start.split(":"))
-        start_dt = dt.datetime(sd.year, sd.month, sd.day, sh, sm).astimezone()
+        tzinfo = _get_tzinfo(timezone)
+        start_dt = dt.datetime(sd.year, sd.month, sd.day, sh, sm, tzinfo=tzinfo)
         end_dt = start_dt + dt.timedelta(minutes=dur_min)
         s_obj: dict[str, Any] = {"dateTime": gcal_provider.to_rfc3339(start_dt), "timeZone": timezone}
         e_obj: dict[str, Any] = {"dateTime": gcal_provider.to_rfc3339(end_dt), "timeZone": timezone}
@@ -1083,7 +1006,7 @@ def format_atlas_for_gcal(
     return body
 
 
-def parse_gcal_event(ev: dict[str, Any], default_kind: str = "event") -> dict[str, Any]:
+def parse_gcal_event(ev: dict[str, Any], default_kind: str = "event", timezone: str = "") -> dict[str, Any]:
     """Normalize a Google Calendar Event resource into Atlas fields + rich cached metadata."""
     ev_id = str(ev.get("id") or "")
     status_remote = str(ev.get("status") or "confirmed").lower()
@@ -1106,20 +1029,18 @@ def parse_gcal_event(ev: dict[str, Any], default_kind: str = "event") -> dict[st
     end_date = ""
     time_str = ""
     all_day = False
+    tzinfo = _get_tzinfo(timezone)
 
     if start_obj.get("dateTime"):
         s_dt = gcal_provider.parse_rfc3339(str(start_obj["dateTime"]))
         e_dt = gcal_provider.parse_rfc3339(str(end_obj.get("dateTime") or ""))
         if s_dt:
-            s_loc = s_dt.astimezone()
+            s_loc = s_dt.astimezone(tzinfo)
             start_date = s_loc.date().isoformat()
             if e_dt:
-                e_loc = e_dt.astimezone()
+                e_loc = e_dt.astimezone(tzinfo)
                 end_date = e_loc.date().isoformat()
-                if end_date == start_date:
-                    time_str = f"{s_loc.strftime('%H:%M')}-{e_loc.strftime('%H:%M')}"
-                else:
-                    time_str = s_loc.strftime("%H:%M")
+                time_str = f"{s_loc.strftime('%H:%M')}-{e_loc.strftime('%H:%M')}"
             else:
                 end_date = start_date
                 time_str = s_loc.strftime("%H:%M")
@@ -1148,7 +1069,7 @@ def parse_gcal_event(ev: dict[str, Any], default_kind: str = "event") -> dict[st
         kind = "birthday"
     elif str(ev.get("eventType") or "") == "outOfOffice":
         kind = "blocked"
-    elif start_date and end_date and end_date != start_date:
+    elif all_day and start_date and end_date and end_date != start_date:
         kind = "blocked"
     elif re.search(r"\b(urlaub|dienstreise|vacation|out of office|ooo|blocked|abwesend)\b", clean_title, re.I):
         kind = "blocked"
@@ -1475,9 +1396,10 @@ def discover_calendars(
     wko_cal_name = str(existing_cfg["routing"].get("workout_calendar_name") or "Atlas Coach")
     tasks_cal_name = str(existing_cfg["routing"].get("tasks_calendar_name") or "Atlas Tasks & Fristen")
 
-    # 1. Fetch calendar lists from all connected accounts
+    # 1. Fetch calendar lists from all connected accounts (resilient to per-account failures!)
     raw_by_acct: dict[str, list[dict[str, Any]]] = {}
     acct_provider_map: dict[str, str] = {}
+    failed_accounts: set[str] = set()
     warnings: list[str] = []
     default_prov_name = getattr(prov, "provider_name", "gcal")
     if default_prov_name == "multi":
@@ -1485,7 +1407,20 @@ def discover_calendars(
     for acct in connected:
         aid = acct["id"]
         acct_provider_map[aid] = str(acct.get("provider") or default_prov_name)
-        raw_by_acct[aid] = prov.list_calendars(aid)
+        try:
+            raw_by_acct[aid] = prov.list_calendars(aid)
+        except Exception as exc:
+            failed_accounts.add(aid)
+            raw_by_acct[aid] = []
+            warnings.append(f"Account '{aid}' unreachable during discover (preserving existing layers): {exc}")
+    if len(failed_accounts) == len(connected):
+        return {
+            "ok": False,
+            "error": "; ".join(warnings) or "All configured calendar accounts failed during discovery.",
+            "accounts": accounts,
+            "layers": existing_cfg.get("layers") or [],
+            "warnings": warnings,
+        }
 
     # 2. Deduplicate shared calendarIds across accounts within the same provider (primary/owner wins)
     role_rank = {"owner": 3, "writer": 2, "reader": 1, "freeBusyReader": 0}
@@ -1646,6 +1581,18 @@ def discover_calendars(
                 "tasks": tasks_cal_id,
             }
         layers.append(ly_entry)
+
+    # Preserve existing layers belonging to offline/unreachable/temporarily-failed accounts
+    seen_layer_cids = {str(ly.get("calendar_id") or "") for ly in layers}
+    reachable_aids = {a["id"] for a in connected if a["id"] not in failed_accounts}
+    for prev_ly in (existing_cfg.get("layers") or []):
+        if not isinstance(prev_ly, dict):
+            continue
+        p_aid = str(prev_ly.get("account") or "")
+        p_cid = str(prev_ly.get("calendar_id") or "")
+        if p_aid and p_aid not in reachable_aids and p_cid not in seen_layer_cids:
+            layers.append(dict(prev_ly))
+            seen_layer_cids.add(p_cid)
 
     # Sort so README.md is always first, then bidirectional, then read-only
     layers.sort(key=lambda x: (0 if x["file"] == "README.md" else (1 if x["mode"] == "bidirectional" else 2), x["file"]))
@@ -1922,9 +1869,10 @@ def run_sync(
     single_days = int(cfg.get("window_single_days") or 365)
     bulk_limit = int(cfg.get("bulk_delete_limit") if cfg.get("bulk_delete_limit") is not None else 3)
 
-    t_min_dt = dt.datetime.combine(today - dt.timedelta(days=past_days), dt.time.min).astimezone()
-    t_max_dt = dt.datetime.combine(today + dt.timedelta(days=single_days), dt.time.max).astimezone()
-    rec_t_max_dt = dt.datetime.combine(today + dt.timedelta(days=rec_days), dt.time.max).astimezone()
+    tzinfo = _get_tzinfo(tz)
+    t_min_dt = dt.datetime.combine(today - dt.timedelta(days=past_days), dt.time.min, tzinfo=tzinfo)
+    t_max_dt = dt.datetime.combine(today + dt.timedelta(days=single_days), dt.time.max, tzinfo=tzinfo)
+    rec_t_max_dt = dt.datetime.combine(today + dt.timedelta(days=rec_days), dt.time.max, tzinfo=tzinfo)
     time_min = gcal_provider.to_rfc3339(t_min_dt)
     time_max = gcal_provider.to_rfc3339(t_max_dt)
     rec_time_max = gcal_provider.to_rfc3339(rec_t_max_dt)
@@ -1988,7 +1936,14 @@ def run_sync(
                     report["warnings"].append(f"{account_id}/{calendar_id}: {exc}")
                     return None
                 is_full = bool(res.get("full_sync"))
+                if res.get("truncated"):
+                    report["warnings"].append(
+                        f"{account_id}/{calendar_id}: pagination limit reached; incremental full-sync deletion skipped."
+                    )
                 expanded_raw: list[dict[str, Any]] = []
+                reconcile_masters: set[str] = {
+                    str(m) for m in (res.get("expanded_recurring_masters") or []) if m
+                }
                 for raw_ev in res.get("events") or []:
                     st_low = str(raw_ev.get("status") or "").lower()
                     # Upstream fix: when incremental syncToken delta returns a recurring master event
@@ -2001,15 +1956,20 @@ def run_sync(
                         and st_low != "cancelled"
                     ):
                         inst_max = time_max if default_kind == "birthday" else rec_time_max
+                        mid_str = str(raw_ev["id"])
                         try:
                             insts = prov.list_event_instances(
-                                account_id, calendar_id, str(raw_ev["id"]),
+                                account_id, calendar_id, mid_str,
                                 time_min=time_min, time_max=inst_max,
                             )
+                            reconcile_masters.add(mid_str)
                         except gcal_provider.CalendarProviderError:
                             insts = []
                         if insts:
                             expanded_raw.extend(insts)
+                            continue
+                        if mid_str in reconcile_masters:
+                            # Master expanded to 0 remaining instances in window -> reconcile missing children below
                             continue
                     # When a recurring master series is deleted (Google or CalDAV `.ics` 404),
                     # propagate cancellation to all active linked child instances in SQLite.
@@ -2031,9 +1991,48 @@ def run_sync(
                             })
                     expanded_raw.append(raw_ev)
 
+                # Incremental series / EXDATE delta reconciliation: any active child instance inside the rolling window
+                # that vanished from a re-expanded recurring series in a delta pull becomes `cancelled`.
+                if not is_full and reconcile_masters:
+                    max_rec_d = single_days if default_kind == "birthday" else rec_days
+                    active_by_master: dict[str, set[str]] = {}
+                    cancelled_ids: set[str] = set()
+                    for ev_x in expanded_raw:
+                        eid_x = str(ev_x.get("id") or "")
+                        if str(ev_x.get("status") or "").lower() == "cancelled":
+                            if eid_x:
+                                cancelled_ids.add(eid_x)
+                        else:
+                            rm_x = str(ev_x.get("recurringEventId") or "")
+                            if rm_x and eid_x:
+                                active_by_master.setdefault(rm_x, set()).add(eid_x)
+                    for mid_r in sorted(reconcile_masters):
+                        present_ids = active_by_master.get(mid_r, set())
+                        child_rows = conn.execute(
+                            "SELECT gcal_event_id, date_start, date_end, last_gcal_snapshot FROM event_links "
+                            "WHERE account_id=? AND calendar_id=? AND recurring_event_id=? AND status='active'",
+                            (account_id, calendar_id, mid_r),
+                        ).fetchall()
+                        for cr in child_rows:
+                            cid_child = str(cr["gcal_event_id"])
+                            if cid_child in present_ids or cid_child in cancelled_ids:
+                                continue
+                            if not _in_window(cr["date_start"], cr["date_end"], today, past_days, max_rec_d):
+                                continue
+                            snap_c = json.loads(cr["last_gcal_snapshot"] or "{}")
+                            cancelled_ids.add(cid_child)
+                            expanded_raw.append({
+                                "id": cid_child,
+                                "status": "cancelled",
+                                "summary": snap_c.get("title", ""),
+                                "recurringEventId": mid_r,
+                                "start": {"date": str(cr["date_start"])},
+                                "end": {"date": str(cr["date_end"] or cr["date_start"])},
+                            })
+
                 parsed_evs: list[dict[str, Any]] = []
                 for raw_ev in expanded_raw:
-                    pe = parse_gcal_event(raw_ev, default_kind=default_kind)
+                    pe = parse_gcal_event(raw_ev, default_kind=default_kind, timezone=tz)
                     # Enforce rolling window cap: recurring instances capped at +window_recurring_days (full +365d for birthday layers)
                     if pe["status_remote"] != "cancelled" and pe["start"]:
                         max_d = single_days if (default_kind == "birthday" or not pe["recurring_event_id"]) else rec_days
@@ -2087,6 +2086,8 @@ def run_sync(
                         meta["layer_label"] = str(ly.get("label") or ly.get("id") or "")
                         meta["layer_color"] = str(ly.get("color") or "#f59e0b")
                         meta["read_only"] = True
+                        meta["atlas_kind"] = str(ev.get("kind") or "event")
+                        meta["atlas_subkind"] = str(ev.get("subkind") or "")
 
                         if ev["status_remote"] == "cancelled":
                             if row:
@@ -2151,11 +2152,16 @@ def run_sync(
                             (aid, cid),
                         ).fetchall()
                         mirror_evs: list[dict[str, Any]] = []
+                        ly_dk_ro = str(ly.get("default_kind") or "event")
                         for ar in all_active:
-                            max_d = rec_days if ar["recurring_event_id"] else single_days
+                            max_d = single_days if (ly_dk_ro == "birthday" or not ar["recurring_event_id"]) else rec_days
                             if not _in_window(ar["date_start"], ar["date_end"], today, past_days, max_d):
                                 continue
                             snap = json.loads(ar["last_gcal_snapshot"] or "{}")
+                            ar_meta = json.loads(ar["meta_json"] or "{}")
+                            ev_k = str(ar_meta.get("atlas_kind") or "")
+                            if not ev_k:
+                                ev_k = ly_dk_ro if ly_dk_ro != "event" else ("blocked" if snap.get("start") != snap.get("end") else "event")
                             mirror_evs.append({
                                 "atlas_uid": ar["atlas_uid"],
                                 "status_remote": "confirmed",
@@ -2163,8 +2169,8 @@ def run_sync(
                                 "start": snap.get("start") or ar["date_start"],
                                 "end": snap.get("end") or ar["date_end"],
                                 "time": snap.get("time", ""),
-                                "kind": "blocked" if snap.get("start") != snap.get("end") else "event",
-                                "subkind": "",
+                                "kind": ev_k,
+                                "subkind": str(ar_meta.get("atlas_subkind") or ""),
                                 "title": snap.get("title", ""),
                             })
                         if _rewrite_readonly_layer_md(brain, ly, mirror_evs):
@@ -2340,8 +2346,20 @@ def run_sync(
                             g_hash = _hash_snapshot(g_snap)
                             g_changed = (g_hash != link["last_gcal_hash"])
 
-                    # Case 2: User added `#local` to a previously synced item -> remove from Google, keep local
+                    # Case 2: User added `#local` to a previously synced item -> remove own event from remote,
+                    # or ONLY decouple locally when it is an external invitation (`organizer_self=False` — NEVER decline!)
                     if l_item["is_local"] and link["status"] == "active" and not pull_only:
+                        is_org_self = bool(json.loads(link["meta_json"] or "{}").get("organizer_self", True))
+                        if not is_org_self:
+                            report["actions"].append(
+                                f"[local-only decouple] {rel}: {l_item['start']} {a_snap['title']} (external invite left untouched remotely)"
+                            )
+                            if execute:
+                                conn.execute(
+                                    "UPDATE event_links SET status='local_only', updated_at=? WHERE atlas_uid=?",
+                                    (time.time(), uid),
+                                )
+                            continue
                         pending_remote_deletes.append({
                             "atlas_uid": uid,
                             "layer_file": rel,
@@ -2350,7 +2368,7 @@ def run_sync(
                             "gcal_event_id": link["gcal_event_id"],
                             "date": l_item["start"],
                             "title": a_snap["title"],
-                            "organizer_self": json.loads(link["meta_json"] or "{}").get("organizer_self", True),
+                            "organizer_self": True,
                             "reason": "marked_local",
                         })
                         continue
@@ -2416,6 +2434,57 @@ def run_sync(
                             needs_reformat = True
 
                     if (atlas_changed or needs_reformat) and not g_changed and not pull_only and link["status"] == "active":
+                        desired_aid, desired_cid = _resolve_target_calendar(l_item, ly, layers)
+                        needs_migrate = (
+                            (desired_aid, desired_cid) != (link["account_id"], link["calendar_id"])
+                            and not link.get("recurring_event_id")
+                            and prev_meta.get("organizer_self", True)
+                        )
+                        if needs_migrate:
+                            ev_body = format_atlas_for_gcal(
+                                l_item, uid, timezone=tz,
+                                existing_description=str(prev_meta.get("description") or ""),
+                                existing_color_id=str(prev_meta.get("color_id") or ""),
+                                is_update=False,
+                                is_instance=False,
+                            )
+                            report["pushed_updated"] += 1
+                            report["actions"].append(
+                                f"[push-migrate] {link['account_id']}/{link['calendar_id'][:14]} -> {desired_aid}/{desired_cid[:14]}: {l_item['start']} {ev_body['summary']}".strip()
+                            )
+                            if execute:
+                                try:
+                                    created_mig = prov.upsert_event(desired_aid, desired_cid, ev_body)
+                                    pe = parse_gcal_event(created_mig, timezone=tz)
+                                    try:
+                                        prov.delete_event(link["account_id"], link["calendar_id"], link["gcal_event_id"])
+                                    except gcal_provider.CalendarProviderError as exc_del:
+                                        report["warnings"].append(f"migrate delete old {uid}: {exc_del}")
+                                    new_g_snap = _canonical_gcal_snapshot(pe)
+                                    new_meta = dict(pe["meta"])
+                                    new_meta["layer_label"] = str(ly.get("label") or ly.get("id") or "")
+                                    new_meta["layer_color"] = str(ly.get("color") or "#38bdf8")
+                                    conn.execute(
+                                        """
+                                        UPDATE event_links SET account_id=?, calendar_id=?, gcal_event_id=?, ical_uid=?,
+                                            etag=?, date_start=?, date_end=?, last_atlas_hash=?, last_gcal_hash=?,
+                                            last_atlas_snapshot=?, last_gcal_snapshot=?, meta_json=?, updated_at=?
+                                        WHERE atlas_uid=?
+                                        """,
+                                        (
+                                            desired_aid, desired_cid, pe["gcal_event_id"], pe["ical_uid"],
+                                            pe["etag"], l_item["start"], l_item["end"],
+                                            a_hash, _hash_snapshot(new_g_snap),
+                                            json.dumps(a_snap, ensure_ascii=False),
+                                            json.dumps(new_g_snap, ensure_ascii=False),
+                                            json.dumps(new_meta, ensure_ascii=False),
+                                            time.time(), uid,
+                                        ),
+                                    )
+                                except gcal_provider.CalendarProviderError as exc:
+                                    report["warnings"].append(f"push migrate {uid}: {exc}")
+                            continue
+
                         ev_body = format_atlas_for_gcal(
                             l_item, uid, timezone=tz,
                             existing_description=str(prev_meta.get("description") or ""),
@@ -2431,7 +2500,7 @@ def run_sync(
                                 updated_ev = prov.upsert_event(
                                     link["account_id"], link["calendar_id"], ev_body, event_id=link["gcal_event_id"]
                                 )
-                                pe = parse_gcal_event(updated_ev)
+                                pe = parse_gcal_event(updated_ev, timezone=tz)
                                 new_g_snap = _canonical_gcal_snapshot(pe)
                                 new_meta = dict(pe["meta"])
                                 new_meta["layer_label"] = str(ly.get("label") or ly.get("id") or "")
@@ -2500,7 +2569,7 @@ def run_sync(
                         a_title_chg = a_snap["title"] != base_a.get("title")
                         g_title_chg = g_snap["title"] != base_g.get("title")
                         direct_collision = (
-                            (a_time_chg and g_time_chg and (a_snap["start"], a_snap["time"]) != (g_snap["start"], g_snap["time"]))
+                            (a_time_chg and g_time_chg and (a_snap["start"], a_snap["end"], a_snap["time"]) != (g_snap["start"], g_snap["end"], g_snap["time"]))
                             or (a_title_chg and g_title_chg and title_similarity(a_snap["title"], g_snap["title"]) < 0.9)
                         )
                         if direct_collision:
@@ -2543,7 +2612,7 @@ def run_sync(
                                     updated_ev = prov.upsert_event(
                                         link["account_id"], link["calendar_id"], ev_body, event_id=link["gcal_event_id"]
                                     )
-                                    pe = parse_gcal_event(updated_ev)
+                                    pe = parse_gcal_event(updated_ev, timezone=tz)
                                     new_a_snap = _canonical_atlas_snapshot(merged_item)
                                     new_g_snap = _canonical_gcal_snapshot(pe)
                                     new_meta = dict(pe["meta"])
@@ -2812,7 +2881,7 @@ def run_sync(
                         if execute:
                             try:
                                 created = prov.upsert_event(target_aid, target_cid, ev_body)
-                                pe = parse_gcal_event(created)
+                                pe = parse_gcal_event(created, timezone=tz)
                                 base_raw_ln, _ = strip_sync_comment(l_item["raw"])
                                 new_ln = f"{base_raw_ln.rstrip()} <!-- g:{uid} -->"
                                 md_replacements[l_item["line"]] = new_ln
@@ -2944,7 +3013,7 @@ def run_sync(
                         if execute:
                             try:
                                 created = prov.upsert_event(target_aid, target_cid, ev_body)
-                                pe = parse_gcal_event(created)
+                                pe = parse_gcal_event(created, timezone=tz)
                                 g_snap = _canonical_gcal_snapshot(pe)
                                 conn.execute(
                                     """
@@ -2992,7 +3061,7 @@ def run_sync(
                                 updated = prov.upsert_event(
                                     row["account_id"], row["calendar_id"], ev_body, event_id=row["gcal_event_id"]
                                 )
-                                pe = parse_gcal_event(updated)
+                                pe = parse_gcal_event(updated, timezone=tz)
                                 g_snap = _canonical_gcal_snapshot(pe)
                                 conn.execute(
                                     "UPDATE event_links SET etag=?, date_start=?, date_end=?, last_atlas_hash=?, last_gcal_hash=?, last_atlas_snapshot=?, last_gcal_snapshot=?, meta_json=?, updated_at=? WHERE atlas_uid=?",
@@ -3054,7 +3123,10 @@ def run_sync(
                         )
                         if execute:
                             try:
-                                if item_del.get("organizer_self", True):
+                                if item_del["reason"] == "marked_local" and not item_del.get("organizer_self", True):
+                                    # Defense-in-depth: never send `declined` RSVP when marking an external invite `#local`
+                                    pass
+                                elif item_del.get("organizer_self", True):
                                     prov.delete_event(item_del["account_id"], item_del["calendar_id"], item_del["gcal_event_id"])
                                 else:
                                     prov.rsvp_event(item_del["account_id"], item_del["calendar_id"], item_del["gcal_event_id"], "declined")
@@ -3253,7 +3325,7 @@ def resolve_conflict(
                         is_instance=bool(link_row and link_row["recurring_event_id"]),
                     )
                     updated = prov.upsert_event(c["account_id"], c["calendar_id"], ev_body, event_id=c["gcal_event_id"])
-                    pe = parse_gcal_event(updated)
+                    pe = parse_gcal_event(updated, timezone=tz)
                     a_snap = _canonical_atlas_snapshot(l_item)
                     g_snap = _canonical_gcal_snapshot(pe)
                     conn.execute(
@@ -3410,8 +3482,9 @@ def compute_freebusy(
                 sub = ly.get("subcalendars") or {}
                 if sub.get("workout"):
                     by_acct[aid].append(str(sub["workout"]))
-        t_min = gcal_provider.to_rfc3339(dt.datetime.combine(start_d, dt.time.min).astimezone())
-        t_max = gcal_provider.to_rfc3339(dt.datetime.combine(end_d, dt.time.max).astimezone())
+        tzinfo_fb = _get_tzinfo(tz)
+        t_min = gcal_provider.to_rfc3339(dt.datetime.combine(start_d, dt.time.min, tzinfo=tzinfo_fb))
+        t_max = gcal_provider.to_rfc3339(dt.datetime.combine(end_d, dt.time.max, tzinfo=tzinfo_fb))
         for aid, cids in by_acct.items():
             uniq_cids = list(dict.fromkeys(cids))
             try:
@@ -3423,8 +3496,8 @@ def compute_freebusy(
                         e_dt = gcal_provider.parse_rfc3339(sp["end"])
                         if not s_dt or not e_dt or e_dt <= s_dt:
                             continue
-                        s_loc = s_dt.astimezone()
-                        e_loc = e_dt.astimezone()
+                        s_loc = s_dt.astimezone(tzinfo_fb)
+                        e_loc = e_dt.astimezone(tzinfo_fb)
                         if (
                             e_loc.hour == 0
                             and e_loc.minute == 0
@@ -3612,7 +3685,7 @@ def create_event_guarded(
         send_updates="all" if clean_attendees else "none",
         conference_data=bool(add_meet),
     )
-    pe = parse_gcal_event(created)
+    pe = parse_gcal_event(created, timezone=tz)
 
     if norm_rrules:
         master_id = pe["gcal_event_id"]
@@ -3621,8 +3694,9 @@ def create_event_guarded(
             ref_d = dt.date.fromisoformat(date_iso[:10])
         except ValueError:
             ref_d = dt.date.today()
-        inst_min = gcal_provider.to_rfc3339(dt.datetime.combine(ref_d - dt.timedelta(days=1), dt.time.min).astimezone())
-        inst_max = gcal_provider.to_rfc3339(dt.datetime.combine(ref_d + dt.timedelta(days=rec_days), dt.time.max).astimezone())
+        tzinfo_cr = _get_tzinfo(tz)
+        inst_min = gcal_provider.to_rfc3339(dt.datetime.combine(ref_d - dt.timedelta(days=1), dt.time.min, tzinfo=tzinfo_cr))
+        inst_max = gcal_provider.to_rfc3339(dt.datetime.combine(ref_d + dt.timedelta(days=rec_days), dt.time.max, tzinfo=tzinfo_cr))
         try:
             raw_insts = prov.list_event_instances(
                 target_aid, target_cid, master_id, time_min=inst_min, time_max=inst_max
@@ -3634,7 +3708,7 @@ def create_event_guarded(
         for raw_i in raw_insts:
             if str(raw_i.get("status") or "").lower() == "cancelled":
                 continue
-            ipe = parse_gcal_event(raw_i, default_kind=kind)
+            ipe = parse_gcal_event(raw_i, default_kind=kind, timezone=tz)
             if not ipe["start"] or not _in_window(ipe["start"], ipe["end"], ref_d, 1, rec_days):
                 continue
             i_uid = _new_atlas_uid()
@@ -3774,9 +3848,12 @@ def rsvp_event_guarded(
         }
 
     prov = provider or build_default_provider(brain)
+    cfg_rsvp = load_sync_config(brain) or {}
+    tz_rsvp = str(cfg_rsvp.get("timezone") or gcal_provider.local_timezone_name())
     updated = prov.rsvp_event(ev["account_id"], ev["calendar_id"], ev["gcal_event_id"], response_status)
-    pe = parse_gcal_event(updated)
+    pe = parse_gcal_event(updated, timezone=tz_rsvp)
     with cal_engine.brain_write_lock(brain):
+        new_ln = ""
         if response_status == "declined" and ev["line"] > 0:
             new_ln = render_atlas_line(
                 ev["start"], ev["end"], ev["time"],
@@ -3786,10 +3863,43 @@ def rsvp_event_guarded(
             _apply_markdown_edits(brain, ev["rel"], {ev["line"]: new_ln}, [])
         conn = _open_db(brain)
         try:
-            conn.execute(
-                "UPDATE event_links SET etag=?, meta_json=?, updated_at=? WHERE atlas_uid=?",
-                (pe["etag"], json.dumps(pe["meta"], ensure_ascii=False), time.time(), ev["atlas_uid"]),
-            )
+            g_snap = _canonical_gcal_snapshot(pe)
+            g_hash = _hash_snapshot(g_snap)
+            if response_status == "declined":
+                parsed_new = parse_atlas_timeline_line(new_ln, ev["rel"], line_no=ev["line"]) if new_ln else None
+                if parsed_new:
+                    a_snap = _canonical_atlas_snapshot(parsed_new)
+                else:
+                    a_snap = {
+                        "start": ev["start"], "end": ev["end"], "time": ev["time"],
+                        "kind": ev["kind"].split(":")[0],
+                        "subkind": ev["kind"].split(":")[1] if ":" in ev["kind"] else "",
+                        "status": "skipped", "title": ev["what"], "wko_spec": "", "is_local": bool(ev.get("is_local")),
+                    }
+                a_hash = _hash_snapshot(a_snap)
+                conn.execute(
+                    """
+                    UPDATE event_links SET etag=?, last_atlas_hash=?, last_gcal_hash=?,
+                        last_atlas_snapshot=?, last_gcal_snapshot=?, meta_json=?, updated_at=?
+                    WHERE atlas_uid=?
+                    """,
+                    (
+                        pe["etag"], a_hash, g_hash,
+                        json.dumps(a_snap, ensure_ascii=False), json.dumps(g_snap, ensure_ascii=False),
+                        json.dumps(pe["meta"], ensure_ascii=False), time.time(), ev["atlas_uid"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE event_links SET etag=?, last_gcal_hash=?, last_gcal_snapshot=?, meta_json=?, updated_at=?
+                    WHERE atlas_uid=?
+                    """,
+                    (
+                        pe["etag"], g_hash, json.dumps(g_snap, ensure_ascii=False),
+                        json.dumps(pe["meta"], ensure_ascii=False), time.time(), ev["atlas_uid"],
+                    ),
+                )
             conn.commit()
         finally:
             conn.close()

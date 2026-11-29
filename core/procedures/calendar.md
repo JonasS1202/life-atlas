@@ -5,7 +5,7 @@ an external calendar, or invokes `/atlas-calendar`.
 
 ## 1. Chat-First & Atlas-Owned Source of Truth
 
-- **Chat is ALWAYS the entry point.** Atlas does not maintain a local HTML dashboard (`calendar.html`). Show agendas,
+- **Chat is ALWAYS the entry point.** Atlas does not maintain any local HTML dashboard. Show agendas,
   tasks, free slots, and event details cleanly right in chat.
 - **`brain/calendar/` is ALWAYS the Source of Truth.** `brain/calendar/README.md` (plus optional layered files
   `brain/calendar/<layer>.md`) works **100 % standalone with zero connectors**, OR synced individually per layer
@@ -48,7 +48,7 @@ python -I <ROOT>/brain/_atlas/tools/atlas.py todo done 1
 python -I <ROOT>/brain/_atlas/tools/atlas.py todo done "Tax return"
 python -I <ROOT>/brain/_atlas/tools/atlas.py todo skip 2
 
-# Reschedule a dated task/due: item OR schedule an undated Open To-Do onto a concrete date:
+# Reschedule a dated task/due: item OR schedule an undated Open To-Do onto a concrete date (supports ISO, DD.MM.YYYY, +Nd, tomorrow, weekdays montag..sonntag / mon..sun / next mon):
 python -I <ROOT>/brain/_atlas/tools/atlas.py todo move 2 --to 2026-11-28
 python -I <ROOT>/brain/_atlas/tools/atlas.py todo move "Tax return" --to +3d
 
@@ -148,10 +148,10 @@ python -I <ROOT>/brain/_atlas/tools/atlas.py cal sync --execute
   - `atlas.py cal show "<query_or_uid>"` — full remote details (location, video/Meet link, attendees, RSVP, description).
   - `atlas.py cal freebusy --days 7 [--start-hour 8 --end-hour 20 --min-min 30]` — consolidated free slots across ALL FreeBusy-enabled accounts and layers (Google + Apple/CalDAV; set `freebusy: false` on a layer in `sync.yaml` to exclude informational/birthday/waste calendars).
 - **Own events without external attendees:**
-  - Edit `brain/calendar/<layer>.md` or run `atlas.py todo add "<text>" --to <date> --time <HH:MM> --kind event [--cal <layer>]` (or `atlas.py cal create --title "..." --date ... --rrule "FREQ=WEEKLY;BYDAY=TH"` for recurring series).
-  - The Stop hook automatically pushes changes to Google / Apple iCloud / CalDAV (0 LLM tokens); PreInvocation pulls incremental deltas (`syncToken` / `sync-collection` / `CTag` fast-path) automatically.
+  - Edit `brain/calendar/<layer>.md` or run `atlas.py todo add "<text>" --to <date> --time <HH:MM> --kind event [--cal <layer>]` (or `atlas.py cal create --title "..." --date ... [--end-date ...] --rrule "FREQ=WEEKLY;BYDAY=TH"` for multi-day or recurring series).
+  - The Stop hook automatically pushes changes to Google / Apple iCloud / CalDAV (0 LLM tokens); PreInvocation pulls incremental deltas (`syncToken` / `sync-collection` / `CTag` fast-path, incl. `VTIMEZONE`/DST, `EXDATE` reconciliation, and `If-Match` ETag concurrency) automatically. For scheduled background sync outside chat, use `atlas.py pulse --job cal-sync --execute`.
   - **Visual task clarity:** Open `[todo]` items sync with an empty unchecked box (`☐ <title>`); completed `[x]` tasks replace it with a single green checkmark (`✅ <title>`) plus muted grey (`colorId: 8` / Graphite on Google Calendar), and reopening `[ ]` restores the calendar's default color automatically. Run `atlas.py cal sync --reformat --execute` once after upgrading to refresh existing synced task titles/colors in place.
-  - Individual per-layer modes (`bidirectional` or `read-only` in `sync.yaml`) plus per-line overrides: add `#local` to keep a specific entry strictly in Atlas (never pushed), or `#sync` to force-sync a local-only kind (e.g. a single `[birthday]`).
+  - Individual per-layer modes (`bidirectional` or `read-only` in `sync.yaml`) plus per-line overrides: add `#local` to keep a specific entry strictly in Atlas (never pushed; on external invites where you are not the organizer, `#local` decouples locally without sending a `declined` RSVP), or `#sync` to force-sync a local-only kind (e.g. a single `[birthday]`).
 - **External invites, Google Meet creation & RSVP (Strict Safety-Gate):**
   - **NEVER pass `--yes` without first showing the preview and getting explicit user confirmation** (external calendar servers send real invite/RSVP emails to third parties!).
   - Preview first:

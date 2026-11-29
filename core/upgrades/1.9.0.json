@@ -1,0 +1,5 @@
+{
+  "notes": [
+    "Atlas `1.9.0` adds the Hybrid Multi-Horizon Coach Capability Engine (5-epoch curves, Peak-Provenance, 3-pool daily detraining ODE, confounder-gated Submax-EF + intraday HR fusion, explicit `coach set-profile --working-cp`, and `coach sync --backfill-peaks`), <25 ms hook fast-path, `atlas.py pulse`, `atlas.py trace`, `atlas.py probe --diagnose`, `atlas.py check --tokens`, `raw_links` O(1) graph healing, Batched IMAP `FETCH`, and CalDAV DST/EXDATE/ETag hardening. Run `atlas.py index` and `atlas.py check --tokens` to inspect your updated token budget; cyclists/runners with >180d history can optionally run `atlas.py coach sync --backfill-peaks --execute` once."
+  ]
+}

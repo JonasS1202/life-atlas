@@ -21,7 +21,7 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 import importlib.util  # noqa: E402
-from atlas_lib import cal_engine  # noqa: E402
+from atlas_lib import cal_engine, cal_sync  # noqa: E402
 
 
 def _load_hook_for_brain(brain):
@@ -282,8 +282,11 @@ class UiCalUnit(unittest.TestCase):
                     "id": 999,
                     "date": today,
                     "sport": "cycling",
+                    "name": "CP Field Test 3m+20m",
+                    "device_watts": True,
                     "duration_min": 60,
                     "np_w": 295,
+                    "if": 0.95,
                     "avg_hr": 158,
                     "tss": 88.0,
                     "w_bal_min_pct": 18.4,
@@ -757,15 +760,15 @@ class UiCalUnit(unittest.TestCase):
             f"- [ ] {past_d} [todo] Overdue sync rollover task <!-- g:12345678 -->\n",
         )
         push_calls = []
-        orig_summary = hk.cal_sync.get_sync_ui_summary
-        orig_push = hk.cal_sync.auto_push_on_stop
-        hk.cal_sync.get_sync_ui_summary = lambda _b: {"enabled": True, "open_conflicts": 0, "auth_warnings": []}
-        hk.cal_sync.auto_push_on_stop = lambda b, timeout=4.0: push_calls.append((b, timeout))
+        orig_summary = cal_sync.get_sync_ui_summary
+        orig_push = cal_sync.auto_push_on_stop
+        cal_sync.get_sync_ui_summary = lambda _b: {"enabled": True, "open_conflicts": 0, "auth_warnings": []}
+        cal_sync.auto_push_on_stop = lambda b, timeout=4.0: push_calls.append((b, timeout))
         try:
             sess = hk.session_text(self.brain, "sess-rollover-push", skip_pull=True)
         finally:
-            hk.cal_sync.get_sync_ui_summary = orig_summary
-            hk.cal_sync.auto_push_on_stop = orig_push
+            cal_sync.get_sync_ui_summary = orig_summary
+            cal_sync.auto_push_on_stop = orig_push
         self.assertIn("Overdue rollover (policy=rollover_today)", sess)
         self.assertEqual(len(push_calls), 1)
 
@@ -835,6 +838,57 @@ class UiCalUnit(unittest.TestCase):
         self.assertFalse(cal_engine.consume_strava_oauth_state(self.brain, "wrong-state"))
         self.assertTrue(cal_engine.consume_strava_oauth_state(self.brain, st))
         self.assertFalse(cal_engine.consume_strava_oauth_state(self.brain, st))
+
+    def test_v190_canonical_parser_natural_weekdays_and_suggest_free_days_load(self):
+        """v1.9.0: canonical `parse_timeline_line`, natural weekdays + DD.MM.YYYY + junk rejection, and `suggest_free_days` todo/freebusy load."""
+        base_mon = dt.date(2026, 11, 16)  # Monday
+        self.assertEqual(cal_engine.parse_target_date("freitag", today=base_mon), "2026-11-20")
+        self.assertEqual(cal_engine.parse_target_date("Fri", today=base_mon), "2026-11-20")
+        self.assertEqual(cal_engine.parse_target_date("montag", today=base_mon), "2026-11-23")
+        self.assertEqual(cal_engine.parse_target_date("next wed", today=base_mon), "2026-11-18")
+        self.assertEqual(cal_engine.parse_target_date("nächste woche freitag", today=base_mon), "2026-11-27")
+        self.assertEqual(cal_engine.parse_target_date("05.12.2026", today=base_mon), "2026-12-05")
+        for bad_spec in ("2026-11-20xyz", "2026-11-20 extra", "05.12.2026abc", "montag junk", "32.01.2026"):
+            with self.assertRaises(ValueError, msg=f"Expected rejection for {bad_spec!r}"):
+                cal_engine.parse_target_date(bad_spec, today=base_mon)
+
+        # Canonical `parse_timeline_line` handles workouts, non-trailing UID, Jahrestag, yearly expansion
+        p_wko = cal_engine.parse_timeline_line(
+            "- [ ] 2026-11-20 17:30 [ride] Tempo (60m | Z3) <!-- g:ab12cd34 --> #sync @work",
+            rel="calendar/README.md", line_no=5, today=base_mon,
+        )
+        self.assertEqual(p_wko["kind"], "workout")
+        self.assertEqual(p_wko["subkind"], "cycling")
+        self.assertEqual(p_wko["sync_id"], "ab12cd34")
+        self.assertTrue(p_wko["force_sync"])
+        self.assertEqual(p_wko["layer_override"], "work")
+
+        p_ann = cal_engine.parse_timeline_line("- [ ] 2026-11-25 Hochzeitstag", rel="calendar/README.md", today=base_mon)
+        self.assertEqual((p_ann["kind"], p_ann["subkind"]), ("birthday", "anniversary"))
+
+        p_yr = cal_engine.parse_timeline_line(
+            "- [ ] yearly 12-05 Geburtstag Oma", rel="people/family.md", today=base_mon, expand_yearly=True
+        )
+        self.assertEqual(p_yr["start"], "2026-12-05")
+        self.assertTrue(p_yr["yearly"])
+
+        # `suggest_free_days`: accounts for `[todo]`/`[deadline]` load & ignores `freebusy: False` / excluded layers
+        items = [
+            # Tue Nov 17: heavily loaded with 3 todos + 1 deadline (score 5)
+            {"status": "open", "start": "2026-11-17", "end": "2026-11-17", "kind": "todo", "time": "10:00", "what": "T1"},
+            {"status": "open", "start": "2026-11-17", "end": "2026-11-17", "kind": "todo", "time": "", "what": "T2"},
+            {"status": "open", "start": "2026-11-17", "end": "2026-11-17", "kind": "deadline", "time": "", "what": "D1"},
+            {"status": "open", "start": "2026-11-17", "end": "2026-11-17", "kind": "todo", "time": "", "what": "T3"},
+            # Wed Nov 18: only a `freebusy: False` waste event & an excluded-layer blocked event -> effectively FREE (score 0)!
+            {"status": "open", "start": "2026-11-18", "end": "2026-11-18", "kind": "blocked", "freebusy": False, "what": "Abfall"},
+            {"status": "open", "start": "2026-11-18", "end": "2026-11-18", "kind": "blocked", "rel": "calendar/holidays.md", "what": "Note"},
+        ]
+        sugg = cal_engine.suggest_free_days(
+            items, today=base_mon, horizon_days=6, count=1, excluded_layers={"calendar/holidays.md"}
+        )
+        self.assertEqual(len(sugg), 1)
+        self.assertEqual(sugg[0]["date"], "2026-11-18")
+        self.assertEqual(sugg[0]["busy_count"], 0)
 
 
 if __name__ == "__main__":

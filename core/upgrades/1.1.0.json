@@ -1,5 +1,5 @@
 {
   "notes": [
-    "Open the upgraded local Atlas Hub via `python -I <ROOT>/brain/_atlas/tools/atlas.py calendar --view graph --open` to explore the interactive `🕸️ Brain Graph` (outlinks, backlinks with context, orphans, stale `verified:` rings, and unlinked mentions), toggle to-dos directly via checkboxes, and view the adaptive Simple-to-Pro Coach dashboard."
+    "Explore your brain's Knowledge Graph directly in chat via `python3 -I <ROOT>/brain/_atlas/tools/atlas.py graph <page>` (outlinks, backlinks with context, unlinked mentions), `atlas.py context <target>` (token-budgeted dossier), and `atlas.py check` (orphans, stale `verified:` dates, and token budget)."
   ]
 }
