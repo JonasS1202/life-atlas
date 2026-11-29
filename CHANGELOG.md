@@ -2,6 +2,12 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [2.0.1] - 2026-11-29
+
+- **Zero-Secret 1-Click Strava OAuth via Stateless Token Broker (`atlas_lib/cli_coach.py`, `atlas_lib/cal_engine.py`):**
+  - **Seamless 1-Click Connect & Zero-Re-Login Token Refresh:** Restored out-of-the-box 1-Click Strava OAuth (`atlas.py coach auth-strava` & `/strava-connect`) using the stateless server-side token broker (`DEFAULT_STRAVA_BROKER_URL = "https://bikecoa.ch/api/atlas/strava/token"`, mirroring Hammerhead Karoo's broker architecture) with **zero `client_secret` embedded in the repository**.
+  - **Full Backward Compatibility & BYO Override:** Existing `brain/_secrets/strava.env` installations without `STRAVA_CLIENT_SECRET` refresh seamlessly via the broker without re-logging in; users with their own Strava API app (`--client-id` + `--client-secret`) or custom `--broker-url` retain full override priority (`--broker-url off` disables the default broker).
+
 ## [2.0.0] - 2026-11-29
 
 - **Modular Core Architecture & 4-Signal RRF Retrieval (`atlas.py`, `atlas_lib/{frontmatter,cli_core,cli_cal,cli_coach,cli_update}.py`, `graph_engine.py`):**

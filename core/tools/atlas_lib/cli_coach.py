@@ -813,14 +813,24 @@ def _match_activities_to_calendar(brain, activities):
         return matched
 
 
+# Default 1-Click Strava OAuth App (stateless token broker; client_secret stays server-side)
+DEFAULT_STRAVA_CLIENT_ID = "91804"
+DEFAULT_STRAVA_BROKER_URL = "https://bikecoa.ch/api/atlas/strava/token"
+
+
 def _strava_oauth_config(brain, env_dict=None):
-    """Resolve BYO Strava OAuth credentials or optional Token Broker URL (never embedded secrets)."""
+    """Resolve Strava OAuth config (BYO app override -> custom/default stateless Token Broker; zero embedded secrets)."""
     env = env_dict if env_dict is not None else _load_strava_env(brain)
-    cid = (env.get("STRAVA_CLIENT_ID") or os.environ.get("ATLAS_STRAVA_CLIENT_ID") or "").strip()
+    cid_raw = (env.get("STRAVA_CLIENT_ID") or os.environ.get("ATLAS_STRAVA_CLIENT_ID") or "").strip()
     csec = (env.get("STRAVA_CLIENT_SECRET") or os.environ.get("ATLAS_STRAVA_CLIENT_SECRET") or "").strip()
-    broker = (env.get("STRAVA_BROKER_URL") or os.environ.get("ATLAS_STRAVA_BROKER_URL") or "").strip()
-    mode = "byo" if (cid and csec) else ("broker" if broker else "unconfigured")
-    return {"client_id": cid, "client_secret": csec, "broker_url": broker, "mode": mode}
+    if cid_raw and csec:
+        return {"client_id": cid_raw, "client_secret": csec, "broker_url": "", "mode": "byo"}
+    broker_raw = (env.get("STRAVA_BROKER_URL") or os.environ.get("ATLAS_STRAVA_BROKER_URL") or "").strip()
+    if broker_raw.lower() in ("none", "off", "disabled"):
+        return {"client_id": cid_raw, "client_secret": "", "broker_url": "", "mode": "unconfigured"}
+    broker = broker_raw or DEFAULT_STRAVA_BROKER_URL
+    cid = cid_raw or DEFAULT_STRAVA_CLIENT_ID
+    return {"client_id": cid, "client_secret": "", "broker_url": broker, "mode": "broker"}
 
 
 def _strava_refresh_if_needed(brain, env_dict):

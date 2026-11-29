@@ -1765,6 +1765,7 @@ if TOOLS_DIR not in sys.path:
 
 def _get_strava_cid():
     p = os.path.join(BRAIN_DIR, "_secrets", "strava.env")
+    broker_override = (os.environ.get("ATLAS_STRAVA_BROKER_URL") or "").strip().lower()
     if os.path.isfile(p):
         try:
             with open(p, encoding="utf-8") as fh:
@@ -1774,9 +1775,16 @@ def _get_strava_cid():
                         v = s.split("=", 1)[1].strip().strip("\\"'")
                         if v:
                             return v
+                    elif s.startswith("STRAVA_BROKER_URL="):
+                        broker_override = s.split("=", 1)[1].strip().strip("\\"'").lower()
         except OSError:
             pass
-    return (os.environ.get("ATLAS_STRAVA_CLIENT_ID") or "").strip()
+    env_cid = (os.environ.get("ATLAS_STRAVA_CLIENT_ID") or "").strip()
+    if env_cid:
+        return env_cid
+    if broker_override in ("none", "off", "disabled"):
+        return ""
+    return "91804"
 
 def _result_page(title, heading, detail, ok=True):
     col = "#34d399" if ok else "#f43f5e"

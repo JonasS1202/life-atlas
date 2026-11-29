@@ -97,7 +97,21 @@ class UiCalUnit(unittest.TestCase):
             with open(pid_file, encoding="utf-8") as pf:
                 self.assertEqual(int(pf.read().strip()), proc.pid)
 
-            # 2a. /strava-connect WITHOUT strava.env -> HTTP 200 setup page (no hardcoded client_id!)
+            # 2a. /strava-connect WITHOUT strava.env -> 302 1-Click default broker redirect (public client_id + CSRF state, zero secrets!)
+            try:
+                opener.open(f"{base_url}/strava-connect", timeout=3)
+                self.fail("Expected 302 redirect on /strava-connect (default 1-click broker)")
+            except urllib.error.HTTPError as e:
+                with e:
+                    self.assertEqual(e.code, 302)
+                    loc_def = e.headers.get("Location", "")
+                    self.assertIn("strava.com/oauth/authorize", loc_def)
+                    self.assertIn("client_id=91804", loc_def)
+                    self.assertIn("&state=", loc_def)
+                    self.assertIn(f"127.0.0.1%3A{bound_port}%2Fstrava-callback", loc_def)
+
+            # 2b. /strava-connect WITH STRAVA_BROKER_URL=off and no client_id -> HTTP 200 setup page
+            _write_file(os.path.join(self.brain, "_secrets", "strava.env"), "STRAVA_BROKER_URL=off\n")
             with urllib.request.urlopen(f"{base_url}/strava-connect", timeout=3) as resp:
                 self.assertEqual(resp.status, 200)
                 body_s = resp.read().decode("utf-8")
@@ -105,7 +119,7 @@ class UiCalUnit(unittest.TestCase):
                 self.assertIn("auth-strava", body_s)
                 self.assertNotIn("strava.com/oauth/authorize", body_s)
 
-            # 2b. /strava-connect WITH strava.env -> 302 redirect with user's client_id + CSRF state
+            # 2c. /strava-connect WITH custom strava.env -> 302 redirect with user's client_id + CSRF state
             _write_file(os.path.join(self.brain, "_secrets", "strava.env"), "STRAVA_CLIENT_ID=55555\n")
             try:
                 opener.open(f"{base_url}/strava-connect", timeout=3)
