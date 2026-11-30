@@ -984,6 +984,60 @@ class UiCalUnit(unittest.TestCase):
         self.assertIn("[STALE]", md)
         self.assertIn("Kollision mit `[blocked]`-Tagen", md)
 
+    def test_v203_reentrant_brain_write_lock_and_gcal_save_no_deadlock(self):
+        """v2.0.3: nested brain_write_lock (e.g. gcal token refresh inside cal_sync) must be re-entrant without self-deadlock."""
+        import importlib.util
+        import time as _time
+        from atlas_lib import gcal_provider
+
+        t0 = _time.monotonic()
+        with cal_engine.brain_write_lock(self.brain, timeout=0.5):
+            # Exact production path: cal_sync holds brain_write_lock while OAuth token refresh calls save_gcal_env()
+            env_path = gcal_provider.save_gcal_env(
+                self.brain,
+                {"GCAL_ACCOUNTS": "personal", "GCAL_PERSONAL_EMAIL": "user@example.com"},
+            )
+            self.assertTrue(os.path.isfile(env_path))
+            # Deeper nesting + inner exception must preserve outer lock and clean up depth counter
+            with self.assertRaises(RuntimeError):
+                with cal_engine.brain_write_lock(self.brain, timeout=0.5):
+                    raise RuntimeError("inner-boom")
+            # Still inside outer lock: another nested entry works immediately
+            with cal_engine.brain_write_lock(self.brain, timeout=0.5):
+                loaded = gcal_provider.load_gcal_env(self.brain)
+                self.assertEqual(loaded.get("GCAL_PERSONAL_EMAIL"), "user@example.com")
+        elapsed = _time.monotonic() - t0
+        self.assertLess(elapsed, 0.4, f"Nested brain_write_lock took too long ({elapsed:.2f}s)")
+
+        # After outer exit, depth counter is clean and an external FD lock still raises TimeoutError
+        if os.name != "nt":
+            import fcntl
+            lock_path = os.path.join(self.brain, "_atlas", "cache", ".todo.lock")
+            with open(lock_path, "a+") as holder:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        with cal_engine.brain_write_lock(self.brain, timeout=0.12):
+                            pass
+                finally:
+                    fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+        # Also verify atlas_hook._state_lock is re-entrant in the same thread without spinning
+        hook_path = os.path.join(REPO, "core", "hooks", "atlas_hook.py")
+        spec = importlib.util.spec_from_file_location("_test_atlas_hook_v203", hook_path)
+        hook_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook_mod)
+        old_state = hook_mod.STATE
+        try:
+            hook_mod.STATE = os.path.join(self.brain, "_atlas", "state.json")
+            t1 = _time.monotonic()
+            with hook_mod._state_lock():
+                with hook_mod._state_lock():
+                    pass
+            self.assertLess(_time.monotonic() - t1, 0.4, "Nested _state_lock must not self-deadlock")
+        finally:
+            hook_mod.STATE = old_state
+
 
 if __name__ == "__main__":
     unittest.main()

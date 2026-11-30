@@ -2,6 +2,12 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [2.0.3] - 2026-11-30
+
+- **Re-Entrant File Lock Fix for Calendar Sync & Hook State (`atlas_lib/cal_engine.py`, `core/hooks/atlas_hook.py`):**
+  - **Eliminated Self-Deadlock During OAuth Token Refresh (`brain_write_lock`):** `cal_sync` holds `cal_engine.brain_write_lock(brain)` across pull/push cycles; when an expired Google OAuth access token refreshed inside sync, `gcal_provider.save_gcal_env()` re-entered `brain_write_lock()` in the same thread, opening a second file descriptor on `.todo.lock` and deadlocking against its own `fcntl.flock`/`msvcrt.locking` lock until the 5.00 s `TimeoutError` aborted sync (`stop.cal_sync_push` / `prompt.cal_sync`). `brain_write_lock()` now tracks per-thread re-entrancy depth keyed by canonical lock path (`threading.local()`), reusing the held OS lock for nested calls while preserving full cross-thread and cross-process mutual exclusion.
+  - **Matching Re-Entrancy Guard in Hook State Lock (`atlas_hook._state_lock`):** Applied the same per-thread re-entrancy depth guard to `_state_lock()` around `state.lock` so nested hook state operations can never stall or self-deadlock.
+
 ## [2.0.2] - 2026-11-29
 
 - **Google Health API v4 OAuth Scope Isolation & Fail-Fast 403 Diagnostics (`atlas_lib/coach_connectors.py`, `atlas_lib/gcal_provider.py`, `atlas_lib/cli_coach.py`):**

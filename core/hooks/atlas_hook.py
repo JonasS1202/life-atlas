@@ -503,19 +503,35 @@ TODO_RX = re.compile(
 # ---------------------------------------------------------------- small helpers
 
 _STATE_THREAD_LOCK = threading.RLock()
+_STATE_LOCK_STATE = threading.local()
 _PROBE_ERRORS = []
 
 
 @contextlib.contextmanager
 def _state_lock():
-    """Cross-platform advisory file lock around `state.json` read-modify-write (fail-open)."""
+    """Cross-platform re-entrant advisory file lock around `state.json` read-modify-write (fail-open)."""
     lock_fh = None
     locked_mode = None
+    lock_key = None
     with _STATE_THREAD_LOCK:
         try:
             state_dir = os.path.dirname(STATE)
             os.makedirs(state_dir, exist_ok=True)
             lock_path = os.path.join(state_dir, "state.lock")
+            lock_key = os.path.normcase(os.path.realpath(lock_path))
+            held = getattr(_STATE_LOCK_STATE, "depths", None)
+            if held is None:
+                held = {}
+                _STATE_LOCK_STATE.depths = held
+            if held.get(lock_key, 0) > 0:
+                held[lock_key] += 1
+                try:
+                    yield
+                finally:
+                    held[lock_key] -= 1
+                    if held[lock_key] <= 0:
+                        held.pop(lock_key, None)
+                return
             lock_fh = open(lock_path, "a+b")
             if os.name == "nt":
                 import msvcrt
@@ -547,9 +563,15 @@ def _state_lock():
                 except OSError:
                     pass
                 lock_fh = None
+        if lock_key is not None and locked_mode is not None:
+            held[lock_key] = 1
         try:
             yield
         finally:
+            if lock_key is not None and locked_mode is not None:
+                held[lock_key] = held.get(lock_key, 1) - 1
+                if held[lock_key] <= 0:
+                    held.pop(lock_key, None)
             if lock_fh is not None:
                 try:
                     if locked_mode == "nt":

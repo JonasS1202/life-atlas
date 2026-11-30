@@ -27,6 +27,7 @@ OAUTH_SERVER_HEALTH_TOKEN = b"atlas-oauth-v8"
 CAL_SERVER_HEALTH_TOKEN = OAUTH_SERVER_HEALTH_TOKEN
 
 _THREAD_WRITE_LOCK = threading.RLock()
+_THREAD_WRITE_LOCK_STATE = threading.local()
 _CHECKBOX_LINE_RX = re.compile(r"^(\s*(?:[-*+]|\d+\.)?\s*)\[([ xX-])\](\s+.*)$")
 _FENCE_RX = re.compile(r"^\s*(`{3,}|~{3,})")
 _SYNC_MARKER_RX = re.compile(r"\s*<!--\s*g:[A-Za-z0-9_-]{4,24}\s*-->\s*")
@@ -303,7 +304,7 @@ def _is_readonly_calendar_md(lines):
 
 @contextlib.contextmanager
 def brain_write_lock(brain, timeout=5.0):
-    """Serialize read-modify-write calendar/to-do mutations across threads and processes (stdlib only, bounded timeout)."""
+    """Serialize read-modify-write calendar/to-do mutations across threads and processes (re-entrant per thread, stdlib only, bounded timeout)."""
     lock_fh = None
     locked_mode = None
     eff_timeout = max(0.05, float(timeout))
@@ -312,6 +313,20 @@ def brain_write_lock(brain, timeout=5.0):
         cache_dir = os.path.join(brain, "_atlas", "cache")
         os.makedirs(cache_dir, exist_ok=True)
         lock_path = os.path.join(cache_dir, ".todo.lock")
+        lock_key = os.path.normcase(os.path.realpath(lock_path))
+        held = getattr(_THREAD_WRITE_LOCK_STATE, "depths", None)
+        if held is None:
+            held = {}
+            _THREAD_WRITE_LOCK_STATE.depths = held
+        if held.get(lock_key, 0) > 0:
+            held[lock_key] += 1
+            try:
+                yield
+            finally:
+                held[lock_key] -= 1
+                if held[lock_key] <= 0:
+                    held.pop(lock_key, None)
+            return
         lock_fh = open(lock_path, "a+b")
         try:
             if os.name == "nt":
@@ -354,9 +369,13 @@ def brain_write_lock(brain, timeout=5.0):
             except OSError:
                 pass
             raise
+        held[lock_key] = 1
         try:
             yield
         finally:
+            held[lock_key] = held.get(lock_key, 1) - 1
+            if held[lock_key] <= 0:
+                held.pop(lock_key, None)
             try:
                 if locked_mode == "nt":
                     import msvcrt
