@@ -3715,6 +3715,160 @@ class ReleaseV200(AtlasCase):
         self.assertEqual(saved["STRAVA_ACCESS_TOKEN"], "fresh_access_tok_999")
         self.assertEqual(saved["STRAVA_REFRESH_TOKEN"], "fresh_refresh_tok_999")
 
+    def test_v205_pre_tool_use_ascii_json_and_writable_atlas_subpaths(self):
+        """PreToolUse emits pure-ASCII JSON (safe on Windows cp1252 / protojson) and allows _atlas/memory + migration plans."""
+        hook_py = os.path.join(self.brain, "_atlas", "hooks", "atlas_hook.py")
+
+        def run_ptu_bytes(agent, payload_obj, extra_env=None):
+            env = dict(os.environ)
+            env.pop("ATLAS_PROBE", None)
+            if extra_env:
+                env.update(extra_env)
+            return subprocess.run(
+                [sys.executable, "-I", hook_py, agent, "pre_tool_use"],
+                input=json.dumps(payload_obj).encode("utf-8"),
+                capture_output=True,
+                cwd=self.root,
+                env=env,
+            )
+
+        # 1. Pure-ASCII JSON encoding on deny (prevents Windows cp1252 0xA7 invalid UTF-8 crash in Antigravity protojson)
+        for agent, payload, expected_sub in (
+            (
+                "antigravity",
+                {"hookEventName": "PreToolUse",
+                 "toolCall": {"id": "a1", "name": "write_file",
+                              "args": {"Path": os.path.join(self.brain, "_atlas", "charter.md"), "Content": "x"}},
+                 "workspacePaths": [self.root]},
+                "Charter §2",
+            ),
+            (
+                "claude",
+                {"hook_event_name": "PreToolUse", "tool_name": "Read",
+                 "tool_input": {"file_path": os.path.join(self.brain, "_secrets", "mail.env")},
+                 "cwd": self.root},
+                "Charter §4",
+            ),
+        ):
+            r = run_ptu_bytes(agent, payload, extra_env={"LC_ALL": "C", "LANG": "C"})
+            self.assertEqual(r.returncode, 0, msg=r.stderr)
+            self.assertTrue(r.stdout.isascii(), msg=f"Non-ASCII bytes in PreToolUse stdout: {r.stdout!r}")
+            self.assertIn(b"\\u00a7", r.stdout)
+            parsed = json.loads(r.stdout.decode("utf-8"))
+            if agent == "antigravity":
+                self.assertEqual(parsed.get("decision"), "deny")
+                self.assertIn(expected_sub, parsed.get("reason", ""))
+            else:
+                hso = parsed.get("hookSpecificOutput", {})
+                self.assertEqual(hso.get("permissionDecision"), "deny")
+                self.assertIn(expected_sub, hso.get("permissionDecisionReason", ""))
+
+        # Calendar Guard with Unicode filename also emits strictly ASCII JSON
+        today_s = dt.date.today().isoformat()
+        cal_u = os.path.join(self.brain, "calendar", "geburtstäge.md")
+        self.page(
+            "calendar/geburtstäge.md",
+            "---\nsummary: Cal\ntags: [atlas, calendar]\n---\n# Cal\n\n## Timeline\n\n"
+            f"- [ ] {today_s} [todo] Task A\n- [ ] {today_s} [todo] Task B\n",
+        )
+        r_cal_u = run_ptu_bytes("antigravity", {
+            "hookEventName": "PreToolUse",
+            "toolCall": {"id": "c1", "name": "write_file", "args": {"Path": cal_u, "Content": "# Empty\n"}},
+            "workspacePaths": [self.root],
+        })
+        self.assertTrue(r_cal_u.stdout.isascii(), msg=f"Non-ASCII calendar deny: {r_cal_u.stdout!r}")
+        self.assertEqual(json.loads(r_cal_u.stdout.decode("utf-8")).get("decision"), "deny")
+
+        # 2. Legitimate agent-writable paths under brain/_atlas/:
+        #    - _atlas/migrations/<run>/plan.json, progress.md, mapping.md (move.md / sort.md / INSTALL.md)
+        #    - _atlas/memory/MEMORY.md (explicitly Grown in Charter §2)
+        allowed_rel_paths = [
+            os.path.join("_atlas", "migrations", "2026-12-01_insurance-pdfs", "plan.json"),
+            os.path.join("_atlas", "migrations", "2026-12-01_install", "progress.md"),
+            os.path.join("_atlas", "migrations", "2026-12-01_install", "mapping.md"),
+            os.path.join("_atlas", "memory", "MEMORY.md"),
+            os.path.join("_atlas", "memory", "notes", "scratch.md"),
+        ]
+        for rel_p in allowed_rel_paths:
+            full_p = os.path.join(self.brain, rel_p)
+            r_ag = run_ptu_bytes("antigravity", {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"id": "ok", "name": "write_file", "args": {"Path": full_p, "Content": "{}"}},
+                "workspacePaths": [self.root],
+            })
+            self.assertEqual(json.loads(r_ag.stdout.decode("utf-8")).get("decision"), "allow", msg=f"Should allow AG write: {rel_p}")
+            r_cl = run_ptu_bytes("claude", {
+                "hook_event_name": "PreToolUse", "tool_name": "Edit",
+                "tool_input": {"file_path": full_p}, "cwd": self.root,
+            })
+            self.assertEqual(json.loads(r_cl.stdout.decode("utf-8")), {}, msg=f"Should allow Claude edit: {rel_p}")
+
+        # 3. Protected paths inside _atlas/ (including journals, rollback backups, conflicts, traversal, symlinks) MUST stay blocked
+        blocked_rel_paths = [
+            os.path.join("_atlas", "charter.md"),
+            os.path.join("_atlas", "tools", "atlas.py"),
+            os.path.join("_atlas", "state.json"),
+            os.path.join("_atlas", "cache", "index.sqlite"),
+            os.path.join("_atlas", "migrations", "2026-12-01_insurance-pdfs", "journal.jsonl"),
+            os.path.join("_atlas", "migrations", "2026-12-01_update", "wiring-backup", "hooks.json"),
+            os.path.join("_atlas", "migrations", "2026-12-01_update", "grown-backup", "coach", "profile.md"),
+            os.path.join("_atlas", "migrations", "2026-12-01_update", "backup", "charter.md"),
+            os.path.join("_atlas", "migrations", "2026-12-01_update", "conflicts", "charter.md"),
+            os.path.join("_atlas", "migrations", "2026-12-01_sort", "..", "..", "charter.md"),
+        ]
+        for rel_p in blocked_rel_paths:
+            full_p = os.path.join(self.brain, rel_p)
+            r_ag = run_ptu_bytes("antigravity", {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"id": "no", "name": "write_file", "args": {"Path": full_p, "Content": "x"}},
+                "workspacePaths": [self.root],
+            })
+            self.assertTrue(r_ag.stdout.isascii())
+            self.assertEqual(json.loads(r_ag.stdout.decode("utf-8")).get("decision"), "deny", msg=f"Should deny AG write: {rel_p}")
+
+        # Symlink escape from _atlas/memory/ -> _atlas/charter.md MUST stay blocked
+        mem_dir = os.path.join(self.brain, "_atlas", "memory")
+        os.makedirs(mem_dir, exist_ok=True)
+        esc_link = os.path.join(mem_dir, "escape_charter.md")
+        try:
+            os.symlink(os.path.join(self.brain, "_atlas", "charter.md"), esc_link)
+            has_symlink = True
+        except (OSError, NotImplementedError):
+            has_symlink = False
+        if has_symlink:
+            r_sym = run_ptu_bytes("antigravity", {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"id": "sym", "name": "write_file", "args": {"Path": esc_link, "Content": "x"}},
+                "workspacePaths": [self.root],
+            })
+            self.assertEqual(json.loads(r_sym.stdout.decode("utf-8")).get("decision"), "deny")
+
+        # 4. Shell commands: non-destructive writes to plan/memory allowed; destructive/journal/backup/core ops denied
+        for cmd in (
+            "echo '{}' > brain/_atlas/migrations/2026-12-01_sort/plan.json",
+            "cp progress.md brain/_atlas/migrations/2026-12-01_install/progress.md",
+            "echo note >> brain/_atlas/memory/MEMORY.md",
+        ):
+            r_ok = run_ptu_bytes("antigravity", {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "workspacePaths": [self.root],
+            })
+            self.assertEqual(json.loads(r_ok.stdout.decode("utf-8")).get("decision"), "allow", msg=f"Should allow shell: {cmd}")
+
+        for cmd in (
+            "rm -rf brain/_atlas/migrations/2026-12-01_sort",
+            "echo x > brain/_atlas/migrations/2026-12-01_sort/journal.jsonl",
+            "echo x > brain/_atlas/migrations/2026-12-01_sort/../../charter.md",
+            "cp evil.json brain/_atlas/migrations/2026-12-01_update/wiring-backup/hooks.json",
+            "python3 -c \"import os; os.remove('brain/_atlas/migrations/2026-12-01_sort/journal.jsonl')\"",
+        ):
+            r_no = run_ptu_bytes("antigravity", {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "workspacePaths": [self.root],
+            })
+            self.assertTrue(r_no.stdout.isascii())
+            self.assertEqual(json.loads(r_no.stdout.decode("utf-8")).get("decision"), "deny", msg=f"Should deny shell: {cmd}")
+
 
 if __name__ == "__main__":
     os.makedirs(BASE_DIR, exist_ok=True)

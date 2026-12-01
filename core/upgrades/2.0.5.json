@@ -1,0 +1,5 @@
+{
+  "notes": [
+    "Atlas `2.0.5` fixes the Windows `PreToolUse` UTF-8/cp1252 crash (`encode_basestring_ascii` pure-ASCII JSON output so Antigravity's `protojson` parser never fails on `§` or Unicode characters), aligns the Charter §2 guard to permit writes to Grown `_atlas/memory/` and non-journal/non-backup `_atlas/migrations/` files (e.g. `plan.json` for `/atlas-sort` and `move.md`), makes shell sub-command splitting quote-aware, and validates pure-ASCII deny JSON in `atlas.py probe`."
+  ]
+}

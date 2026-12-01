@@ -1199,19 +1199,24 @@ def cmd_probe(args):
             sample["cwd" if agent == "claude" else "workspacePaths"] = fwd(root) if agent == "claude" else [fwd(root)]
             t0 = time.monotonic()
             try:
-                res = subprocess.run(cmd, shell=True, input=json.dumps(sample), capture_output=True, text=True,
-                                     timeout=30, cwd=root, encoding="utf-8", errors="replace",
-                                     env=dict(os.environ, ATLAS_PROBE="1"))
+                res = subprocess.run(cmd, shell=True, input=json.dumps(sample).encode("utf-8"), capture_output=True,
+                                     timeout=30, cwd=root, env=dict(os.environ, ATLAS_PROBE="1"))
             except subprocess.TimeoutExpired:
                 say(f"FAIL {agent} {ev}: timeout")
                 ok = False
                 continue
             ms = int((time.monotonic() - t0) * 1000)
-            out = res.stdout.strip()
-            err = res.stderr.strip()
+            raw_out = res.stdout or b""
+            err = (res.stderr or b"").decode("utf-8", errors="replace").strip()
             parsed = None
             valid = (res.returncode == 0) and (not err)
             fail_why = []
+            try:
+                out = raw_out.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                out = raw_out.decode("utf-8", errors="replace").strip()
+                valid = False
+                fail_why.append(f"invalid UTF-8 on stdout: {exc}")
             if res.returncode != 0:
                 fail_why.append(f"exit {res.returncode}")
             if err:
@@ -1231,6 +1236,39 @@ def cmd_probe(args):
                 if not isinstance(parsed, dict) or parsed.get("decision") != "allow":
                     valid = False
                     fail_why.append("missing 'decision: allow' for benign PreToolUse probe")
+            if ev == "pre_tool_use" and valid:
+                charter_p = fwd(os.path.join(brain, "_atlas", "charter.md"))
+                deny_sample = (
+                    {"hookEventName": "PreToolUse", "conversationId": "probe",
+                     "toolCall": {"id": "probe-deny", "name": "write_file", "args": {"Path": charter_p, "Content": "x"}},
+                     "workspacePaths": [fwd(root)]}
+                    if agent == "antigravity"
+                    else {"hook_event_name": "PreToolUse", "tool_name": "Write",
+                          "tool_input": {"file_path": charter_p, "content": "x"}, "cwd": fwd(root), "session_id": "probe"}
+                )
+                try:
+                    dres = subprocess.run(cmd, shell=True, input=json.dumps(deny_sample).encode("utf-8"),
+                                          capture_output=True, timeout=30, cwd=root, env=dict(os.environ, ATLAS_PROBE="1"))
+                    draw = dres.stdout or b""
+                    derr = (dres.stderr or b"").decode("utf-8", errors="replace").strip()
+                    if dres.returncode != 0 or derr:
+                        valid = False
+                        fail_why.append(f"deny probe failed (exit {dres.returncode}): {derr[:160]}")
+                    elif not draw.isascii():
+                        valid = False
+                        fail_why.append("deny probe emitted non-ASCII bytes (unsafe on Windows cp1252)")
+                    else:
+                        dp = json.loads(draw.decode("utf-8"))
+                        dec_ok = (
+                            (dp.get("decision") == "deny") if agent == "antigravity"
+                            else (dp.get("hookSpecificOutput", {}).get("permissionDecision") == "deny")
+                        )
+                        if not dec_ok:
+                            valid = False
+                            fail_why.append("deny probe did not return deny for brain/_atlas/charter.md")
+                except Exception as exc:
+                    valid = False
+                    fail_why.append(f"deny probe error: {exc}")
             ok &= valid
             detail = "" if valid else " -> " + ("; ".join(fail_why) or (out or err)[:300])
             say(f"{'OK  ' if valid else 'FAIL'} {agent}:{scope} {ev}: exit {res.returncode}, {ms} ms, "

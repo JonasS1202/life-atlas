@@ -2,6 +2,13 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [2.0.5] - 2026-12-01
+
+- **Windows `PreToolUse` UTF-8 Crash Fix & `_atlas/` Writable-Subpath Alignment (`core/hooks/atlas_hook.py`, `atlas_lib/cli_core.py`, `core/adapters.md`):**
+  - **Pure-ASCII JSON Output in `_emit_pre_tool_use()` (Fixes Antigravity `protojson` Crash on Windows):** Replaced `_json.encode_basestring()` with `_json.encode_basestring_ascii()` (with `json.dumps(..., ensure_ascii=True)` fallback) so non-ASCII characters in deny reasons (such as `§` in `"Charter §2 Guard"` / `"Charter §4 Guard"` or Unicode filenames in Calendar Guard) are always emitted as pure 7-bit ASCII `\uXXXX` escapes instead of raw `cp1252` bytes (e.g. `0xA7`) that caused Go's `protojson` parser in Antigravity on Windows to abort the turn (`invalid UTF-8 in string`).
+  - **Allow Legitimate Agent Writes to `_atlas/memory/` & `_atlas/migrations/` Plans (`check_pre_tool_use` & `_ptu_check_shell`):** Fixed the contradiction between the Charter §2 `PreToolUse` guard and `move.md` / `sort.md` / `INSTALL.md` / Charter §2 Grown rules. Agents can now write and edit `brain/_atlas/memory/...` (explicitly Grown in Charter §2) and planning/install files under `brain/_atlas/migrations/<run>/...` (such as `plan.json`, `progress.md`, `mapping.md`) via file tools or non-destructive shell commands, while core `_atlas/` files, undo journals (`*.jsonl`), rollback backups (`backup/`, `*-backup/`), `conflicts/`, path traversals, symlink escapes, and destructive shell ops (`rm`/`rmdir`/`mv`/`unlink`/`rmtree`) remain strictly blocked.
+  - **Quote-Aware Shell Splitting & Strict UTF-8/ASCII `probe` Check:** Made `_ptu_split_shell_subs()` quote-aware so semicolons/pipes inside quoted `python -c "..."` payloads are no longer split prematurely, and hardened `atlas.py probe` to validate strict UTF-8 output on all hooks plus pure-ASCII JSON on a read-only `PreToolUse` deny probe.
+
 ## [2.0.4] - 2026-12-01
 
 - **Legacy Coach Profile Neutralization & Privacy Hardening (`atlas_lib/coach_engine.py`, `atlas_lib/cli_update.py`, `tests/`):**

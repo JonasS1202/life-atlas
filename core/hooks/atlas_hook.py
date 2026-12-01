@@ -56,9 +56,19 @@ def _ptu_split_shell_subs(cmd_low):
     cur = []
     i = 0
     n = len(cmd_low)
+    quote = ""
     while i < n:
         ch = cmd_low[i]
-        if ch in (";", "\n"):
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = ""
+            i += 1
+        elif ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+            i += 1
+        elif ch in (";", "\n"):
             parts.append("".join(cur))
             cur = []
             i += 1
@@ -83,6 +93,50 @@ def _ptu_has_seg(text, seg):
         t = tok.strip("()[]{}<>.,;:")
         if t == seg or t.startswith(seg + "/") or ("/" + seg + "/") in t or t.endswith("/" + seg):
             return True
+    return False
+
+
+def _ptu_is_writable_atlas_rel(rel_path):
+    """Return True if `rel_path` (relative to `brain/_atlas/`) is legitimately agent-writable.
+
+    Allows:
+    - `memory/...` (explicitly classified as Grown in Charter §2, e.g. `MEMORY.md`)
+    - `migrations/...` plan/install files (e.g. `<run>/plan.json`, `progress.md`, `mapping.md`),
+      while keeping undo journals (`*.jsonl`) and rollback/conflict folders (`backup`, `*-backup`,
+      `conflicts`) strictly protected.
+    """
+    rel = (rel_path or "").replace("\\", "/").strip().lstrip("/").lower()
+    if not rel or rel == ".":
+        return False
+    segs = [seg for seg in rel.split("/") if seg and seg != "."]
+    if not segs or ".." in segs:
+        return False
+    head = segs[0]
+    if head == "memory":
+        return len(segs) >= 2
+    if head == "migrations":
+        if len(segs) < 2:
+            return False
+        if any(seg in ("backup", "conflicts") or seg.endswith("-backup") for seg in segs[1:]):
+            return False
+        if segs[-1].endswith(".jsonl"):
+            return False
+        return True
+    return False
+
+
+def _ptu_has_protected_atlas_seg(text):
+    for tok in text.replace('"', " ").replace("'", " ").replace("=", " ").split():
+        t = tok.strip("()[]{}<>.,;:")
+        if t == "_atlas" or t.endswith("/_atlas"):
+            return True
+        if t.startswith("_atlas/"):
+            if not _ptu_is_writable_atlas_rel(t[7:]):
+                return True
+        elif "/_atlas/" in t:
+            after = t.split("/_atlas/", 1)[1]
+            if not _ptu_is_writable_atlas_rel(after):
+                return True
     return False
 
 
@@ -123,26 +177,38 @@ def _ptu_check_shell(cmd_str):
             if _git_sub not in ("ls-files", "check-ignore", "status"):
                 return ("Charter §4 Guard: Direct shell access to brain/_secrets/ or OS/browser credential "
                         "stores is blocked. Use sanctioned Atlas CLI commands instead.")
-        # Charter §2: shell writes/deletions inside brain/_atlas/ (read & atlas.py CLI remain allowed)
+        # Charter §2: shell writes/deletions inside brain/_atlas/ (read, atlas.py CLI, and
+        # non-destructive writes to `_atlas/memory/` & non-journal/non-backup `_atlas/migrations/` remain allowed)
         if _ptu_has_seg(s, "_atlas"):
             if ">" in s:
                 for redir in s.split(">")[1:]:
                     rt = redir.lstrip("> ").strip()
-                    if rt and not rt.startswith(("&1", "&2", "/dev/null")) and _ptu_has_seg(rt.split()[0], "_atlas"):
+                    if rt and not rt.startswith(("&1", "&2", "/dev/null")) and _ptu_has_protected_atlas_seg(rt.split()[0]):
                         return ("Charter §2 Guard: Direct shell write to brain/_atlas/ is blocked. "
                                 "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
-            if prog in ("rm", "rmdir", "mv", "touch", "truncate", "dd", "tee", "chmod", "chown", "install", "patch"):
+            if prog in ("rm", "rmdir", "mv", "truncate", "dd", "chmod", "chown", "install", "patch"):
                 if any(_ptu_has_seg(a, "_atlas") for a in args):
                     return ("Charter §2 Guard: Direct modification of brain/_atlas/ is blocked. "
                             "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
-            if prog in ("cp", "ln") and len(args) >= 2 and _ptu_has_seg(args[-1], "_atlas"):
-                return ("Charter §2 Guard: Copying/linking into brain/_atlas/ is blocked. "
+            if prog in ("touch", "tee"):
+                if any(_ptu_has_protected_atlas_seg(a) for a in args):
+                    return ("Charter §2 Guard: Direct modification of brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            if prog == "ln" and len(args) >= 2 and _ptu_has_seg(args[-1], "_atlas"):
+                return ("Charter §2 Guard: Linking into brain/_atlas/ is blocked. "
+                        "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            if prog == "cp" and len(args) >= 2 and _ptu_has_protected_atlas_seg(args[-1]):
+                return ("Charter §2 Guard: Copying into brain/_atlas/ is blocked. "
                         "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
             if prog in ("sed", "perl") and any(a == "-i" or a.startswith("-i") for a in args):
-                return ("Charter §2 Guard: In-place edit of brain/_atlas/ is blocked. "
-                        "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+                if _ptu_has_protected_atlas_seg(s):
+                    return ("Charter §2 Guard: In-place edit of brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
             if prog in ("python", "python3", "py", "node", "bash", "sh") and ("-c" in args or "-e" in args):
-                if any(w in s for w in ("open(", "write_text", "write_bytes", "unlink", "rmtree", "shutil.", "os.remove", "fs.write")):
+                if any(w in s for w in ("unlink", "rmtree", "os.remove")):
+                    return ("Charter §2 Guard: Inline script deletion in brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+                if any(w in s for w in ("open(", "write_text", "write_bytes", "shutil.", "fs.write")) and _ptu_has_protected_atlas_seg(s):
                     return ("Charter §2 Guard: Inline script write to brain/_atlas/ is blocked. "
                             "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
     return None
@@ -211,9 +277,14 @@ def check_pre_tool_use(agent, data, brain_dir=None):
                     "Use sanctioned Atlas CLI commands (e.g. `atlas.py mail|cal|coach`) instead.")
         if any(_ptu_is_under(cand, cr) for cr in cred_roots) or os.path.basename(cand).lower() in browser_dbs:
             return "Charter §4 Guard: Direct access to OS/browser credential stores is blocked."
-        if (is_write or is_edit) and any(_ptu_is_under(cand, ar) for ar in atlas_roots):
-            return ("Charter §2 Guard: Direct modification of brain/_atlas/ is blocked. "
-                    "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+        if is_write or is_edit:
+            for ar in atlas_roots:
+                if _ptu_is_under(cand, ar):
+                    rel_a = cand[len(ar) + len(os.sep):] if len(cand) > len(ar) else ""
+                    if not _ptu_is_writable_atlas_rel(rel_a):
+                        return ("Charter §2 Guard: Direct modification of brain/_atlas/ is blocked "
+                                "(only `_atlas/memory/` and non-journal/non-backup `_atlas/migrations/` files are writable). "
+                                "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
 
     if is_write and cands[0].endswith(".md") and any(_ptu_is_under(c, cr) for c in cands for cr in cal_roots):
         if os.path.isfile(abs_p):
@@ -318,10 +389,15 @@ def _emit_pre_tool_use(agent, reason):
         return
     try:
         import _json as _cj
-        q = _cj.encode_basestring(str(reason))
+        enc = getattr(_cj, "encode_basestring_ascii", None)
+        if enc is not None:
+            q = enc(str(reason))
+        else:
+            import json as _j
+            q = _j.dumps(str(reason), ensure_ascii=True)
     except ImportError:
         import json as _j
-        q = _j.dumps(str(reason))
+        q = _j.dumps(str(reason), ensure_ascii=True)
     if agent == "antigravity":
         sys.stdout.write('{"decision": "deny", "reason": ' + q + "}")
     else:
