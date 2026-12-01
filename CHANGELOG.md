@@ -2,6 +2,13 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [2.0.4] - 2026-12-01
+
+- **Legacy Coach Profile Neutralization & Privacy Hardening (`atlas_lib/coach_engine.py`, `atlas_lib/cli_update.py`, `tests/`):**
+  - **Cryptographic Detection of Untouched Pre-`v1.8.2` Templates (`coach_engine.py`):** Installations created before `v1.8.2` (when `skeleton/coach/profile.md` still contained example biometrics) were no longer detected as untouched skeletons after `v1.8.2` removed the plaintext check. `is_untouched_skeleton_profile()` now identifies untouched pre-`v1.8.2` templates via one-way SHA-256 digests of the canonical anchor rows (with zero example biometrics stored in the repository), and `parse_athlete_profile()` strictly refuses to extract numeric biometrics from any untouched template.
+  - **Automatic, Rollback-Safe Neutralization on `/atlas-update` (`cli_update.py`):** During `core-diff` / `core-apply`, an untouched pre-`v1.8.2` `brain/coach/profile.md` is backed up into `_atlas/migrations/<id>/grown-backup/coach/profile.md` (with recursive rollback restore in `_restore()`) and automatically neutralized to clean `—` placeholders (or table-only neutralization if the user added custom notes outside the legacy anchor table). User-customized profiles are never touched.
+  - **Hardened Public-Repo Privacy Gate (`tests/run.py`):** Removed remaining personal height fixtures in unit tests and expanded `test_public_repo_privacy_gate` to guard `skeleton/coach/profile.md` neutrality and additional biometric patterns.
+
 ## [2.0.3] - 2026-11-30
 
 - **Re-Entrant File Lock Fix for Calendar Sync & Hook State (`atlas_lib/cal_engine.py`, `core/hooks/atlas_hook.py`):**

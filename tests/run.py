@@ -2848,7 +2848,10 @@ class CoreV182SafetyAndRegressions(AtlasCase):
             "lower" + "heroes",
             "ol" + "pe",
             "m\u00fcnster" + "land",
-            "186" + " cm",
+            "18" + "6" + r"(?:\.0)?\s*cm",
+            r"1[.,]8" + "6" + r"\s*m\b",
+            "height_cm" + r"\W+18" + "6" + r"\b",
+            "karoo" + " 3",
             "kum" + "pel [a-e]",
             "_STRAVA_" + "DEFAULT_KEY",
             "_default_strava_" + "secret",
@@ -2876,6 +2879,17 @@ class CoreV182SafetyAndRegressions(AtlasCase):
                 if m:
                     hits.append(f"{rel}:{lineno} ({m.group(0)})")
         self.assertEqual(hits, [], "Private data found in tracked public-repo files:\n  " + "\n  ".join(hits[:20]))
+        # Skeleton coach/profile.md must remain strictly neutral (zero hardcoded personal biometrics)
+        sys.path.insert(0, os.path.join(REPO, "core", "tools"))
+        from atlas_lib import coach_engine as _ce_priv
+        skel_prof = self.read(os.path.join(REPO, "skeleton", "coach", "profile.md"))
+        self.assertTrue(_ce_priv.is_untouched_skeleton_profile(skel_prof))
+        p_priv = _ce_priv.parse_athlete_profile(skel_prof, fallback_ftp=None, fallback_weight=None)
+        self.assertIsNone(p_priv["height_cm"])
+        self.assertIsNone(p_priv["ftp_w"])
+        self.assertIsNone(p_priv["hr_max"])
+        self.assertIsNone(p_priv["rhr"])
+        self.assertIsNone(p_priv["vo2max"])
 
     def test_v190_no_legacy_calendar_html_references(self):
         """Recursive guard: zero legacy HTML calendar filename literals in tracked `*.md` (excluding CHANGELOG & upgrades)."""

@@ -1,0 +1,5 @@
+{
+  "notes": [
+    "Atlas `2.0.4` detects and automatically neutralizes untouched pre-v1.8.2 `brain/coach/profile.md` legacy templates (via SHA-256 fingerprint, with automatic rollback backup under `_atlas/migrations/<id>/grown-backup/coach/profile.md`) while keeping any user-edited athlete profile completely untouched."
+  ]
+}

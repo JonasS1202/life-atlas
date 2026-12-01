@@ -276,6 +276,18 @@ def _resolve_source(brain, src_arg):
     return tmp, tmp
 
 
+def _needs_legacy_coach_profile_cleanup(brain):
+    """Return True if brain/coach/profile.md still holds an untouched pre-v1.8.2 legacy template."""
+    prof_p = os.path.join(brain, "coach", "profile.md")
+    if not os.path.isfile(prof_p):
+        return False
+    try:
+        from atlas_lib import coach_engine as _ce
+        return _ce.is_legacy_untouched_skeleton_profile(read(prof_p))
+    except Exception:
+        return False
+
+
 def cmd_core_diff(args, apply=False):
     root, brain = paths(args)
     src, cleanup = _resolve_source(brain, getattr(args, "source", None))
@@ -336,10 +348,18 @@ def cmd_core_diff(args, apply=False):
             notes += [f"{v}: {x}" for x in n]
         for x in notes:
             say(f"  agent task {x}")
+        legacy_prof_cleanup = _needs_legacy_coach_profile_cleanup(brain)
+        if legacy_prof_cleanup:
+            say("  upgrade cleanup: coach/profile.md (neutralize untouched pre-v1.8.2 legacy template placeholders)")
         log = _changelog(src, plan["v_old"], plan["v_new"])
         if log:
             say("changelog:\n  " + "\n  ".join(log[:40]))
-        pending = [w for _r, w in plan["items"] if w not in ("same",)] or router not in ("same", "missing") or ups
+        pending = (
+            [w for _r, w in plan["items"] if w not in ("same",)]
+            or router not in ("same", "missing")
+            or ups
+            or legacy_prof_cleanup
+        )
         if not pending:
             if apply and args.execute:
                 _git(brain, "commit", "-q", "--allow-empty", "-m", "atlas: update-check")
@@ -372,6 +392,11 @@ def _core_apply(args, root, brain, src, plan, ups, values):
         if os.path.exists(os.path.join(brain, rel)):
             os.makedirs(os.path.join(rdir, "grown-backup"), exist_ok=True)
             shutil.copy2(os.path.join(brain, rel), os.path.join(rdir, "grown-backup", rel))
+    if _needs_legacy_coach_profile_cleanup(brain):
+        prof_src = os.path.join(brain, "coach", "profile.md")
+        prof_bak = os.path.join(rdir, "grown-backup", "coach", "profile.md")
+        os.makedirs(os.path.dirname(prof_bak), exist_ok=True)
+        shutil.copy2(prof_src, prof_bak)
     if os.path.isfile(state_path(brain)):
         os.makedirs(rdir, exist_ok=True)
         shutil.copy2(state_path(brain), os.path.join(rdir, "state-backup.json"))
@@ -424,6 +449,17 @@ def _core_apply(args, root, brain, src, plan, ups, values):
         result.setdefault("upgrades", []).extend(f"{v}: {a}" for a in acts)
         notes += [f"{v}: {x}" for x in n]
     try:
+        prof_p = os.path.join(brain, "coach", "profile.md")
+        if _needs_legacy_coach_profile_cleanup(brain):
+            from atlas_lib import coach_engine as _ce
+            skel_p = os.path.join(src, "skeleton", "coach", "profile.md")
+            clean_tpl = render(read(skel_p), values) if os.path.isfile(skel_p) else None
+            new_prof, prof_changed = _ce.neutralize_legacy_skeleton_profile(read(prof_p), clean_template=clean_tpl)
+            if prof_changed:
+                write(prof_p, new_prof)
+                result.setdefault("upgrades", []).append(
+                    "coach/profile.md: neutralized untouched pre-v1.8.2 template placeholders"
+                )
         hk_new = hook_module(brain)
         from atlas_lib import cli_coach as _cco
         if "coach" in plan.get("modules", []) or os.path.isdir(os.path.join(brain, "coach")):
@@ -571,8 +607,12 @@ def _restore(brain, rdir):
             shutil.copy2(full, dst)
     gdir = os.path.join(rdir, "grown-backup")
     if os.path.isdir(gdir):
-        for fn in os.listdir(gdir):
-            shutil.copy2(os.path.join(gdir, fn), os.path.join(brain, fn))
+        for dp, _dns, fns in os.walk(gdir):
+            for fn in fns:
+                full = os.path.join(dp, fn)
+                dst = os.path.join(brain, os.path.relpath(full, gdir))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(full, dst)
     st_bak = os.path.join(rdir, "state-backup.json")
     if os.path.isfile(st_bak):
         shutil.copy2(st_bak, state_path(brain))

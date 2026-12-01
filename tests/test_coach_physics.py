@@ -378,10 +378,10 @@ class TestBlock5RunningBridgeRedsAndReadinessOverrides(unittest.TestCase):
         self.assertAlmostEqual(pe.compute_running_effectiveness(4.0, 300.0, 75.0), 1.000, places=3)
 
         # Morin leg-spring stiffness k_leg drops ~33% under eccentric downhill fatigue
-        k_fresh = pe.compute_morin_leg_stiffness(75.0, 186.0, 4.0, 0.22, 0.14)
-        k_fatig = pe.compute_morin_leg_stiffness(75.0, 186.0, 4.0, 0.26, 0.10)
-        self.assertAlmostEqual(k_fresh, 11.26, delta=0.1)
-        self.assertAlmostEqual(k_fatig, 7.56, delta=0.1)
+        k_fresh = pe.compute_morin_leg_stiffness(75.0, 180.0, 4.0, 0.22, 0.14)
+        k_fatig = pe.compute_morin_leg_stiffness(75.0, 180.0, 4.0, 0.26, 0.10)
+        self.assertAlmostEqual(k_fresh, 11.01, delta=0.1)
+        self.assertAlmostEqual(k_fatig, 7.36, delta=0.1)
         self.assertGreater(((k_fresh - k_fatig) / k_fresh) * 100.0, 30.0)
 
         # Stream-level automatic `run_k_leg_kn_m`, `run_k_leg_drop_pct`, `run_minetti_avg_j_kg_m`, `run_re_kg_n`
@@ -391,7 +391,7 @@ class TestBlock5RunningBridgeRedsAndReadinessOverrides(unittest.TestCase):
             "watts": [300.0] * 120,
             "contact_time_s": [0.22] * 60 + [0.26] * 60,
             "flight_time_s": [0.14] * 60 + [0.10] * 60,
-            "height_cm": 186.0,
+            "height_cm": 180.0,
         }
         sm = ce.compute_stream_metrics(streams, ftp_watts=294, weight_kg=75.0, sport="running")
         self.assertAlmostEqual(sm["run_minetti_avg_j_kg_m"], 1.99, places=2)
@@ -798,6 +798,109 @@ class TestBlock7V182CoachRescueAndPrivacy(unittest.TestCase):
         # Casual bullet profile (no table) -> NOT skeleton
         casual = "# Profile\n- **Primary Sport:** Running\n- **Weekly Budget:** Run 2x/week, nothing fancy\n"
         self.assertFalse(ce.is_untouched_skeleton_profile(casual))
+
+    def test_v204_legacy_skeleton_hash_detection_neutralization_and_upgrade_backup(self):
+        """v2.0.4: SHA-256 legacy template detector blocks fake biometric parsing and safely neutralizes on upgrade."""
+        import shutil
+        import tempfile
+        from unittest.mock import patch
+        from atlas_lib import cli_update as cu
+
+        skel_path = os.path.join(REPO, "skeleton", "coach", "profile.md")
+        with open(skel_path, encoding="utf-8") as fh:
+            clean_tpl = fh.read().replace("{{DATE}}", "2026-12-01")
+
+        # Synthetic dummy legacy template (zero real personal values)
+        dummy_legacy = (
+            "---\n"
+            "summary: Athlete profile\n"
+            "tags: [sport, self]\n"
+            "related: [coach/README.md]\n"
+            "depth: auto\n"
+            "---\n"
+            "# Athlete Profile & Thresholds\n\n"
+            "Stand: 2026-11-10. Part of [Sport-Coach Hub](README.md).\n\n"
+            "## 1. Biometrics & Core Anchors\n\n"
+            "| Parameter | Value | Notes |\n"
+            "|---|---|---|\n"
+            "| **Height & Weight** | `172 cm` · `64.0 kg` | System weight (incl. bike & kit): `~74.0 kg` |\n"
+            "| **Weekly Time Budget** | `6.0 – 8.0 h / week` | Soft corridor |\n"
+            "| **FTP (Cycling)** | `240 W` (`3.75 W/kg`) | Functional Threshold Power |\n"
+            "| **VO2max (est.)** | `~55 ml/kg/min` | Ceiling |\n"
+            "| **Max HR, LTHR & Resting HR** | `HRmax: 188 bpm` · `LTHR: — bpm` · `RHR: ~52 bpm` | Anchors |\n"
+            "| **Smart-Trainer & Head-Unit** | `Sample Headunit` · `.zwo` decimal power factors | Factors |\n\n"
+            "## 2. Cycling Power Zones (based on FTP / CP)\n\n"
+            "| Zone | Name | % FTP | Target Watts | Physiological Focus |\n"
+            "|---|---|---|---|---|\n"
+            "| **Z1** | Active Recovery | `< 55 %` | `< 132 W` | Clearance |\n"
+            "| **Z4** | Threshold | `95 – 105 %` | `228 – 252 W` | Ceiling |\n"
+        )
+        anchor_h = ce._legacy_profile_anchor_hash(dummy_legacy)
+        body_h = ce._legacy_profile_body_hash(dummy_legacy)
+        self.assertTrue(anchor_h and body_h)
+        # Built-in real pre-v1.8.2 hash tables must stay non-empty SHA-256 digests
+        self.assertGreaterEqual(len(ce._LEGACY_SKELETON_ANCHOR_HASHES), 2)
+        self.assertGreaterEqual(len(ce._LEGACY_SKELETON_BODY_HASHES), 2)
+
+        with patch.object(ce, "_LEGACY_SKELETON_ANCHOR_HASHES", frozenset({anchor_h})), \
+             patch.object(ce, "_LEGACY_SKELETON_BODY_HASHES", frozenset({body_h})):
+            # 1. Exact untouched legacy template -> detected, never parsed into personal biometrics
+            self.assertTrue(ce.is_legacy_untouched_skeleton_profile(dummy_legacy))
+            self.assertTrue(ce.is_legacy_full_skeleton_profile(dummy_legacy))
+            self.assertTrue(ce.is_untouched_skeleton_profile(dummy_legacy))
+            p_leg = ce.parse_athlete_profile(dummy_legacy)
+            self.assertTrue(p_leg["is_skeleton"])
+            self.assertIsNone(p_leg["height_cm"])
+            self.assertIsNone(p_leg["ftp_w"])
+            self.assertIsNone(p_leg["hr_max"])
+            self.assertIsNone(p_leg["rhr"])
+            self.assertEqual(p_leg["explicit_fields"], [])
+
+            # 2. Full-body neutralization replaces with clean template
+            neut_full, chg_full = ce.neutralize_legacy_skeleton_profile(dummy_legacy, clean_template=clean_tpl)
+            self.assertTrue(chg_full)
+            self.assertEqual(neut_full, clean_tpl)
+
+            # 3. Partial edit outside Section 1 (custom bio-rule) preserves user rule & neutralizes table only
+            partial_note = dummy_legacy + "\n- **Custom Bio-Rule:** Always take electrolytes in heat.\n"
+            self.assertTrue(ce.is_legacy_untouched_skeleton_profile(partial_note))
+            self.assertFalse(ce.is_legacy_full_skeleton_profile(partial_note))
+            neut_part, chg_part = ce.neutralize_legacy_skeleton_profile(partial_note, clean_template=clean_tpl)
+            self.assertTrue(chg_part)
+            self.assertIn("Custom Bio-Rule", neut_part)
+            self.assertNotIn("172 cm", neut_part)
+            self.assertNotIn("240 W", neut_part)
+            self.assertIn("`— W`", neut_part)
+
+            # 4. Customized biometrics (edited weight or frontmatter key) are NEVER matched or touched
+            edited_wt = dummy_legacy.replace("64.0 kg", "79.5 kg")
+            self.assertFalse(ce.is_legacy_untouched_skeleton_profile(edited_wt))
+            self.assertEqual(ce.neutralize_legacy_skeleton_profile(edited_wt, clean_template=clean_tpl), (edited_wt, False))
+
+            edited_fm = dummy_legacy.replace("depth: auto\n", "depth: auto\nweight_kg: 79.5\n")
+            self.assertFalse(ce.is_legacy_untouched_skeleton_profile(edited_fm))
+            self.assertEqual(ce.neutralize_legacy_skeleton_profile(edited_fm, clean_template=clean_tpl), (edited_fm, False))
+
+            # 5. Nested grown-backup + _restore() round-trip in cli_update
+            with tempfile.TemporaryDirectory() as td:
+                brain = os.path.join(td, "brain")
+                prof_p = os.path.join(brain, "coach", "profile.md")
+                os.makedirs(os.path.dirname(prof_p), exist_ok=True)
+                with open(prof_p, "w", encoding="utf-8") as fh:
+                    fh.write(dummy_legacy)
+                self.assertTrue(cu._needs_legacy_coach_profile_cleanup(brain))
+
+                rdir = os.path.join(brain, "_atlas", "migrations", "test-mig")
+                prof_bak = os.path.join(rdir, "grown-backup", "coach", "profile.md")
+                os.makedirs(os.path.dirname(prof_bak), exist_ok=True)
+                shutil.copy2(prof_p, prof_bak)
+                with open(prof_p, "w", encoding="utf-8") as fh:
+                    fh.write(neut_full)
+                self.assertFalse(cu._needs_legacy_coach_profile_cleanup(brain))
+
+                cu._restore(brain, rdir)
+                with open(prof_p, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), dummy_legacy)
 
     def test_fit_writer_aliases_no_trailing_recovery_proto_v2_and_garmin_cadence(self):
         spec = {

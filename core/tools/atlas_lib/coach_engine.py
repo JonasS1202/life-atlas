@@ -8,6 +8,7 @@ and calendar constraints.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -154,6 +155,118 @@ _FRONTMATTER_BIO_RX = re.compile(
     r"(?im)^(?:weight_kg|weight|gewicht|kfa_pct|kfa|body_fat_pct|body_fat|age|alter|sex|gender|geschlecht|tau_w_mult|working_cp_w|working_w_prime_kj)\s*:\s*\S"
 )
 
+# Cryptographic SHA-256 fingerprints of untouched pre-v1.8.2 legacy coach/profile.md templates
+# (one-way digests only — zero personal example values stored in repository source).
+_LEGACY_SKELETON_ANCHOR_HASHES = frozenset({
+    "7eac1c4f601c49357bb45235a248950769aedb47fa02e6d0d85d81b1b5f8887d",  # v0.7.0 – v1.0.x
+    "8d6bc9f306cab11187f30031882281d757c470bb46ea2eae0ae948c3bf114c31",  # v1.1.0 – v1.8.1
+})
+_LEGACY_SKELETON_BODY_HASHES = frozenset({
+    "d4fc52f34d0cbbd175825257105c1f24de66f6730dfd6233caf9d06590d62214",  # v0.7.0 – v1.0.x
+    "2dee88a46222b21f6084635b7c595e2abf2b1b438f3566859acb1dcc78a6b3fe",  # v1.1.0 – v1.8.1
+})
+_LEGACY_ANCHOR_KEYS = ("height & weight", "ftp (cycling)", "max hr", "smart-trainer")
+
+
+def _legacy_profile_anchor_hash(text: str) -> str:
+    """Return SHA-256 digest of the canonical 4 biometric/anchor rows in a profile table."""
+    rows: list[str] = []
+    for raw_line in text.replace("\r\n", "\n").splitlines():
+        s = raw_line.strip()
+        if s.startswith("|") and s.endswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if len(cells) >= 2:
+                k = cells[0].strip("*` ").lower()
+                if any(ak in k for ak in _LEGACY_ANCHOR_KEYS):
+                    rows.append(f"{k}={cells[1].strip()}")
+    if not rows:
+        return ""
+    return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+
+
+def _legacy_profile_body_hash(text: str) -> str:
+    """Return SHA-256 digest of the normalized markdown body (frontmatter & Stand date stripped)."""
+    t = text.replace("\r\n", "\n")
+    if t.startswith("---\n"):
+        end = t.find("\n---\n", 4)
+        if end > 0:
+            t = t[end + 5:]
+    t = re.sub(r"(?m)^Stand:\s*(?:\{\{DATE\}\}|\d{4}-\d{2}-\d{2})\.", "Stand: <DATE>.", t.strip())
+    return hashlib.sha256(t.encode("utf-8")).hexdigest()
+
+
+def is_legacy_untouched_skeleton_profile(text: str) -> bool:
+    """Return True if profile.md still holds the unedited pre-v1.8.2 template anchor rows."""
+    if not text or not text.strip():
+        return False
+    if _FRONTMATTER_BIO_RX.search(text):
+        return False
+    return _legacy_profile_anchor_hash(text) in _LEGACY_SKELETON_ANCHOR_HASHES
+
+
+def is_legacy_full_skeleton_profile(text: str) -> bool:
+    """Return True if the entire markdown body matches an unedited pre-v1.8.2 template."""
+    if not text or not text.strip():
+        return False
+    if _FRONTMATTER_BIO_RX.search(text):
+        return False
+    return _legacy_profile_body_hash(text) in _LEGACY_SKELETON_BODY_HASHES
+
+
+def neutralize_legacy_skeleton_profile(text: str, clean_template: str | None = None) -> tuple[str, bool]:
+    """Neutralize an untouched pre-v1.8.2 legacy coach/profile.md to clean `—` placeholders.
+
+    - Customized profiles (hash mismatch or personal frontmatter keys) are returned unchanged.
+    - Exact full-body matches are replaced with `clean_template` (if provided).
+    - Partial matches (unedited legacy anchor rows, customized notes elsewhere) neutralize only
+      the legacy Section 1/2 table cells while preserving all other user content.
+    """
+    if not is_legacy_untouched_skeleton_profile(text):
+        return text, False
+    if clean_template and is_legacy_full_skeleton_profile(text):
+        return clean_template, True
+
+    out_lines: list[str] = []
+    changed = False
+    for raw_line in text.replace("\r\n", "\n").splitlines():
+        s = raw_line.strip()
+        if s.startswith("|") and s.endswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if len(cells) >= 2:
+                k = cells[0].strip("*` ").lower()
+                if "height & weight" in k:
+                    out_lines.append("| **Height & Weight** | `— cm` · `— kg` | System weight (incl. bike & kit): `— kg` |")
+                    changed = True
+                    continue
+                if "weekly time budget" in k:
+                    out_lines.append("| **Weekly Time Budget** | `— h / week` | Soft corridor across Cycling, Running & Strength |")
+                    changed = True
+                    continue
+                if "ftp (cycling)" in k:
+                    out_lines.append("| **FTP (Cycling)** | `— W` (`— W/kg`) | Functional Threshold Power |")
+                    changed = True
+                    continue
+                if "vo2max" in k:
+                    out_lines.append("| **VO2max (est.)** | `— ml/kg/min` | Storer MAP / Uth HR / Daniels VDOT ceiling |")
+                    changed = True
+                    continue
+                if "max hr" in k:
+                    out_lines.append("| **Max HR, LTHR & Resting HR** | `HRmax: — bpm` · `LTHR: — bpm` · `RHR: — bpm` | Autonomic & Banister TRIMP anchors |")
+                    changed = True
+                    continue
+                if "smart-trainer" in k:
+                    out_lines.append('| **Smart-Trainer & Head-Unit** | `—` · `.zwo` decimal power factors | Optional: trainer / head-unit model (exact decimal `Power="0.75"` in `.zwo`) |')
+                    changed = True
+                    continue
+                if len(cells) >= 5 and re.fullmatch(r"z[1-6]", k):
+                    cells[3] = "`— W`"
+                    out_lines.append("| " + " | ".join(cells) + " |")
+                    changed = True
+                    continue
+        out_lines.append(raw_line)
+    res = "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
+    return res, changed
+
 
 def is_untouched_skeleton_profile(text: str) -> bool:
     """Return True if profile.md still matches an unedited template with no personal anchors.
@@ -161,7 +274,8 @@ def is_untouched_skeleton_profile(text: str) -> bool:
     Detects:
       1. Empty/whitespace profiles or raw `{{DATE}}` templates
       2. Unharvested `COACH_DEFAULT_PROFILE` fallback (`— cm · — kg` + default `275 W`)
-      3. Neutralized `skeleton/coach/profile.md` table where >= 2 canonical anchor rows exist
+      3. Pre-v1.8.2 untouched legacy templates (matched via SHA-256 anchor digest)
+      4. Neutralized `skeleton/coach/profile.md` table where >= 2 canonical anchor rows exist
          and NONE contain numeric measurements (all still `—` placeholders) and no frontmatter
          biometrics (`weight_kg`, `age`, `sex`, `kfa_pct`, `tau_w_mult`) are filled in.
 
@@ -180,6 +294,10 @@ def is_untouched_skeleton_profile(text: str) -> bool:
     # If user filled any personal biometric key in YAML frontmatter / key-value lines, it's edited
     if _FRONTMATTER_BIO_RX.search(text):
         return False
+
+    # Pre-v1.8.2 untouched legacy skeleton (cryptographic hash match, zero plaintext leaks)
+    if _legacy_profile_anchor_hash(text) in _LEGACY_SKELETON_ANCHOR_HASHES:
+        return True
 
     anchor_rows = 0
     populated_anchors = 0
@@ -278,6 +396,17 @@ def parse_athlete_profile(profile_text: str, fallback_ftp: int | None = None, fa
     m_dep = re.search(r"(?im)^depth\s*:\s*([a-z]+)\b", fm_scan)
     if m_dep and m_dep.group(1).lower() in ("auto", "simple", "standard", "pro"):
         info["depth"] = m_dep.group(1).lower()
+    m_style = re.search(r"(?im)^coach_style\s*:\s*([a-z0-9_-]+)\b", profile_text)
+    if m_style:
+        info["coach_style"] = m_style.group(1).lower()
+    m_acc = re.search(r"(?im)^accountability\s*:\s*([a-z0-9_-]+)\b", profile_text)
+    if m_acc:
+        info["accountability"] = m_acc.group(1).lower()
+    if info["is_skeleton"]:
+        # Untouched template (including legacy pre-v1.8.2 templates): never extract placeholder/legacy numbers.
+        if info["weight_kg"] is None:
+            info["weight_kg"] = 67.0
+        return info
     m_sex = re.search(r"(?im)^(?:sex|gender|geschlecht)\s*:\s*([a-zäöü]+)\b", profile_text)
     if m_sex:
         sx = m_sex.group(1).lower()
@@ -303,12 +432,6 @@ def parse_athlete_profile(profile_text: str, fallback_ftp: int | None = None, fa
     if m_cr_kv:
         info["creatine_flag"] = m_cr_kv.group(1).lower() in ("true", "yes", "ja", "1")
         explicit_fields.add("creatine_flag")
-    m_style = re.search(r"(?im)^coach_style\s*:\s*([a-z0-9_-]+)\b", profile_text)
-    if m_style:
-        info["coach_style"] = m_style.group(1).lower()
-    m_acc = re.search(r"(?im)^accountability\s*:\s*([a-z0-9_-]+)\b", profile_text)
-    if m_acc:
-        info["accountability"] = m_acc.group(1).lower()
     m_tw = re.search(r"(?im)^tau_w_mult\s*:\s*(\d+(?:[.,]\d+)?)\s*x?\b", profile_text)
     if m_tw:
         try:

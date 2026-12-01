@@ -627,7 +627,7 @@ class CoachMailUnit(unittest.TestCase):
 
         # 5. Minetti cost & Morin leg spring stiffness
         self.assertAlmostEqual(ce.minetti_running_cost_j_kg_m(0.0), 3.6, places=2)
-        k_leg = ce.compute_morin_leg_stiffness(mass_kg=75.0, height_cm=186.0, vel_mps=4.2, contact_time_s=0.22, flight_time_s=0.11)
+        k_leg = ce.compute_morin_leg_stiffness(mass_kg=75.0, height_cm=180.0, vel_mps=4.2, contact_time_s=0.22, flight_time_s=0.11)
         self.assertIsNotNone(k_leg)
         self.assertGreater(k_leg, 8.0)
 
