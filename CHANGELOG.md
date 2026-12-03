@@ -2,6 +2,13 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [2.0.7] - 2026-12-03
+
+- **Learning Harness Hardening — Pushback Detection, Stop-Hook Lesson Verification & Friction Audit (`core/hooks/atlas_hook.py`, `core/procedures/learn.md`, `core/skills/atlas-learn/SKILL.md`):**
+  - **Pragmatic DE/EN Pushback Detection (`SIGNAL_CORRECTION`):** Expanded `SIGNAL_CORRECTION` with bounded, linear-time German and English user-pushback patterns (e.g. *"find a way"*, *"do it yourself"*, *"don't wait for me"*, *"why didn't you"*, *"kannst du ... nicht selbst"*, *"finde einen Weg"*, *"mach das selbst"*, *"nicht auf mich warten"*) with zero false positives on normal questions; updated `LEARN_HINTS["correction"]` and `REMINDER_SIGNAL` to guide tool/CLI gotchas into `brain/skills/` alongside `howto/`.
+  - **Stop-Hook Correction-Lesson Verification (`_has_correction_lesson` + `REMINDER_CORRECTION_LESSON`):** When a turn carries `signal == "correction"` and ends with an `Atlas:` marker, `_decide()` now checks whether a lesson path (`howto/`, `skills/`, `settings.md`, or `ROUTER.md`) was actually modified, referenced in the `Atlas:` line, or explicitly proposed for confirmation. A pure project status update (e.g. `Atlas: updated projects/...`) or `Atlas: nothing new` no longer silently swallows a behavioral correction; emits at most one loop-safe reminder while respecting `do_not_store`, both Claude Code and Antigravity hooks, and `v2.0.6` Swarm-worker isolation.
+  - **Explicit Friction & Correction Audit (`core/procedures/learn.md`, `core/skills/atlas-learn/SKILL.md`):** Added a dedicated Friction & Correction Check to `/atlas-learn` so end-of-chat reviews systematically capture user pushbacks, recurring tool/CLI/OS workarounds, and subagent/swarm-discovered gotchas as `howto/` rules or `brain/skills/<name>/SKILL.md` gotchas.
+
 ## [2.0.6] - 2026-12-03
 
 - **Swarm Worker & Subagent Hook Isolation + Git-Sync Locking (`core/hooks/atlas_hook.py`, `core/adapters.md`):**

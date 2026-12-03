@@ -1,0 +1,5 @@
+{
+  "notes": [
+    "Atlas `2.0.7` hardens the self-learning harness against missed user pushbacks and skill gotchas: `SIGNAL_CORRECTION` detects pragmatic German and English pushback patterns (without false positives on normal questions), the `Stop` hook verifies that a correction turn actually recorded or proposed a lesson in `howto/`, `skills/`, or `settings.md` instead of letting a generic project status line swallow it (single loop-safe reminder, preserving `v2.0.6` Swarm-worker isolation), and `/atlas-learn` (`core/procedures/learn.md`) includes an explicit Friction & Correction Check for user pushbacks, recurring tool/CLI/OS workarounds, and subagent/swarm-discovered gotchas."
+  ]
+}
