@@ -1,0 +1,5 @@
+{
+  "notes": [
+    "Atlas `2.0.6` isolates `/swarm` workers and background subagents from Atlas lifecycle hooks: `SessionStart` uses a cross-platform non-blocking `_git_sync_lock` + 30 s cooldown stamp (preventing concurrent `git pull --rebase` / `.git/FETCH_HEAD` races and `state.json` bloat), `PreInvocation` exits in `< 20 ms` on worker spawns, board/monitor wakeups, and stale coordinator wakeups (never stealing the daily briefing or injecting personal tasks into coding workers), `Stop` suppresses `Atlas reminder` nudges and avoids cross-chat `brain/.git` commits for pure coding workers (while preserving `atlas-maintainer` brain commits and Calendar Safety Guard), and `PreToolUse` stays active as a Charter §2/§4 guardrail for autonomous workers."
+  ]
+}

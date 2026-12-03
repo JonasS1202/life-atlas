@@ -2,6 +2,14 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [2.0.6] - 2026-12-03
+
+- **Swarm Worker & Subagent Hook Isolation + Git-Sync Locking (`core/hooks/atlas_hook.py`, `core/adapters.md`):**
+  - **Eliminated Parallel `SessionStart` `git pull --rebase` Races (`_git_sync_lock` + 30 s Cooldown):** Added a cross-platform re-entrant advisory lock (`brain/_atlas/cache/git_sync.lock`, `fcntl.flock` / `msvcrt.locking`) around `pull()`, `session_warmup()`, and `autocommit_and_push()`, plus a pre-import 30 s `warmup.stamp` fast-path cooldown. Simultaneous `/swarm` worker spawns no longer race `.git/FETCH_HEAD` (`fatal: Cannot rebase onto multiple branches.`), no longer hammer `index.sqlite`, and no longer bloat `state.json["sessions"]` before a real user prompt.
+  - **Zero-Spam `< 20 ms` `PreInvocation` Guard for Workers, Subagents & Board Wakeups:** Detects Swarm workers and background subagents via explicit future runtime fields (`isSubagent`, `parentConversationId`, `agentRole`) as well as deterministic `transcript.jsonl` inspection (empty `lastUserInput` with no explicit `USER_INPUT` step, `[swarm]`/`[board]`/`[monitor]`/`[Message] timestamp=` dispatch markers, forked-worker trailing wakeups, and unchanged coordinator `last_user_step`). Prevents private calendar/to-do leaks into coding workers, eliminates repeated `cal_sync` wakeup injections, and prevents background workers from stealing the daily briefing (`last_briefing`), while preserving attachment-only user prompts, repeated identical user prompts at new step indices, and manual direct messages.
+  - **Zero Extra LLM Turns & Zero Cross-Chat Interference on `Stop`:** Swarm workers and subagents never receive `Atlas reminder` (`{"decision": "continue"}`) extra LLM turns. Pure coding workers that neither touched `brain/` nor emitted an `Atlas:` line exit immediately without touching `brain/.git` (avoiding premature commits of concurrent edits in another chat), while brain-touching subagents (e.g. `atlas-maintainer`) keep `daily_log`, auto-heal, locked auto-commit, and Calendar Safety Guard.
+  - **Charter Safety Guard Retained on `PreToolUse`:** Ultra-fast `< 20 ms` `PreToolUse` protection for `brain/_atlas/`, `brain/_secrets/`, credential stores, and `brain/calendar/*.md` remains active for all autonomous Swarm workers and subagents.
+
 ## [2.0.5] - 2026-12-01
 
 - **Windows `PreToolUse` UTF-8 Crash Fix & `_atlas/` Writable-Subpath Alignment (`core/hooks/atlas_hook.py`, `atlas_lib/cli_core.py`, `core/adapters.md`):**

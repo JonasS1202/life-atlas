@@ -3869,6 +3869,271 @@ class ReleaseV200(AtlasCase):
             self.assertTrue(r_no.stdout.isascii())
             self.assertEqual(json.loads(r_no.stdout.decode("utf-8")).get("decision"), "deny", msg=f"Should deny shell: {cmd}")
 
+    def test_v206_swarm_and_subagent_hook_isolation_and_git_lock(self):
+        """Swarm/subagent hook isolation: SessionStart cooldown + git lock, PreInvocation wakeup skip, Stop no-nudge & cross-chat safety."""
+        import datetime as dt
+
+        # Seed a calendar task so daily briefing & calendar guard are testable
+        d_today = dt.date.today().isoformat()
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Calendar hub\ntags: [calendar]\n---\n# Calendar\n\n## Timeline\n\n"
+            f"- [ ] {d_today} [todo] Review quarterly metrics\n",
+        )
+        self.page(
+            "areas/finance/contract.md",
+            "---\nsummary: Electricity tariff\ntags: [contract]\n---\n# Tariff\n",
+        )
+        self.git(self.brain, "add", "-A")
+        self.git(self.brain, "commit", "-q", "-m", "seed v206 test")
+
+        # 1. Antigravity SessionStart warmup sets warmup.stamp, does NOT add session bloat, does NOT burn last_briefing,
+        #    and burst worker SessionStart calls within cooldown exit cleanly with `{}` in fast-path.
+        r_s1 = subprocess.run(
+            [sys.executable, "-I", "-B", self.hookf, "antigravity", "session"],
+            input=json.dumps({"conversationId": "worker-1", "workspacePaths": [fwd(self.root)]}),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(r_s1.returncode, 0)
+        self.assertEqual(json.loads(r_s1.stdout.strip()), {})
+        stamp_p = os.path.join(self.brain, "_atlas", "cache", "warmup.stamp")
+        self.assertTrue(os.path.isfile(stamp_p))
+        st1 = json.loads(self.read(os.path.join(self.brain, "_atlas", "state.json")))
+        self.assertEqual(st1.get("last_briefing", ""), "")
+        self.assertNotIn("worker-1", st1.get("sessions", {}), "SessionStart must not bloat state.json['sessions']")
+
+        r_s2 = subprocess.run(
+            [sys.executable, "-I", "-B", self.hookf, "antigravity", "session"],
+            input=json.dumps({"conversationId": "worker-2", "workspacePaths": [fwd(self.root)]}),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(r_s2.returncode, 0)
+        self.assertEqual(json.loads(r_s2.stdout.strip()), {})
+        st2 = json.loads(self.read(os.path.join(self.brain, "_atlas", "state.json")))
+        self.assertNotIn("worker-2", st2.get("sessions", {}))
+
+        # 2. Swarm worker PreInvocation (empty lastUserInput on spawn + board wakeup) emits NOTHING and NEVER steals last_briefing
+        tp_worker = os.path.join(self.tmp, "swarm_worker.jsonl")
+        with open(tp_worker, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-03T13:55:52Z sender=system content=[swarm] new board message #1",
+            }) + "\n")
+            fh.write(json.dumps({
+                "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-03T13:55:52Z sender=coord content=You have just started. Your assignment",
+            }) + "\n")
+            fh.write(json.dumps({
+                "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "content": "Implemented feature in code/app/main.py.",
+                "tool_calls": [{"name": "write_file", "args": {"Path": os.path.join(self.root, "code", "app", "main.py")}}],
+            }) + "\n")
+
+        # 2a. Spawn (no transcript yet, empty lastUserInput)
+        w_spawn = self.hook("antigravity", "prompt", {
+            "conversationId": "swarm-w1", "invocationNum": 0, "lastUserInput": "",
+            "workspacePaths": [fwd(self.root)],
+        })
+        self.assertEqual(w_spawn, "")
+        # 2b. Board wakeup (worker transcript, empty lastUserInput)
+        w_wake = self.hook("antigravity", "prompt", {
+            "conversationId": "swarm-w1", "invocationNum": 0, "lastUserInput": "",
+            "transcriptPath": fwd(tp_worker), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertEqual(w_wake, "")
+        # 2c. Future native subagent fields skip even with non-empty prompt
+        w_native = self.hook("antigravity", "prompt", {
+            "conversationId": "swarm-w2", "invocationNum": 0, "lastUserInput": "check tariff",
+            "isSubagent": True, "workspacePaths": [fwd(self.root)],
+        })
+        self.assertEqual(w_native, "")
+        w_parent = self.hook("antigravity", "prompt", {
+            "conversationId": "swarm-w3", "invocationNum": 0, "lastUserInput": "check tariff",
+            "parentConversationId": "coord-1", "workspacePaths": [fwd(self.root)],
+        })
+        self.assertEqual(w_parent, "")
+        # Verify workers did NOT steal daily briefing or bloat state.json
+        st_w = json.loads(self.read(os.path.join(self.brain, "_atlas", "state.json")))
+        self.assertEqual(st_w.get("last_briefing", ""), "")
+        self.assertNotIn("swarm-w1", st_w.get("sessions", {}))
+
+        # 3. Coordinator real user turn STILL receives full daily briefing, while subsequent [board] wakeups are skipped
+        tp_coord = os.path.join(self.tmp, "coord.jsonl")
+        with open(tp_coord, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "moin, start swarm"}) + "\n")
+        c_turn1 = self.hook("antigravity", "prompt", {
+            "conversationId": "coord-1", "invocationNum": 0, "lastUserInput": "moin, start swarm",
+            "transcriptPath": fwd(tp_coord), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("Atlas · ok", c_turn1)
+        self.assertIn("Atlas briefing (first chat today)", c_turn1)
+
+        # Coordinator wakes up on [board] message with stale lastUserInput -> MUST be skipped
+        with open(tp_coord, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Started workers."}) + "\n")
+            fh.write(json.dumps({
+                "step_index": 2, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "content": "[board] the latest message is #4 (you have read up to #2).",
+            }) + "\n")
+        c_wake = self.hook("antigravity", "prompt", {
+            "conversationId": "coord-1", "invocationNum": 0, "lastUserInput": "moin, start swarm",
+            "transcriptPath": fwd(tp_coord), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertEqual(c_wake, "")
+
+        # Forked worker inheriting coordinator transcript + trailing [swarm] system message -> MUST be skipped
+        f_wake = self.hook("antigravity", "prompt", {
+            "conversationId": "fork-worker-1", "invocationNum": 0, "lastUserInput": "moin, start swarm",
+            "transcriptPath": fwd(tp_coord), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertEqual(f_wake, "")
+
+        # Real Turn 2 in coordinator with same or new user text at a NEW step_index -> MUST NOT be skipped!
+        with open(tp_coord, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 5, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "check contract tariff"}) + "\n")
+        c_turn2 = self.hook("antigravity", "prompt", {
+            "conversationId": "coord-1", "invocationNum": 0, "lastUserInput": "check contract tariff",
+            "transcriptPath": fwd(tp_coord), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("contract.md", c_turn2)
+
+        # Identical user text sent AGAIN at a newer step_index -> MUST NOT be skipped as a stale wakeup!
+        with open(tp_coord, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 8, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "check contract tariff"}) + "\n")
+        c_turn3 = self.hook("antigravity", "prompt", {
+            "conversationId": "coord-1", "invocationNum": 0, "lastUserInput": "check contract tariff",
+            "transcriptPath": fwd(tp_coord), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("contract.md", c_turn3)
+
+        # Manual direct message into a Swarm worker tab: gets entity leads, but NEVER steals daily briefing
+        tp_dm_worker = os.path.join(self.tmp, "dm_worker.jsonl")
+        with open(tp_dm_worker, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-03T13:55:52Z sender=system content=[swarm] new board message #1",
+            }) + "\n")
+            fh.write(json.dumps({
+                "step_index": 5, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "content": "check contract tariff",
+            }) + "\n")
+        dm_out = self.hook("antigravity", "prompt", {
+            "conversationId": "dm-worker-1", "invocationNum": 0, "lastUserInput": "check contract tariff",
+            "transcriptPath": fwd(tp_dm_worker), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("contract.md", dm_out)
+        self.assertNotIn("Atlas · ok", dm_out)
+        self.assertNotIn("Atlas briefing", dm_out)
+
+        # Attachment-only user prompt (empty lastUserInput, but transcript latest step IS USER_INPUT) -> MUST NOT be skipped
+        tp_attach = os.path.join(self.tmp, "attach.jsonl")
+        with open(tp_attach, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": ""}) + "\n")
+        att_out = self.hook("antigravity", "prompt", {
+            "conversationId": "attach-chat", "invocationNum": 0, "lastUserInput": "",
+            "transcriptPath": fwd(tp_attach), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("Atlas · ok", att_out)
+
+        # 4. Stop hook for pure coding Swarm worker: NEVER nudges, NEVER commits unrelated dirty brain/ from another chat!
+        self.page("areas/finance/wip_other_chat.md", "---\nsummary: WIP\ntags: [finance]\n---\n# WIP\n")
+        w_stop = self.hook("antigravity", "stop", {
+            "conversationId": "swarm-w1", "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False, "fullyIdle": True, "lastUserInput": "",
+            "transcriptPath": fwd(tp_worker),
+        })
+        self.assertEqual(w_stop, "", "Coding Swarm worker must NEVER get an Atlas reminder nudge on Stop")
+        # Unrelated dirty brain file must remain uncommitted (zero cross-chat interference)
+        dirty_wip = self.git(self.brain, "status", "--porcelain", "--", "areas/finance/wip_other_chat.md").stdout.strip()
+        self.assertTrue(dirty_wip, "Pure coding worker Stop must NOT auto-commit unrelated dirty brain/ files")
+
+        # 5. Stop hook for brain-touching subagent (e.g. atlas-maintainer): logs `Atlas:` & commits brain/, still NO nudge!
+        tp_maint = os.path.join(self.tmp, "maint_subagent.jsonl")
+        with open(tp_maint, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-03T14:00:00Z sender=parent content=Run weekly maintenance",
+            }) + "\n")
+            fh.write(json.dumps({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "content": "Maintenance complete.\nAtlas: maintained areas/finance/wip_other_chat.md",
+                "tool_calls": [{"name": "edit_file", "args": {"Path": os.path.join(self.brain, "areas", "finance", "wip_other_chat.md")}}],
+            }) + "\n")
+        m_stop = self.hook("antigravity", "stop", {
+            "conversationId": "maint-sub-1", "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False, "fullyIdle": True, "lastUserInput": "",
+            "transcriptPath": fwd(tp_maint),
+        })
+        self.assertEqual(m_stop, "")
+        dirty_after_maint = self.git(self.brain, "status", "--porcelain").stdout.strip()
+        self.assertEqual(dirty_after_maint, "", "Brain-touching subagent Stop should still auto-commit brain/ edits")
+        j_today = os.path.join(self.brain, "journal", d_today[:4], f"{d_today}.md")
+        self.assertIn("maintained", self.read(j_today))
+
+        # 6. PreToolUse Charter §2/§4 guard STILL protects against Swarm worker writes to _atlas/ or reads of _secrets/
+        r_ptu = subprocess.run(
+            [sys.executable, "-I", "-B", self.hookf, "antigravity", "pre_tool_use"],
+            input=json.dumps({
+                "hookEventName": "PreToolUse", "conversationId": "swarm-w1", "isSubagent": True,
+                "toolCall": {"id": "w1", "name": "write_file", "args": {"Path": os.path.join(self.brain, "_atlas", "charter.md"), "Content": "x"}},
+                "workspacePaths": [fwd(self.root)],
+            }),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(r_ptu.returncode, 0)
+        self.assertEqual(json.loads(r_ptu.stdout).get("decision"), "deny")
+
+        # 7. Concurrent `_git_sync_lock(blocking=False)` cleanly skips when held by another process (no FETCH_HEAD race)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("atlas_hook_v206_lock", self.hookf)
+        hk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hk)
+        hk.BRAIN = self.brain
+        hk.CACHE = os.path.join(self.brain, "_atlas", "cache", "index.sqlite")
+        lock_file = os.path.join(self.brain, "_atlas", "cache", "git_sync.lock")
+        os.makedirs(os.path.dirname(lock_file), exist_ok=True)
+        holder_code = (
+            "import os, sys, time\n"
+            "p = sys.argv[1]\n"
+            "fh = open(p, 'a+b')\n"
+            "if os.name == 'nt':\n"
+            "    import msvcrt\n"
+            "    fh.seek(0)\n"
+            "    if os.path.getsize(p) == 0: fh.write(b'0'); fh.flush(); fh.seek(0)\n"
+            "    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)\n"
+            "else:\n"
+            "    import fcntl\n"
+            "    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "print('LOCKED', flush=True)\n"
+            "sys.stdin.readline()\n"
+        )
+        holder = subprocess.Popen(
+            [sys.executable, "-I", "-c", holder_code, lock_file],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+            with hk._git_sync_lock(blocking=False) as acq:
+                self.assertFalse(acq, "Non-blocking _git_sync_lock must yield False while another process holds the lock")
+        finally:
+            try:
+                holder.stdin.write("\n")
+                holder.stdin.flush()
+            except Exception:
+                pass
+            holder.wait(timeout=5)
+            for pipe in (holder.stdin, holder.stdout, holder.stderr):
+                try:
+                    if pipe:
+                        pipe.close()
+                except Exception:
+                    pass
+        with hk._git_sync_lock(blocking=False) as acq_after:
+            self.assertTrue(acq_after, "Lock must be acquirable again once holder exits")
+            # Re-entrant acquisition in the same thread must succeed without self-deadlock
+            with hk._git_sync_lock(blocking=False) as acq_nested:
+                self.assertTrue(acq_nested)
+
 
 if __name__ == "__main__":
     os.makedirs(BASE_DIR, exist_ok=True)

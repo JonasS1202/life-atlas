@@ -30,8 +30,209 @@ sys.dont_write_bytecode = True
 
 _PRE_PARSED_DATA = None
 _PRE_RAW_STDIN = None
+_PRE_TRANSCRIPT_INFO = None
 _AUTOMATED_BYTES = (b"<task-notification>", b"[SYSTEM NOTIFICATION", b"Subagent hand-back", b"<side-sessions-event>")
 _FAST_BRAIN = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+_WARMUP_COOLDOWN_S = 30.0
+_WORKER_ROLES = frozenset(("subagent", "worker", "swarm_worker", "monitor", "verifier"))
+_WORKER_MSG_MARKERS = (
+    "[swarm]",
+    "[board]",
+    "[monitor]",
+    "You have just started. Your assignment",
+    "[Message] timestamp=",
+)
+_BRAIN_MUTATING_TOOLS = frozenset((
+    "write", "write_file", "write_to_file",
+    "edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content",
+))
+_BRAIN_SHELL_TOOLS = frozenset(("bash", "run_command", "run_shell_command"))
+
+
+def _is_native_subagent_payload(data):
+    """Detect explicit subagent/swarm metadata if provided by the host agent runtime."""
+    if not isinstance(data, dict):
+        return False
+    if data.get("isSubagent") is True or data.get("is_subagent") is True:
+        return True
+    if (
+        data.get("parentConversationId")
+        or data.get("parent_conversation_id")
+        or data.get("swarmName")
+        or data.get("swarmId")
+    ):
+        return True
+    role = str(data.get("agentRole") or data.get("agentType") or data.get("agent_type") or "").strip().lower()
+    return role in _WORKER_ROLES
+
+
+def _has_worker_marker(text):
+    if not text:
+        return False
+    return any(m in text for m in _WORKER_MSG_MARKERS)
+
+
+def _tool_call_touches_brain(tc, brain_norm):
+    if not isinstance(tc, dict):
+        return False
+    tlow = str(tc.get("name") or "").strip().lower()
+    args = tc.get("args")
+    if isinstance(args, str):
+        try:
+            args = _fast_json_loads(args)
+        except Exception:
+            args = {}
+    if not isinstance(args, dict):
+        return False
+    if tlow in _BRAIN_MUTATING_TOOLS:
+        raw_p = str(
+            args.get("file_path") or args.get("path") or args.get("Path")
+            or args.get("TargetFile") or args.get("AbsolutePath") or ""
+        ).strip()
+        if not raw_p:
+            return False
+        p_slash = raw_p.replace("\\", "/").lower()
+        if p_slash.startswith("brain/") or "/brain/" in p_slash:
+            return True
+        if brain_norm:
+            try:
+                p_norm = os.path.normcase(os.path.normpath(os.path.expanduser(raw_p)))
+                if _ptu_is_under(p_norm, brain_norm):
+                    return True
+            except Exception:
+                pass
+        return False
+    if tlow in _BRAIN_SHELL_TOOLS:
+        cmd = str(args.get("command") or args.get("CommandLine") or "").replace("\\", "/").lower()
+        return ("atlas.py" in cmd) or ("brain/" in cmd) or ("/brain" in cmd)
+    return False
+
+
+def _inspect_ag_transcript_state(transcript_path, brain_dir=None):
+    """Fast, pure-stdlib inspection of an Antigravity `transcript.jsonl` (head 32 KB + tail 200 KB).
+
+    Distinguishes real user conversations (`USER_INPUT` at step 0) from `/swarm` workers,
+    background subagents (0 `USER_INPUT` steps, system `[swarm]`/`[board]`/`[Message]` dispatch),
+    and board/monitor wakeups (no new `USER_INPUT` after trailing system messages).
+    """
+    info = {
+        "exists": False,
+        "has_user_input": False,
+        "last_user_step": None,
+        "last_user_text": "",
+        "started_as_worker": False,
+        "last_step_is_user": False,
+        "trailing_worker_wakeup": False,
+        "touched_brain": False,
+    }
+    if not transcript_path or not isinstance(transcript_path, str):
+        return info
+    try:
+        st_f = os.stat(transcript_path)
+    except OSError:
+        return info
+    size = st_f.st_size
+    if size <= 0:
+        return info
+    info["exists"] = True
+    try:
+        with open(transcript_path, "rb") as fh:
+            if size <= 256_000:
+                head_lines = fh.read().decode("utf-8", errors="replace").splitlines()
+                tail_lines = head_lines
+                same_slice = True
+            else:
+                head_raw = fh.read(32_768).decode("utf-8", errors="replace").splitlines()
+                if head_raw:
+                    head_raw = head_raw[:-1]  # drop potentially truncated trailing line
+                fh.seek(max(0, size - 200_000))
+                tail_raw = fh.read().decode("utf-8", errors="replace").splitlines()
+                if tail_raw:
+                    tail_raw = tail_raw[1:]  # drop potentially truncated leading line
+                head_lines = head_raw
+                tail_lines = tail_raw
+                same_slice = False
+    except OSError:
+        return info
+
+    def _parse_rows(lines):
+        out = []
+        for ln in lines:
+            s = ln.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                obj = _fast_json_loads(s)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except Exception:
+                continue
+        return out
+
+    head_rows = _parse_rows(head_lines)
+    tail_rows = head_rows if same_slice else _parse_rows(tail_lines)
+    if not head_rows and not tail_rows:
+        return info
+
+    # 1. Inspect head to see whether conversation started as a user chat or as a worker/subagent
+    head_has_ui = any(r.get("type") == "USER_INPUT" for r in head_rows)
+    first_non_hook = next((r for r in head_rows if r.get("source") != "SYSTEM_SDK"), None)
+    if first_non_hook is not None:
+        if first_non_hook.get("type") == "SYSTEM_MESSAGE" and first_non_hook.get("source") == "SYSTEM":
+            if _has_worker_marker(str(first_non_hook.get("content") or "")):
+                info["started_as_worker"] = True
+        elif first_non_hook.get("type") != "USER_INPUT" and not head_has_ui:
+            info["started_as_worker"] = True
+
+    # 2. Inspect tail for latest USER_INPUT, trailing worker/board wakeups, and brain/ mutations
+    brain_norm = os.path.normcase(os.path.normpath(brain_dir or _FAST_BRAIN))
+    last_ui_idx = -1
+    for i, r in enumerate(tail_rows):
+        if r.get("type") == "USER_INPUT":
+            last_ui_idx = i
+            s_idx = r.get("step_index")
+            info["last_user_step"] = s_idx if isinstance(s_idx, int) else i
+            info["last_user_text"] = str(r.get("content") or "").strip()[:200]
+        if not info["touched_brain"] and r.get("type") == "PLANNER_RESPONSE":
+            for tc in (r.get("tool_calls") or ()):
+                if _tool_call_touches_brain(tc, brain_norm):
+                    info["touched_brain"] = True
+                    break
+
+    info["has_user_input"] = head_has_ui or (last_ui_idx >= 0)
+    if not info["has_user_input"]:
+        info["started_as_worker"] = True
+
+    last_non_hook = next((r for r in reversed(tail_rows) if r.get("source") != "SYSTEM_SDK"), None)
+    if last_non_hook is not None and last_non_hook.get("type") == "USER_INPUT":
+        info["last_step_is_user"] = True
+
+    if last_ui_idx >= 0:
+        for r in tail_rows[last_ui_idx + 1:]:
+            if r.get("type") == "SYSTEM_MESSAGE" and r.get("source") == "SYSTEM":
+                if _has_worker_marker(str(r.get("content") or "")):
+                    info["trailing_worker_wakeup"] = True
+                    break
+    return info
+
+
+def _should_skip_ag_prompt(data, tinfo=None):
+    """Return True when an Antigravity `PreInvocation` belongs to a Swarm worker, subagent, or system wakeup."""
+    if _is_native_subagent_payload(data):
+        return True
+    prompt = str(data.get("lastUserInput") or "")
+    tp = data.get("transcriptPath") or ""
+    if tinfo is None and tp:
+        tinfo = _inspect_ag_transcript_state(tp)
+    if not prompt.strip():
+        # Allow empty text ONLY when the latest transcript step is an explicit USER_INPUT (e.g. attachment-only).
+        return not bool(tinfo and tinfo.get("last_step_is_user"))
+    if tinfo and tinfo.get("exists"):
+        if tinfo.get("started_as_worker") and not tinfo.get("has_user_input"):
+            return True
+        if tinfo.get("trailing_worker_wakeup"):
+            return True
+    return False
 
 
 def _ptu_is_under(path_norm, root_norm):
@@ -432,11 +633,28 @@ def _run_pre_tool_use_cli(agent):
         return 0
 
 
-# Ultra-fast early exit (< 25 ms) BEFORE heavy stdlib & `atlas_lib` imports on `pre_tool_use` and
-# non-first Antigravity `PreInvocation` calls (`invocationNum != 0`).
+# Ultra-fast early exit (< 25 ms) BEFORE heavy stdlib & `atlas_lib` imports on `pre_tool_use`,
+# burst Antigravity `SessionStart` warmups within cooldown, and non-first/worker/wakeup `PreInvocation` calls.
 if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[2] == "pre_tool_use":
     if sys.argv[1] in ("claude", "antigravity"):
         sys.exit(_run_pre_tool_use_cli(sys.argv[1]))
+
+if (
+    __name__ == "__main__"
+    and not os.environ.get("ATLAS_PROBE")
+    and len(sys.argv) >= 3
+    and sys.argv[1] == "antigravity"
+    and sys.argv[2] == "session"
+):
+    try:
+        import time as _t_fast
+        _wstamp = os.path.join(_FAST_BRAIN, "_atlas", "cache", "warmup.stamp")
+        _wage = _t_fast.time() - os.path.getmtime(_wstamp)
+        if 0.0 <= _wage < _WARMUP_COOLDOWN_S:
+            sys.stdout.write("{}")
+            sys.exit(0)
+    except OSError:
+        pass
 
 if __name__ == "__main__" and not os.environ.get("ATLAS_PROBE") and len(sys.argv) >= 3 and sys.argv[2] == "prompt":
     _ag_fast = sys.argv[1]
@@ -462,15 +680,29 @@ if __name__ == "__main__" and not os.environ.get("ATLAS_PROBE") and len(sys.argv
                             if int(_raw_b[_i:_j]) != 0:
                                 sys.exit(0)
             _PRE_RAW_STDIN = _raw_b.decode("utf-8", errors="replace")
-            if _raw_b and any(m in _raw_b for m in _AUTOMATED_BYTES):
-                import json as _jfast
-                _dfast = _jfast.loads(_PRE_RAW_STDIN)
-                _PRE_PARSED_DATA = _dfast
-                _pfast = (_dfast.get("lastUserInput") if _ag_fast == "antigravity" else _dfast.get("prompt")) or ""
-                if any(m.decode("ascii") in _pfast for m in _AUTOMATED_BYTES):
-                    sys.exit(0)
+            if _ag_fast == "antigravity":
+                _dfast = _fast_json_loads(_PRE_RAW_STDIN or "{}")
+                if isinstance(_dfast, dict):
+                    _PRE_PARSED_DATA = _dfast
+                    _tp_fast = _dfast.get("transcriptPath") or ""
+                    _PRE_TRANSCRIPT_INFO = _inspect_ag_transcript_state(_tp_fast, _FAST_BRAIN) if _tp_fast else None
+                    if _should_skip_ag_prompt(_dfast, _PRE_TRANSCRIPT_INFO):
+                        sys.exit(0)
+                    _pfast = str(_dfast.get("lastUserInput") or "")
+                    if any(m.decode("ascii") in _pfast for m in _AUTOMATED_BYTES):
+                        sys.exit(0)
+            elif _raw_b and any(m in _raw_b for m in _AUTOMATED_BYTES):
+                _dfast = _fast_json_loads(_PRE_RAW_STDIN)
+                if isinstance(_dfast, dict):
+                    _PRE_PARSED_DATA = _dfast
+                    if _is_native_subagent_payload(_dfast):
+                        sys.exit(0)
+                    _pfast = str(_dfast.get("prompt") or "")
+                    if any(m.decode("ascii") in _pfast for m in _AUTOMATED_BYTES):
+                        sys.exit(0)
         except Exception:
             _PRE_PARSED_DATA = None
+            _PRE_TRANSCRIPT_INFO = None
 
 import contextlib
 import datetime as dt
@@ -580,7 +812,129 @@ TODO_RX = re.compile(
 
 _STATE_THREAD_LOCK = threading.RLock()
 _STATE_LOCK_STATE = threading.local()
+_GIT_THREAD_LOCK = threading.RLock()
+_GIT_LOCK_STATE = threading.local()
 _PROBE_ERRORS = []
+
+
+@contextlib.contextmanager
+def _git_sync_lock(blocking=False, timeout=3.0):
+    """Cross-platform re-entrant advisory file lock around `brain/.git` sync operations.
+
+    Prevents concurrent `git pull --rebase` / `git commit` / `git push` races (e.g. multiple
+    Swarm workers spawning simultaneously and corrupting `.git/FETCH_HEAD` or `.git/index.lock`).
+    Yields True when acquired (or on unexpected OS setup error to stay fail-open), False when
+    busy and not acquired within `timeout` (or immediately when `blocking=False`).
+    """
+    lock_fh = None
+    locked_mode = None
+    lock_key = None
+    acquired = False
+    with _GIT_THREAD_LOCK:
+        try:
+            cache_dir = os.path.dirname(CACHE)
+            os.makedirs(cache_dir, exist_ok=True)
+            lock_path = os.path.join(cache_dir, "git_sync.lock")
+            lock_key = os.path.normcase(os.path.realpath(lock_path))
+            held = getattr(_GIT_LOCK_STATE, "depths", None)
+            if held is None:
+                held = {}
+                _GIT_LOCK_STATE.depths = held
+            if held.get(lock_key, 0) > 0:
+                held[lock_key] += 1
+                try:
+                    yield True
+                finally:
+                    held[lock_key] -= 1
+                    if held[lock_key] <= 0:
+                        held.pop(lock_key, None)
+                return
+            lock_fh = open(lock_path, "a+b")
+            deadline = time.monotonic() + (max(0.0, float(timeout)) if blocking else 0.0)
+            if os.name == "nt":
+                import msvcrt
+                lock_fh.seek(0)
+                if os.path.getsize(lock_path) == 0:
+                    lock_fh.write(b"0")
+                    lock_fh.flush()
+                    lock_fh.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked_mode = "nt"
+                        acquired = True
+                        break
+                    except OSError:
+                        if not blocking or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.05)
+            else:
+                import fcntl
+                while True:
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked_mode = "posix"
+                        acquired = True
+                        break
+                    except OSError:
+                        if not blocking or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.05)
+        except Exception:
+            if lock_fh is not None:
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
+                lock_fh = None
+            acquired = True
+        if acquired and lock_key is not None and locked_mode is not None:
+            held[lock_key] = 1
+        try:
+            yield acquired
+        finally:
+            if acquired and lock_key is not None and locked_mode is not None:
+                held[lock_key] = held.get(lock_key, 1) - 1
+                if held[lock_key] <= 0:
+                    held.pop(lock_key, None)
+            if lock_fh is not None:
+                if acquired:
+                    try:
+                        if locked_mode == "nt":
+                            import msvcrt
+                            lock_fh.seek(0)
+                            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        elif locked_mode == "posix":
+                            import fcntl
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
+
+
+def _warmup_stamp_path():
+    return os.path.join(os.path.dirname(CACHE), "warmup.stamp")
+
+
+def _warmup_is_fresh():
+    try:
+        age = time.time() - os.path.getmtime(_warmup_stamp_path())
+        return 0.0 <= age < _WARMUP_COOLDOWN_S
+    except OSError:
+        return False
+
+
+def _touch_warmup_stamp():
+    try:
+        stamp = _warmup_stamp_path()
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        with open(stamp, "wb") as fh:
+            fh.write(b"1")
+    except OSError:
+        pass
 
 
 @contextlib.contextmanager
@@ -1056,45 +1410,51 @@ def pull():
     """Multi-device: fetch the newest brain before the chat starts.
 
     Offline / DNS / unreachable remotes fail silently; real rebase/merge conflicts abort cleanly and notify.
-    Guards against `.git/index.lock` collisions and surfaces a concise 1-line git error on real failures.
+    Serialized via non-blocking `_git_sync_lock` to prevent concurrent `.git/FETCH_HEAD` / `index.lock` races
+    (e.g. multiple Swarm workers spawning simultaneously).
     """
     git_dir = os.path.join(BRAIN, ".git")
-    if not os.path.isdir(git_dir) or not _git("remote").stdout.strip():
+    if not os.path.isdir(git_dir):
         return ""
-    idx_lock = os.path.join(git_dir, "index.lock")
-    if os.path.exists(idx_lock):
-        try:
-            lock_age = time.time() - os.path.getmtime(idx_lock)
-        except OSError:
-            lock_age = 0.0
-        if lock_age < 60.0:
+    with _git_sync_lock(blocking=False) as acquired:
+        if not acquired:
             return ""
-        return "Sync: brain/.git/index.lock appears stale (>60s) — verify no git process is running, then remove it."
-    if _git("status", "--porcelain").stdout.strip():
-        _git("add", "-A")
-        _git("commit", "-q", "-m", "atlas: auto-commit before pull")
-    try:
-        res = _git("pull", "-q", "--rebase", timeout=8)
-    except subprocess.TimeoutExpired:
-        return ""
-    if res.returncode == 0:
-        return ""
-    err_out = f"{res.stderr or ''}\n{res.stdout or ''}"
-    err_line = next((l.strip() for l in err_out.splitlines() if l.strip()), "")[:140]
-    in_rebase = (
-        os.path.exists(os.path.join(git_dir, "rebase-merge"))
-        or os.path.exists(os.path.join(git_dir, "rebase-apply"))
-    )
-    if in_rebase or CONFLICT_ERR_RX.search(err_out):
+        if not _git("remote").stdout.strip():
+            return ""
+        idx_lock = os.path.join(git_dir, "index.lock")
+        if os.path.exists(idx_lock):
+            try:
+                lock_age = time.time() - os.path.getmtime(idx_lock)
+            except OSError:
+                lock_age = 0.0
+            if lock_age < 60.0:
+                return ""
+            return "Sync: brain/.git/index.lock appears stale (>60s) — verify no git process is running, then remove it."
+        if _git("status", "--porcelain").stdout.strip():
+            _git("add", "-A")
+            _git("commit", "-q", "-m", "atlas: auto-commit before pull")
+        try:
+            res = _git("pull", "-q", "--rebase", timeout=8)
+        except subprocess.TimeoutExpired:
+            return ""
+        if res.returncode == 0:
+            return ""
+        err_out = f"{res.stderr or ''}\n{res.stdout or ''}"
+        err_line = next((l.strip() for l in err_out.splitlines() if l.strip()), "")[:140]
+        in_rebase = (
+            os.path.exists(os.path.join(git_dir, "rebase-merge"))
+            or os.path.exists(os.path.join(git_dir, "rebase-apply"))
+        )
+        if in_rebase or CONFLICT_ERR_RX.search(err_out):
+            _git("rebase", "--abort")
+            return ("Sync: pulling the brain from its remote hit a merge conflict (rebase aborted cleanly; local files "
+                    "untouched). Tell the user and resolve it with them (git -C brain pull --rebase).")
+        if OFFLINE_ERR_RX.search(err_out):
+            return ""
         _git("rebase", "--abort")
-        return ("Sync: pulling the brain from its remote hit a merge conflict (rebase aborted cleanly; local files "
-                "untouched). Tell the user and resolve it with them (git -C brain pull --rebase).")
-    if OFFLINE_ERR_RX.search(err_out):
-        return ""
-    _git("rebase", "--abort")
-    detail = f" ({err_line})" if err_line else ""
-    return (f"Sync: pulling the brain from its remote failed{detail}. Tell the user; if it is a conflict, "
-            "resolve it with them (git -C brain pull --rebase).")
+        detail = f" ({err_line})" if err_line else ""
+        return (f"Sync: pulling the brain from its remote failed{detail}. Tell the user; if it is a conflict, "
+                "resolve it with them (git -C brain pull --rebase).")
 
 
 def foreign_items(root, user_home=None):
@@ -1129,36 +1489,48 @@ def _spawn_detached_coach_sync(root_dir):
 
 
 def session_warmup(cwd, session):
-    """Warm up git remote & SQLite index on Antigravity `SessionStart` without burning daily state or stalling."""
-    st_snap = _state()
-    try:
-        msg = pull()
-    except Exception as exc:
-        _log_hook_error("warmup.pull", exc)
-        msg = ""
-    load_index(budget=INDEX_BUDGET_S)
-    try:
-        conn_w = _mod("coach_connectors").connector_status_summary(BRAIN)
-        if conn_w.get("strava_connected") or conn_w.get("garmin_connected") or conn_w.get("google_health_connected"):
-            last_s = st_snap.get("last_strava_sync")
-            age_d = _age_days(last_s) if last_s else None
-            age_m = (age_d * 1440.0) if age_d is not None else 9999.0
-            if age_m >= 60.0:
-                _spawn_detached_coach_sync(_root())
-    except Exception as exc:
-        _log_hook_error("warmup.coach_sync", exc)
+    """Warm up git remote & SQLite index on Antigravity `SessionStart` without burning daily state or stalling.
 
-    def _mut(cur):
-        if msg:
-            prev = cur.get("pending_pull_msg", "")
-            cur["pending_pull_msg"] = (prev + "\n" + msg).strip() if prev and msg not in prev else (msg or prev)
-        if session:
-            _session(cur, session)["warmed_at"] = _now_iso()
-        cur["last_hook_run"] = _now_iso()
+    Uses a non-blocking git-sync lock + 30 s cooldown stamp so simultaneous Swarm workers skip redundant
+    pulls/index syncs in < 15 ms and never bloat `state.json["sessions"]` before a real user prompt.
+    """
+    if not PROBE and _warmup_is_fresh():
+        sys.stdout.write("{}")
+        return
+    with _git_sync_lock(blocking=False) as acquired:
+        if not acquired or (not PROBE and _warmup_is_fresh()):
+            sys.stdout.write("{}")
+            return
+        if not PROBE:
+            _touch_warmup_stamp()
+        st_snap = _state()
+        try:
+            msg = pull()
+        except Exception as exc:
+            _log_hook_error("warmup.pull", exc)
+            msg = ""
+        load_index(budget=INDEX_BUDGET_S)
+        try:
+            conn_w = _mod("coach_connectors").connector_status_summary(BRAIN)
+            if conn_w.get("strava_connected") or conn_w.get("garmin_connected") or conn_w.get("google_health_connected"):
+                last_s = st_snap.get("last_strava_sync")
+                age_d = _age_days(last_s) if last_s else None
+                age_m = (age_d * 1440.0) if age_d is not None else 9999.0
+                if age_m >= 60.0:
+                    _spawn_detached_coach_sync(_root())
+        except Exception as exc:
+            _log_hook_error("warmup.coach_sync", exc)
 
-    st_saved = update_state(_mut)
-    if not PROBE:
-        _sync_antigravity_router(st_saved)
+        def _mut(cur):
+            if msg:
+                prev = cur.get("pending_pull_msg", "")
+                cur["pending_pull_msg"] = (prev + "\n" + msg).strip() if prev and msg not in prev else (msg or prev)
+            cur["last_hook_run"] = _now_iso()
+
+        st_saved = update_state(_mut)
+        if not PROBE:
+            _sync_antigravity_router(st_saved)
+            _touch_warmup_stamp()
     sys.stdout.write("{}")
 
 
@@ -1519,7 +1891,7 @@ def _detect_user_extensions(prompt):
     return _mod("graph_engine").detect_user_extensions(BRAIN, prompt)
 
 
-def prompt_text(prompt, cwd, session):
+def prompt_text(prompt, cwd, session, user_step_meta=None):
     ge = _mod("graph_engine")
     idx = load_index(budget=INDEX_BUDGET_S)
     st = _state()
@@ -1751,6 +2123,9 @@ def prompt_text(prompt, cwd, session):
                 cur["last_error_notified"] = err_notified
             if err_mtime_seen > float(cur.get("last_error_log_mtime") or 0.0):
                 cur["last_error_log_mtime"] = err_mtime_seen
+            if user_step_meta is not None:
+                cs["last_user_step"] = user_step_meta[0]
+                cs["last_user_text"] = user_step_meta[1]
         update_state(_mut_prompt)
     return "\n".join(lines)
 
@@ -1760,29 +2135,32 @@ def prompt_text(prompt, cwd, session):
 def autocommit_and_push():
     if not os.path.isdir(os.path.join(BRAIN, ".git")):
         return
-    if _git("status", "--porcelain").stdout.strip():
-        _git("add", "-A")
-        _git("commit", "-q", "-m", "atlas: auto-commit at end of turn")
-    if not _git("remote").stdout.strip():
-        return
-    st = _state()
-    # Push after every turn with new commits (other devices should see them soon); only after a failed push (offline)
-    # wait PUSH_RETRY_MIN before trying again, so turns do not keep stalling on a dead network.
-    failed = _age_days(st["push_failed"]) if st.get("push_failed") else None
-    if failed is not None and failed * 1440 < PUSH_RETRY_MIN:
-        return
-    ahead = _git("rev-list", "--count", "@{u}..HEAD")
-    if ahead.returncode == 0 and ahead.stdout.strip() == "0":
-        return
-    branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "main"
-    ok = _git("push", "-q", "-u", "origin", branch, timeout=12).returncode == 0
-    def _mut_push(cur):
-        if ok:
-            cur["last_push"] = _now_iso()
-            cur.pop("push_failed", None)
-        else:
-            cur["push_failed"] = _now_iso()
-    update_state(_mut_push)
+    with _git_sync_lock(blocking=True, timeout=3.0) as acquired:
+        if not acquired:
+            return
+        if _git("status", "--porcelain").stdout.strip():
+            _git("add", "-A")
+            _git("commit", "-q", "-m", "atlas: auto-commit at end of turn")
+        if not _git("remote").stdout.strip():
+            return
+        st = _state()
+        # Push after every turn with new commits (other devices should see them soon); only after a failed push (offline)
+        # wait PUSH_RETRY_MIN before trying again, so turns do not keep stalling on a dead network.
+        failed = _age_days(st["push_failed"]) if st.get("push_failed") else None
+        if failed is not None and failed * 1440 < PUSH_RETRY_MIN:
+            return
+        ahead = _git("rev-list", "--count", "@{u}..HEAD")
+        if ahead.returncode == 0 and ahead.stdout.strip() == "0":
+            return
+        branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "main"
+        ok = _git("push", "-q", "-u", "origin", branch, timeout=12).returncode == 0
+        def _mut_push(cur):
+            if ok:
+                cur["last_push"] = _now_iso()
+                cur.pop("push_failed", None)
+            else:
+                cur["push_failed"] = _now_iso()
+        update_state(_mut_push)
 
 
 def _autolink_daily_entry(line_text, journal_dir):
@@ -1992,13 +2370,86 @@ def stop(agent, data):
     st = _state()
     s = settings()
     ag_did_work = False
+    tinfo = None
     if agent == "claude":
         session = str(data.get("session_id") or "")
         last = data.get("last_assistant_message") or ""
+        is_worker = _is_native_subagent_payload(data)
     else:
         session = str(data.get("conversationId") or "")
-        last, ag_did_work = _parse_antigravity_turn(data.get("transcriptPath"))
+        tp = data.get("transcriptPath")
+        tinfo = _inspect_ag_transcript_state(tp, BRAIN) if tp else None
+        last, ag_did_work = _parse_antigravity_turn(tp)
+        is_worker = (
+            _is_native_subagent_payload(data)
+            or bool(tinfo and tinfo.get("exists") and (tinfo.get("started_as_worker") or not tinfo.get("has_user_input")))
+            or (
+                not (tinfo and tinfo.get("exists"))
+                and not str(data.get("lastUserInput") or "").strip()
+                and session not in st.get("sessions", {})
+            )
+        )
     context = st.get("sessions", {}).get(session, {}).get("project") or "—"
+    marker = bool(MARKER.search(last))
+
+    if is_worker:
+        # Swarm workers & background subagents must NEVER trigger `Atlas reminder` extra LLM turns
+        # or interfere with `brain/.git` when they didn't touch `brain/` or emit an `Atlas:` line.
+        touched_brain = bool(tinfo and tinfo.get("touched_brain"))
+        if not marker and not touched_brain:
+            return
+        if marker and s.get("daily_log", "on") != "off" and not st.get("sessions", {}).get(session, {}).get("do_not_store"):
+            try:
+                daily_log(last, context)
+            except Exception as exc:
+                _log_hook_error("stop.daily_log", exc)
+        brain_dirty = bool(_git("status", "--porcelain").stdout.strip()) if os.path.isdir(os.path.join(BRAIN, ".git")) else touched_brain
+        if not brain_dirty:
+            return
+        try:
+            _auto_heal_dirty_brain_pages()
+        except Exception as exc:
+            _log_hook_error("stop.auto_heal", exc)
+        deleted_cal_tasks = []
+        try:
+            deleted_cal_tasks = _detect_deleted_open_calendar_tasks()
+        except Exception as exc:
+            _log_hook_error("stop.calendar_guard", exc)
+        if not deleted_cal_tasks:
+            try:
+                _mod("cal_sync").auto_push_on_stop(BRAIN, timeout=4.0)
+            except Exception as exc:
+                _log_hook_error("stop.cal_sync_push", exc)
+            try:
+                autocommit_and_push()
+            except Exception as exc:
+                _log_hook_error("stop.autocommit", exc)
+            return
+        preview = "; ".join(deleted_cal_tasks[:4])
+        if len(deleted_cal_tasks) > 4:
+            preview += f" (+{len(deleted_cal_tasks) - 4} more)"
+        guard_reason = (
+            f"Atlas safety guard - {len(deleted_cal_tasks)} open task(s) were deleted from calendar/ "
+            f"instead of marked [x] or [-]: {preview}. Auto-commit and external calendar push were skipped "
+            f"to protect these tasks. Restore any accidentally removed task(s) from git "
+            f"(`git -C brain checkout -- calendar/` or `git -C brain show HEAD:calendar/README.md`) "
+            f"or confirm intentional deletion with the user."
+        )
+        if agent == "claude":
+            if not data.get("stop_hook_active"):
+                emit_continue(agent, guard_reason)
+            return
+        if data.get("continuationActive") or data.get("fullyIdle") is False:
+            return
+        if data.get("terminationReason") not in (None, "model_stop", "NO_TOOL_CALL"):
+            return
+        key = hashlib.sha256((session + (data.get("lastUserInput") or "")).encode("utf-8")).hexdigest()[:16]
+        g_key = f"guard:{key}"
+        if _state().get("antigravity_last_guard") != g_key:
+            update_state(lambda cur: cur.__setitem__("antigravity_last_guard", g_key))
+            emit_continue(agent, guard_reason)
+        return
+
     if s.get("daily_log", "on") != "off" and not st.get("sessions", {}).get(session, {}).get("do_not_store"):
         try:
             daily_log(last, context)
@@ -2034,7 +2485,6 @@ def stop(agent, data):
             f"(`git -C brain checkout -- calendar/` or `git -C brain show HEAD:calendar/README.md`) "
             f"or confirm intentional deletion with the user."
         )
-    marker = bool(MARKER.search(last))
     if agent == "claude":
         if data.get("stop_hook_active"):
             return
@@ -2107,17 +2557,33 @@ def main():
             prompt = data.get("prompt") or ""
         if AUTOMATED.search(prompt):
             return
+        if not PROBE and _is_native_subagent_payload(data):
+            return
         if agent == "antigravity":
+            tinfo = None
+            if not PROBE:
+                tp = data.get("transcriptPath") or ""
+                tinfo = _PRE_TRANSCRIPT_INFO if _PRE_TRANSCRIPT_INFO is not None else (_inspect_ag_transcript_state(tp, BRAIN) if tp else None)
+                if _should_skip_ag_prompt(data, tinfo):
+                    return
             today = dt.date.today().isoformat()
             st_pre = _state()
             sess_pre = st_pre.get("sessions", {}).get(session, {}) if session else {}
-            need_session = PROBE or (not session) or (sess_pre.get("session_injected") != today)
+            user_step_meta = None
+            if not PROBE and tinfo and tinfo.get("exists") and tinfo.get("last_user_step") is not None:
+                cur_step = tinfo["last_user_step"]
+                cur_text = tinfo["last_user_text"]
+                if sess_pre.get("last_user_step") == cur_step and sess_pre.get("last_user_text") == cur_text:
+                    return
+                user_step_meta = (cur_step, cur_text)
+            started_as_worker = bool(tinfo and tinfo.get("started_as_worker"))
+            need_session = PROBE or ((not started_as_worker) and ((not session) or (sess_pre.get("session_injected") != today)))
             s_out = ""
             if need_session:
                 # `SessionStart` (`session_warmup`) owns git pull in Antigravity so `PreInvocation` stays <300 ms
                 # and never collides with a concurrent `SessionStart` on `.git/index.lock`.
                 s_out = session_text(cwd, session, skip_pull=True)
-            p_out = prompt_text(prompt, cwd, session)
+            p_out = prompt_text(prompt, cwd, session, user_step_meta=user_step_meta)
             um_brief = None
             if need_session and s_out and str(settings().get("briefing_user_markdown", "false")).strip().lower() == "true":
                 um_brief = _build_user_markdown_briefing(s_out)

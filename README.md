@@ -145,10 +145,10 @@ test suite (`python -I tests/run.py`) and a separate test Atlas (`python -I dev/
 
 ## Status
 
-Version 2.0.5. Built from a setup in daily professional use, generalised for every part of life. Pure Python stdlib,
+Version 2.0.6. Built from a setup in daily professional use, generalised for every part of life. Pure Python stdlib,
 Chat-first by design (modular `< 900`-line CLI router; 4-signal RRF + Temporal Decay search; `< 20 ms` proactive
-`PreToolUse` safety hook & `< 25 ms` prompt fast-path; Sleep-Time Consolidation & Bi-Temporal Fact Conflict Scanner;
-opt-in stdio MCP Server & WebDAV/HTTP Relay Mobile Capture Bridge; native Markdown calendar & smart to-do hub with
-Google Calendar + Apple iCloud / CalDAV `VEVENT`/`VTODO` sync; zero local HTML dashboards; Hybrid Multi-Horizon Coach
-Capability Engine). The Antigravity and Claude Code wiring follows the official docs as of 2026-11-29; verified checks
-are listed in [`core/adapters.md`](core/adapters.md).
+`PreToolUse` safety hook & `< 25 ms` prompt fast-path with `/swarm` & subagent hook isolation + locked Git sync;
+Sleep-Time Consolidation & Bi-Temporal Fact Conflict Scanner; opt-in stdio MCP Server & WebDAV/HTTP Relay Mobile Capture
+Bridge; native Markdown calendar & smart to-do hub with Google Calendar + Apple iCloud / CalDAV `VEVENT`/`VTODO` sync;
+zero local HTML dashboards; Hybrid Multi-Horizon Coach Capability Engine). The Antigravity and Claude Code wiring follows
+the official docs as of 2026-12-03; verified checks are listed in [`core/adapters.md`](core/adapters.md).
