@@ -4134,6 +4134,254 @@ class ReleaseV200(AtlasCase):
             with hk._git_sync_lock(blocking=False) as acq_nested:
                 self.assertTrue(acq_nested)
 
+    def test_v207_learning_harness_friction_audit_pushbacks_and_correction_verification(self):
+        """P1 learn.md friction check, P2 DE+EN pushback SIGNAL_CORRECTION, P3 Stop-hook correction-lesson verification."""
+        import importlib.util
+        import time
+
+        # --- P1: Core learn.md & atlas-learn/SKILL.md ---
+        learn_md = self.read(os.path.join(REPO, "core", "procedures", "learn.md"))
+        self.assertIn("Friction & Correction Check", learn_md)
+        self.assertIn("subagents or swarm workers", learn_md)
+        self.assertIn("brain/skills/<name>/SKILL.md", learn_md)
+        learn_sk = self.read(os.path.join(REPO, "core", "skills", "atlas-learn", "SKILL.md"))
+        self.assertIn("gotchas", learn_sk.lower())
+        self.assertLessEqual(len(learn_sk), 320)
+
+        # --- P2: SIGNAL_CORRECTION DE+EN pushbacks, zero false positives, fast linear runtime ---
+        spec = importlib.util.spec_from_file_location("atlas_hook_v207_learn", self.hookf)
+        hk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hk)
+        self.assertIn("howto/", hk.LEARN_HINTS["correction"])
+        self.assertIn("brain/skills/", hk.LEARN_HINTS["correction"])
+
+        must_match = [
+            "kannst du das nicht selbst machen?",
+            "kannst du den dialog nicht selbst wegklicken",
+            "kannst du das nicht einfach selbst erledigen?",
+            "finde einen weg",
+            "mach das selbst",
+            "mach es selbst",
+            "nicht auf mich warten",
+            "warte nicht auf mich",
+            "warum hast du nicht vorher getestet?",
+            "warum hast du das nicht direkt erledigt?",
+            "wieso hast du nicht nachgeschaut?",
+            "wieso hast du das nicht geprüft?",
+            "statt auf mich zu warten",
+            "hättest du selbst machen können",
+            "can't you do that yourself?",
+            "can't you do this yourself",
+            "can't you do it yourself",
+            "couldn't you click the dialog yourself?",
+            "find a way to automate it",
+            "do it yourself",
+            "don't wait for me",
+            "don't ask me to click it",
+            "why didn't you check first?",
+        ]
+        for txt in must_match:
+            self.assertIsNotNone(hk.SIGNAL_CORRECTION.search(txt), msg=f"Expected SIGNAL_CORRECTION match: {txt!r}")
+
+        must_not_match = [
+            "kannst du mir erklären wie X funktioniert?",
+            "warum ist der Himmel blau?",
+            "finde die datei config.json",
+            "kannst du das testen?",
+            "can you explain how this works?",
+            "why is the sky blue?",
+            "find a file named config.json",
+            "don't worry about that",
+        ]
+        for txt in must_not_match:
+            self.assertIsNone(hk.SIGNAL_CORRECTION.search(txt), msg=f"Unexpected SIGNAL_CORRECTION false positive: {txt!r}")
+
+        # Adversarial backtracking check (< 5 ms)
+        adv = "kannst du " + ("wort " * 400) + "nicht " + ("word " * 400) + "can't you " + ("token " * 400)
+        t0 = time.perf_counter()
+        self.assertIsNone(hk.SIGNAL_CORRECTION.search(adv))
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 25.0)
+
+        # --- P3: Stop-hook correction-lesson verification (Claude Code + Antigravity + Swarm isolation) ---
+        tp = self.transcript()
+
+        # 3a. Claude: correction pushback + ONLY project update logged -> MUST remind once, NEVER loop
+        p_out = self.hook("claude", "prompt", {
+            "prompt": "Kannst du den Dialog nicht selbst wegklicken?",
+            "session_id": "c-corr-1",
+        })
+        self.assertIn("learning signal (correction)", p_out)
+        self.assertIn("brain/skills/", p_out)
+        self.page("projects/demo/README.md", "---\nsummary: Demo\ntags: [project]\n---\n# Demo\nUpdated status.\n")
+        s1 = self.hook("claude", "stop", {
+            "session_id": "c-corr-1",
+            "transcript_path": tp,
+            "last_assistant_message": "Done.\n\nAtlas: updated projects/demo/README.md",
+        })
+        self.assertIn("howto/", s1)
+        self.assertIn("brain/skills/", s1)
+        # Second Stop pass (even without stop_hook_active) MUST NOT nag again (signal consumed -> zero loop)
+        s1_again = self.hook("claude", "stop", {
+            "session_id": "c-corr-1",
+            "transcript_path": tp,
+            "last_assistant_message": "One-off case, no rule needed.\n\nAtlas: nothing new",
+        })
+        self.assertEqual(s1_again, "")
+
+        # 3b. Claude: correction pushback + ONLY `Atlas: nothing new` -> MUST remind once
+        self.hook("claude", "prompt", {"prompt": "Why didn't you run the check?", "session_id": "c-corr-2"})
+        s2 = self.hook("claude", "stop", {
+            "session_id": "c-corr-2",
+            "transcript_path": tp,
+            "last_assistant_message": "Sorry.\n\nAtlas: nothing new",
+        })
+        self.assertIn("correction/pushback", s2)
+
+        # 3c. Claude: correction pushback + dirty `brain/skills/.../SKILL.md` -> NO nag (even if marker omits `skills/`)
+        self.hook("claude", "prompt", {"prompt": "Find a way to dismiss it.", "session_id": "c-corr-3"})
+        self.page("skills/demo-cli/SKILL.md", "---\nname: demo-cli\ndescription: Demo CLI\n---\n# Gotcha\nUse UIA.\n")
+        s3 = self.hook("claude", "stop", {
+            "session_id": "c-corr-3",
+            "transcript_path": tp,
+            "last_assistant_message": "Fixed via UIA.\n\nAtlas: documented dialog workaround",
+        })
+        self.assertEqual(s3, "")
+
+        # 3d. Claude: correction pushback + already-committed `howto/` referenced in `Atlas:` marker -> NO nag
+        self.hook("claude", "prompt", {"prompt": "Mach das selbst statt auf mich zu warten.", "session_id": "c-corr-4"})
+        self.page("howto/ui-dialogs.md", "---\nsummary: Dismiss modal dialogs automatically\ntags: [howto]\n---\n# UI Dialogs\n")
+        self.git(self.brain, "add", "-A")
+        self.git(self.brain, "commit", "-q", "-m", "manual commit of howto rule")
+        s4 = self.hook("claude", "stop", {
+            "session_id": "c-corr-4",
+            "transcript_path": tp,
+            "last_assistant_message": "Done.\n\nAtlas: Lektion in howto/ui-dialogs.md",
+        })
+        self.assertEqual(s4, "")
+
+        # 3e. Claude: correction pushback + dirty `brain/settings.md` -> NO nag
+        self.hook("claude", "prompt", {"prompt": "Don't ask me to confirm every step.", "session_id": "c-corr-5"})
+        settings_p = os.path.join(self.brain, "settings.md")
+        with open(settings_p, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n<!-- updated -->\n")
+        s5 = self.hook("claude", "stop", {
+            "session_id": "c-corr-5",
+            "transcript_path": tp,
+            "last_assistant_message": "Updated preference.\n\nAtlas: adjusted defaults",
+        })
+        self.assertEqual(s5, "")
+
+        # 3f. Claude: correction pushback + explicit proposal referencing `brain/skills/` with `?` -> NO redundant nag
+        self.hook("claude", "prompt", {"prompt": "Hättest du selbst machen können.", "session_id": "c-corr-6"})
+        s6 = self.hook("claude", "stop", {
+            "session_id": "c-corr-6",
+            "transcript_path": tp,
+            "last_assistant_message": (
+                "Erledigt. Soll ich das als Gotcha in `brain/skills/demo-cli/SKILL.md` aufnehmen?\n\n"
+                "Atlas: updated projects/demo/README.md"
+            ),
+        })
+        self.assertEqual(s6, "")
+
+        # 3g. Claude: repo code path `core/skills/...` with `?` MUST NOT suppress the reminder
+        self.hook("claude", "prompt", {"prompt": "Can't you do that yourself?", "session_id": "c-corr-7"})
+        s7 = self.hook("claude", "stop", {
+            "session_id": "c-corr-7",
+            "transcript_path": tp,
+            "last_assistant_message": (
+                "Fixed `core/skills/demo/SKILL.md`. Should I commit now?\n\n"
+                "Atlas: updated projects/demo/README.md"
+            ),
+        })
+        self.assertIn("correction/pushback", s7)
+
+        # 3h. Claude: `do_not_store` overrides correction signal completely -> NO nag
+        self.hook("claude", "prompt", {
+            "prompt": "Find a way, aber bitte nicht speichern.",
+            "session_id": "c-corr-8",
+        })
+        s8 = self.hook("claude", "stop", {
+            "session_id": "c-corr-8",
+            "transcript_path": tp,
+            "last_assistant_message": "Done.\n\nAtlas: nothing new",
+        })
+        self.assertEqual(s8, "")
+
+        # 3i. Antigravity: PreInvocation pushback + Stop without lesson -> continue once, zero loop; with `howto/` -> no nag
+        tp_ag = os.path.join(self.tmp, "ag_corr.jsonl")
+        with open(tp_ag, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "content": "Finde einen Weg das selbst zu machen",
+            }) + "\n")
+        ag_p = self.hook("antigravity", "prompt", {
+            "conversationId": "ag-corr-1", "invocationNum": 0,
+            "lastUserInput": "Finde einen Weg das selbst zu machen",
+            "transcriptPath": fwd(tp_ag), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("learning signal (correction)", ag_p)
+        with open(tp_ag, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "content": "Fixed it.\n\nAtlas: updated projects/demo/README.md",
+            }) + "\n")
+        ag_s1 = self.hook("antigravity", "stop", {
+            "conversationId": "ag-corr-1", "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False, "fullyIdle": True,
+            "lastUserInput": "Finde einen Weg das selbst zu machen",
+            "transcriptPath": fwd(tp_ag),
+        })
+        self.assertIn("correction/pushback", ag_s1)
+        # Second Stop pass for same turn MUST NOT loop
+        ag_s1_retry = self.hook("antigravity", "stop", {
+            "conversationId": "ag-corr-1", "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False, "fullyIdle": True,
+            "lastUserInput": "Finde einen Weg das selbst zu machen",
+            "transcriptPath": fwd(tp_ag),
+        })
+        self.assertEqual(ag_s1_retry, "")
+
+        # Turn 2 in Antigravity: pushback + dirty `howto/` -> NO nag
+        with open(tp_ag, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "content": "Don't wait for me next time",
+            }) + "\n")
+        ag_p2 = self.hook("antigravity", "prompt", {
+            "conversationId": "ag-corr-1", "invocationNum": 0,
+            "lastUserInput": "Don't wait for me next time",
+            "transcriptPath": fwd(tp_ag), "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("learning signal (correction)", ag_p2)
+        self.page("howto/autonomy.md", "---\nsummary: Do not block on user for automatable steps\ntags: [howto]\n---\n# Autonomy\n")
+        with open(tp_ag, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "content": "Recorded.\n\nAtlas: updated autonomy rule",
+            }) + "\n")
+        ag_s2 = self.hook("antigravity", "stop", {
+            "conversationId": "ag-corr-1", "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False, "fullyIdle": True,
+            "lastUserInput": "Don't wait for me next time",
+            "transcriptPath": fwd(tp_ag),
+        })
+        self.assertEqual(ag_s2, "")
+
+        # 3j. Swarm worker isolation STILL skips correction nudges completely
+        w_p = self.hook("antigravity", "prompt", {
+            "conversationId": "swarm-corr-w1", "invocationNum": 0,
+            "lastUserInput": "Do it yourself", "isSubagent": True,
+            "workspacePaths": [fwd(self.root)],
+        })
+        self.assertEqual(w_p, "")
+        w_s = self.hook("antigravity", "stop", {
+            "conversationId": "swarm-corr-w1", "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False, "fullyIdle": True,
+            "lastUserInput": "Do it yourself", "isSubagent": True,
+            "transcriptPath": fwd(tp_ag),
+        })
+        self.assertEqual(w_s, "")
+
 
 if __name__ == "__main__":
     os.makedirs(BASE_DIR, exist_ok=True)

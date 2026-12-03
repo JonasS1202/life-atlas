@@ -773,8 +773,23 @@ SIGNAL_EXPLICIT = re.compile(
     r"save (?:this|that)|note (?:that|this)|add (?:this )?to (?:my )?calendar|"
     r"don'?t forget|from now on|going forward|never again)\b")
 SIGNAL_CORRECTION = re.compile(
-    r"(?i)(^\s*(nein|nee|falsch|no|wrong)\b[\s,.!]|\b(stimmt nicht|ist falsch|war falsch|nicht so|falsch verstanden|"
-    r"korrigier|that'?s wrong|not like that|you misunderstood)\b)")
+    r"(?i)(^\s*(nein|nee|falsch|no|wrong)\b[\s,.!]|"
+    r"\b(stimmt nicht|ist falsch|war falsch|nicht so|falsch verstanden|"
+    r"korrigier|that'?s wrong|not like that|you misunderstood|"
+    r"kannst\s+du\s+(?:[\w'-]+\s+){0,4}nicht\s+(?:(?:auch|einfach|direkt|eben)\s+)?selb(?:st|er)|"
+    r"finde?\s+(?:einen|nen)\s+weg|"
+    r"mach(?:e)?\s+(?:das|es)\s+(?:doch\s+)?selb(?:st|er)|"
+    r"(?:nicht|statt)\s+auf\s+mich\s+(?:zu\s+)?warten|"
+    r"warte\s+nicht\s+auf\s+mich|"
+    r"(?:warum|wieso)\s+hast\s+du\s+(?:(?:das|es)\s+)?nicht|"
+    r"h[aä]ttest\s+du\s+(?:(?:das|es|nicht)\s+){0,2}selb(?:st|er)|"
+    r"can'?t\s+you\s+(?:[\w'-]+\s+){0,4}yourself|"
+    r"couldn'?t\s+you\s+(?:[\w'-]+\s+){0,5}yourself|"
+    r"find\s+a\s+way|"
+    r"do\s+(?:it|that|this)\s+yourself|"
+    r"don'?t\s+(?:wait\s+for\s+me|ask\s+me\s+to)|"
+    r"why\s+didn'?t\s+you)\b)"
+)
 SIGNAL_FACT = re.compile(
     r"(?i)(?:\b\d{1,2}\.\d{1,2}\.20\d{2}\b|\b20\d{2}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\s*uhr\b|"
     r"\b(?:diesen|n[aä]chste[n]?|kommenden)\s+(?:montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)\b|"
@@ -786,7 +801,7 @@ SIGNAL_FACT = re.compile(
 SIGNAL_META_SKIP = re.compile(r"(?i)\b(?:atlas-update|screenshot|thinking\s+path|hook|bugfix|probe|test)\b")
 LEARN_HINTS = {
     "explicit": "keep it now where it belongs (`atlas.py where <topic>`; rules/preferences go to howto/ or brain/settings.md) with Stand/verified date",
-    "correction": "a correction: fix the page it concerns and keep the lesson in howto/",
+    "correction": "a correction or pushback: fix the page it concerns and record the reusable lesson/gotcha in howto/ or brain/skills/<name>/SKILL.md (or propose it if confirmation is needed)",
     "fact": "capture-first: if this message states a new/updated fact, date, amount, contact, decision, or task status, file it now (`atlas.py where <topic>`) with Stand/verified date and end with `Atlas: <what changed where>`",
 }
 MAIL_RX = re.compile(
@@ -2221,9 +2236,52 @@ REMINDER = ("Atlas reminder - work was done without an `Atlas:` line. If somethi
             "gotcha, how to build or test, a fact about the user's life), file it where it belongs now; then end "
             "with one line `Atlas: <what changed where>` or `Atlas: nothing new`. Do not repeat the rest of the answer.")
 REMINDER_SIGNAL = ("Atlas reminder - the user gave a learning signal ({kind}) this turn and nothing was filed. Keep it "
-                   "now (correction: fix the page and record the lesson in howto/; 'from now on': a rule in howto/ or "
-                   "brain/settings.md), then end with one line `Atlas: <what changed where>`. Do not repeat the answer.")
+                   "now (correction: fix the page and record the lesson in howto/ or brain/skills/; 'from now on': a rule "
+                   "in howto/ or brain/settings.md), then end with one line `Atlas: <what changed where>`. Do not repeat the answer.")
+REMINDER_CORRECTION_LESSON = (
+    "Atlas reminder - a user correction/pushback signal was detected this turn, but only a non-rule/non-skill update "
+    "(or `nothing new`) was logged without touching `howto/`, `brain/skills/`, or `settings.md`. Record the reusable "
+    "lesson/gotcha in `howto/` or `brain/skills/<name>/SKILL.md` (or propose it concisely for user confirmation, or "
+    "briefly confirm if no lasting rule is needed), then end with `Atlas: <what changed where>` or `Atlas: nothing new`. "
+    "Do not repeat the rest of the answer."
+)
 LEARN_SUGGEST = (" This chat has run {n} turns without filing anything: suggest /atlas-learn to the user once.")
+_LESSON_MARKER_RX = re.compile(r"(?i)(?<![\w/.-])(?:brain/)?(?:howto/|skills/|settings\.md\b|router\.md\b)")
+_LESSON_PROPOSE_RX = re.compile(
+    r"(?i)(\?|\b(?:soll\s+ich|m[oö]chtest\s+du|willst\s+du|vorschlag|vorschlagen|"
+    r"propose|proposed|shall\s+i|should\s+i|want\s+me\s+to|confirm|best[aä]tig\w*)\b)"
+)
+
+
+def _is_lesson_brain_path(rel_path):
+    p = (rel_path or "").replace("\\", "/").lstrip("/").lower()
+    if p.startswith("brain/"):
+        p = p[6:]
+    return (
+        p.startswith("howto/")
+        or p.startswith("skills/")
+        or p in ("settings.md", "router.md")
+    )
+
+
+def _has_correction_lesson(dirty_paths, last_text):
+    """Return True when the turn wrote, logged, or explicitly proposed a rule/skill/settings lesson."""
+    for rel in (dirty_paths or ()):
+        if _is_lesson_brain_path(rel):
+            return True
+    txt = last_text or ""
+    if not txt:
+        return False
+    for m in MARKER_LINE.finditer(txt):
+        line_val = re.split(r'(?<!\\)"\s*[,}\]]', m.group(1))[0].strip().strip('"\\')
+        if _LESSON_MARKER_RX.search(line_val):
+            return True
+    for raw_ln in txt.splitlines():
+        if MARKER.match(raw_ln):
+            continue
+        if _LESSON_MARKER_RX.search(raw_ln) and _LESSON_PROPOSE_RX.search(raw_ln):
+            return True
+    return False
 
 
 def _claude_turn_did_work(transcript_path):
@@ -2248,7 +2306,7 @@ def _claude_turn_did_work(transcript_path):
     return False
 
 
-def _decide(session, marker_seen, did_work, dry_run=False):
+def _decide(session, marker_seen, did_work, dry_run=False, lesson_recorded=False):
     """Reminder text or None. Settings `reminder`: signals (default) | every-turn | rare."""
     s = settings()
     result = [None]
@@ -2261,12 +2319,16 @@ def _decide(session, marker_seen, did_work, dry_run=False):
             result[0] = None
             return
         signal = sess.pop("signal", "")
+        mode = s.get("reminder", "signals")
         if marker_seen:
             sess["last_marker"], sess["since_marker"] = _now_iso(), 0
+            if signal == "correction" and mode in ("signals", "every-turn", "rare") and not lesson_recorded:
+                sess["last_nag"] = _now_iso()
+                result[0] = REMINDER_CORRECTION_LESSON
+                return
             result[0] = None
             return
         sess["since_marker"] = sess.get("since_marker", 0) + 1
-        mode = s.get("reminder", "signals")
         reason = None
         if signal in ("explicit", "correction") and mode in ("signals", "every-turn", "rare"):
             reason = REMINDER_SIGNAL.format(kind=signal)
@@ -2292,8 +2354,8 @@ def _decide(session, marker_seen, did_work, dry_run=False):
     return result[0]
 
 
-def _auto_heal_dirty_brain_pages():
-    """Run zero-token auto-integrity (`[[wikilinks]]`, tag synonyms, `related:` edges, SQLite sync) on dirty `.md` pages."""
+def _collect_dirty_brain_paths(update_ts=True):
+    """Collect non-deleted dirty paths relative to `brain/` (excluding `_atlas/`, `_secrets/`, `_archive/`)."""
     dirty = []
     if os.path.isdir(os.path.join(BRAIN, ".git")):
         res = _git("status", "--porcelain", "-uall")
@@ -2304,8 +2366,8 @@ def _auto_heal_dirty_brain_pages():
                 p_part = raw_ln[3:].strip()
                 if " -> " in p_part:
                     p_part = p_part.split(" -> ", 1)[1].strip()
-                p_part = p_part.strip('"')
-                if p_part.lower().endswith(".md") and not p_part.startswith(("_atlas/", "_secrets/", "_archive/")):
+                p_part = p_part.strip('"').replace("\\", "/")
+                if p_part and not p_part.startswith(("_atlas/", "_secrets/", "_archive/")):
                     dirty.append(p_part)
     else:
         st = _state()
@@ -2313,16 +2375,22 @@ def _auto_heal_dirty_brain_pages():
         for dp, dns, fns in os.walk(BRAIN):
             dns[:] = [d for d in dns if not d.startswith((".", "_atlas", "_secrets", "_archive"))]
             for fn in fns:
-                if not fn.lower().endswith(".md"):
-                    continue
                 full = os.path.join(dp, fn)
                 try:
                     if os.path.getmtime(full) >= cutoff:
                         dirty.append(os.path.relpath(full, BRAIN).replace("\\", "/"))
                 except OSError:
                     continue
-        now_ts = time.time()
-        update_state(lambda cur: cur.__setitem__("last_autoheal_ts", now_ts))
+        if update_ts:
+            now_ts = time.time()
+            update_state(lambda cur: cur.__setitem__("last_autoheal_ts", now_ts))
+    return dirty
+
+
+def _auto_heal_dirty_brain_pages(dirty_paths=None):
+    """Run zero-token auto-integrity (`[[wikilinks]]`, tag synonyms, `related:` edges, SQLite sync) on dirty `.md` pages."""
+    paths = _collect_dirty_brain_paths(update_ts=True) if dirty_paths is None else dirty_paths
+    dirty = [p for p in paths if p.lower().endswith(".md")]
     return _mod("graph_engine").auto_heal_dirty_pages(BRAIN, dirty, tag_vocab_map=tag_vocab(), db_path=CACHE)
 
 
@@ -2365,7 +2433,8 @@ def stop(agent, data):
             session = str(data.get("conversationId") or "")
             last, did_work = _parse_antigravity_turn(data.get("transcriptPath"))
         _ = _detect_deleted_open_calendar_tasks()
-        _ = _decide(session, bool(MARKER.search(last)), did_work, dry_run=True)
+        _ = _decide(session, bool(MARKER.search(last)), did_work, dry_run=True,
+                    lesson_recorded=_has_correction_lesson((), last))
         return
     st = _state()
     s = settings()
@@ -2455,8 +2524,13 @@ def stop(agent, data):
             daily_log(last, context)
         except Exception as exc:
             _log_hook_error("stop.daily_log", exc)
+    dirty_paths = []
     try:
-        _auto_heal_dirty_brain_pages()
+        dirty_paths = _collect_dirty_brain_paths(update_ts=True)
+    except Exception as exc:
+        _log_hook_error("stop.dirty_paths", exc)
+    try:
+        _auto_heal_dirty_brain_pages(dirty_paths)
     except Exception as exc:
         _log_hook_error("stop.auto_heal", exc)
     deleted_cal_tasks = []
@@ -2485,6 +2559,7 @@ def stop(agent, data):
             f"(`git -C brain checkout -- calendar/` or `git -C brain show HEAD:calendar/README.md`) "
             f"or confirm intentional deletion with the user."
         )
+    lesson_recorded = _has_correction_lesson(dirty_paths, last)
     if agent == "claude":
         if data.get("stop_hook_active"):
             return
@@ -2493,7 +2568,7 @@ def stop(agent, data):
             return
         tp = data.get("transcript_path")
         did_work = bool(tp and os.path.isfile(tp) and _claude_turn_did_work(tp))
-        reason = _decide(session, marker, did_work)
+        reason = _decide(session, marker, did_work, lesson_recorded=lesson_recorded)
         if reason:
             emit_continue(agent, reason)
         return
@@ -2511,7 +2586,7 @@ def stop(agent, data):
         return
     if _state().get("antigravity_last_nudge") == key:
         return
-    reason = _decide(session, marker, ag_did_work)
+    reason = _decide(session, marker, ag_did_work, lesson_recorded=lesson_recorded)
     if reason:
         update_state(lambda cur: cur.__setitem__("antigravity_last_nudge", key))
         emit_continue(agent, reason)

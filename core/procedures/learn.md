@@ -23,8 +23,8 @@ user explicitly says not to store it (`"nicht speichern"`, `"merke dir das nicht
   page or in `brain/calendar/README.md` under `## Timeline`); appointments, vacations/blocked periods (`[blocked]`),
   race/macro goals (`[goal]`), planned workouts (`[workout]`), and open tasks (`atlas.py todo` / `## Open To-Dos` in
   `brain/calendar/README.md`); decisions and their reason; plans and goals; what the user said about themself (`self/`).
-- **The user's ways:** preferences, rules ("from now on…", "never…"), corrections of Atlas (the lesson goes to `howto/`,
-  the wrong page gets fixed), how they want answers.
+- **The user's ways:** preferences, rules ("from now on…", "never…"), corrections and pushbacks against Atlas (the lesson
+  goes to `howto/` or `brain/skills/<name>/SKILL.md`, the wrong page gets fixed), how they want answers.
 - **Code (project page):** gotchas found while debugging, how to build/test/deploy, decisions and why, what was
   verified live, and equally what was proven *not* to work.
 - **Findings** worth having again (research results, a comparison, an explanation the user asked to keep): journal or
@@ -41,8 +41,10 @@ user explicitly says not to store it (`"nicht speichern"`, `"merke dir das nicht
 
 The prompt hook detects:
 - **Opt-out (`do_not_store`):** `"nicht speichern"`, `"don't save"`, `"off the record"` -> store nothing in `brain/`.
-- **Explicit / Correction (`explicit`, `correction`):** `"merke dir"`, `"ab jetzt"`, `"nein, das stimmt nicht"` ->
-  mandatory update; stop hook reminds if nothing was written.
+- **Explicit / Correction (`explicit`, `correction`):** `"merke dir"`, `"ab jetzt"`, `"nein, das stimmt nicht"`,
+  pushbacks like `"finde einen Weg"` / `"do it yourself"` -> mandatory update; on `correction`, the stop hook also
+  reminds if only a non-rule/non-skill update was logged without touching or proposing a lesson in `howto/`, `brain/skills/`,
+  or `settings.md`.
 - **Substantive Fact (`fact`):** concrete numbers/currencies, ISO/DACH dates, IDs, or status updates -> check whether the
   fact is already on its canonical page; if new or changed, file it now with timestamp.
 
@@ -74,11 +76,16 @@ integrations (e.g. Google Drive, Notion, Home Assistant, custom tax/invoice scri
 
 1. Go through the chat: what lasting facts, numbers, decisions, or preferences came up that were not filed yet?
 2. **Facts:** run `atlas.py where <topic>` and file them directly, with `summary:`, `tags:`, and `verified: YYYY-MM-DD`.
-3. **Behaviour rules** (how to work, what to avoid): propose them; on yes, write them to `howto/<topic>.md`. A rule that
+3. **Friction & Correction Check:** explicitly scan the chat for (a) implicit or explicit user pushbacks and corrections
+   (e.g. "can't you do that yourself", "find a way", "do it differently"), (b) recurring tool, CLI, OS, or environment
+   blockers and the workarounds that solved them, and (c) gotchas or lessons discovered by subagents or swarm workers.
+   Even when a project status page was already updated, proactively propose each reusable lesson as a compact rule in
+   `howto/<topic>.md` or a gotcha in `brain/skills/<name>/SKILL.md` instead of silently skipping it.
+4. **Behaviour rules** (how to work, what to avoid): propose them; on yes, write them to `howto/<topic>.md`. A rule that
    every chat needs gets one line in the personal part of `ROUTER.md`, the detail stays in `howto/`.
-4. **Procedures & Integrations** worth repeating: propose a custom skill/command in `brain/skills/<name>/` (with
+5. **Procedures & Integrations** worth repeating: propose a custom skill/command in `brain/skills/<name>/` (with
    optional `triggers:` and `scripts/<cmd>.py`) and run `atlas.py wire --agent <each> --execute` so all agents get it.
-5. Report what was filed, ending with the `Atlas:` line.
+6. Report what was filed, ending with the `Atlas:` line.
 
 Antigravity's own `/learn` writes rules and skills into `GEMINI.md`, `.agents/` or `~/.gemini/`. When it runs, steer its
 proposal into the brain instead (`howto/`, `brain/skills/`). Whatever lands outside anyway is reported in the briefing
