@@ -1411,13 +1411,21 @@ def cmd_trace(args):
     cwd = os.path.abspath(os.path.expanduser(args.cwd)) if getattr(args, "cwd", None) else root
     idx = hk.load_index()
 
+    explicit_atlas_cmd = bool(re.search(r"(?i)(?:^|\s)/atlas-[a-z-]+", prompt))
     routes = hk.route(prompt, cwd, idx)
+    in_project = bool(routes) and not explicit_atlas_cmd
     route_items = [{"slug": p["slug"], "title": p["title"], "page": p["page"], "reason": why} for p, why in routes]
-    from atlas_lib import workout_dsl
-    c_mode, c_why = workout_dsl.classify_coach_prompt(prompt)
-    mail_hit = bool(hk.MAIL_RX.search(prompt))
-    todo_hit = bool(hk.TODO_RX.search(prompt))
-    ext_hits = [{"name": n, "page": rel, "cli": cmd} for n, rel, cmd in hk._detect_user_extensions(prompt)]
+    if in_project:
+        c_mode, c_why = None, ""
+        mail_hit = False
+        todo_hit = False
+        ext_hits = []
+    else:
+        from atlas_lib import workout_dsl
+        c_mode, c_why = workout_dsl.classify_coach_prompt(prompt)
+        mail_hit = bool(hk.MAIL_RX.search(prompt))
+        todo_hit = bool(hk.TODO_RX.search(prompt))
+        ext_hits = [{"name": n, "page": rel, "cli": cmd} for n, rel, cmd in hk._detect_user_extensions(prompt)]
 
     do_not_store = bool(hk.SIGNAL_DO_NOT_STORE.search(prompt))
     sig_kind = ""
@@ -1426,15 +1434,19 @@ def cmd_trace(args):
             sig_kind = "explicit"
         elif hk.SIGNAL_CORRECTION.search(prompt):
             sig_kind = "correction"
-        elif not routes and hk.SIGNAL_FACT.search(prompt) and not hk.SIGNAL_META_SKIP.search(prompt):
+        elif not in_project and hk.SIGNAL_FACT.search(prompt) and not hk.SIGNAL_META_SKIP.search(prompt):
             sig_kind = "fact"
 
     skip = {p["page"] for p, _ in routes}
     plain = re.sub(r"[A-Za-z]:[\\/][^\s\"'`]*|~?/[\w.-]+/[^\s\"'`]*", " ", prompt)
-    leads_raw, _linked = graph_engine.compute_prompt_hints(
-        brain, plain, idx, hk.tag_vocab(), graph_engine.build_entity_vocab(idx, skip), skip,
-        max_hints=hk.MAX_HINTS, max_df_share=hk.MAX_DF_SHARE, db_path=hk.CACHE,
-    ) if len(plain.strip()) >= 3 else ([], [])
+    leads_raw, _linked = (
+        ([], [])
+        if in_project or len(plain.strip()) < 3
+        else graph_engine.compute_prompt_hints(
+            brain, plain, idx, hk.tag_vocab(), graph_engine.build_entity_vocab(idx, skip), skip,
+            max_hints=hk.MAX_HINTS, max_df_share=hk.MAX_DF_SHARE, db_path=hk.CACHE,
+        )
+    )
     leads = [{"rel": rel, "summary": summ, "terms": list(terms)} for rel, summ, terms in leads_raw]
 
     # Direct FTS5 bm25 query (strictly read-only, never mutates state.json)
@@ -1469,6 +1481,8 @@ def cmd_trace(args):
     report = {
         "prompt": prompt,
         "cwd": fwd(cwd),
+        "explicit_atlas_cmd": explicit_atlas_cmd,
+        "in_project": in_project,
         "project_routes": route_items,
         "domain_routers": {
             "coach": {"mode": c_mode, "reason": c_why} if c_mode else None,
@@ -1486,7 +1500,8 @@ def cmd_trace(args):
     say(f"=== ATLAS TRACE (read-only) ===")
     say(f"Prompt: {prompt!r} | cwd: {fwd(cwd)}")
     if route_items:
-        say("Project routes: " + "; ".join(f"{r['slug']} ({r['reason']} -> {r['page']})" for r in route_items))
+        p_note = " [suppressed by /atlas-*]" if explicit_atlas_cmd else ""
+        say("Project routes: " + "; ".join(f"{r['slug']} ({r['reason']} -> {r['page']})" for r in route_items) + p_note)
     else:
         say("Project routes: (none)")
     doms = []
@@ -1498,7 +1513,7 @@ def cmd_trace(args):
         doms.append("todo/calendar")
     for e in ext_hits:
         doms.append(f"ext:{e['name']} ({e['page']})")
-    say("Domain routers: " + (", ".join(doms) if doms else "(none)"))
+    say("Domain routers: " + (", ".join(doms) if doms else ("(suppressed in project mode)" if in_project else "(none)")))
     sig_s = "do-not-store" if do_not_store else (sig_kind or "(none)")
     say(f"Capture signal: {sig_s}")
     if leads:
@@ -2719,20 +2734,23 @@ _HOOK_MUTATING_SHELL_RX = re.compile(
     r"\bcal\s+(?:create|update|delete|rsvp|sync|push|auth|resolve|init)\b|"
     r"\bcoach\s+(?:note|sync|zwo|push|set-profile|add-rule|auth-[a-z-]+)\b|"
     r"\bconflicts\s+(?:add|resolve)\b|\bmark\s+(?:maintenance|update-check)\b|\bstate\s+--set\b|"
+    r"\binbox\s+(?:pull|clear)\b|"
     r"\bmail\s+(?:init|ingest|move|copy|trash|delete|flags|labels|mkdir)\b|"
-    r"\bgit(?:\.exe)?\s+(?:commit|push|add|tag|checkout|switch|merge|rebase|reset|stash|clean|rm|mv)\b|"
+    r"\bgit(?:\.exe)?\s+(?:-[Cc]\s+(?:\"[^\"]+\"|'[^']+'|\S+)\s+)*(?:commit|push|add|tag|checkout|switch|merge|rebase|reset|stash|clean|rm|mv|"
+    r"branch\s+-[dDmM]|remote\s+(?:add|remove|rm|set-url|rename))\b|"
     r"\bfind\b[^\n]*\s-(?:delete|exec|execdir|ok|okdir)\b|"
     r"\b(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|tee|install|dd|truncate|"
     r"del|erase|ren|copy|move|icacls|attrib|"
     r"Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Clear-Content)\b|"
-    r"\bsed\s+-i\b|\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z0-9.]+\s+)*-[A-Za-z]*c(?:[\s\"']|$))"
+    r"\bsed\s+(?:-[A-Za-z]*i|--in-place)\b|\bperl\s+-[A-Za-z]*i|"
+    r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z0-9.]+\s+)*-[A-Za-z]*c(?:[\s\"']|$))"
 )
 _HOOK_READONLY_CMD_HEAD_RX = re.compile(
     r"(?i)^(?:ls|dir|cat|head|tail|more|grep|egrep|fgrep|rg|find|findstr|wc|stat|file|pwd|whoami|id|uname|date|echo|ps|"
     r"which|where(?:\.exe)?|type|true|diff|sort|uniq|cut|tr|"
     r"Get-ChildItem|Get-Content|Get-Item|Get-ItemProperty|Get-Location|Select-String|Test-Path|"
     r"Where-Object|Select-Object|Measure-Object|Sort-Object|Format-Table|Format-List|Out-String|Write-Output|"
-    r"git(?:\.exe)?\s+(?:-C\s+(?:\"[^\"]+\"|'[^']+'|\S+)\s+)?(?:status|log|diff|show|branch|rev-parse|ls-remote|remote)|"
+    r"git(?:\.exe)?\s+(?:-C\s+(?:\"[^\"]+\"|'[^']+'|\S+)\s+)?(?:status|log|diff|show|branch|rev-parse|rev-list|ls-files|check-ignore|ls-remote|remote)|"
     r"(?:[\"']?(?:[A-Za-z]:[\\/][^\"']+?|/[^\"'\s]+?)[\\/])?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?[\"']?"
     r"(?:\s+-\d+(?:\.\d+)?)?(?:\s+-[IBu]+)*\s+(?:[\"'][^\"']*atlas(?:_mail)?\.py[\"']|\S*atlas(?:_mail)?\.py))(?=$|\s)"
 )
@@ -2983,8 +3001,10 @@ def hook_detect_deleted_open_calendar_tasks(brain, git_fn, fm_fn, cal_tokens_fn,
             dirty_rels.append(p_part)
     if not dirty_rels:
         return []
-    # Collect all live sync IDs across every calendar/*.md layer so moving a synced task between layers is never a false positive
+    # Collect all live sync IDs and normalized checkbox items across every calendar/*.md layer
+    # so moving either a synced (`<!-- g:... -->`) or local task between layers never triggers a false alarm.
     all_live_sync_ids = set()
+    all_live_items = []
     cal_dir = os.path.join(brain, "calendar")
     if os.path.isdir(cal_dir):
         for fn in os.listdir(cal_dir):
@@ -2993,10 +3013,16 @@ def hook_detect_deleted_open_calendar_tasks(brain, git_fn, fm_fn, cal_tokens_fn,
                 if os.path.isfile(fp):
                     try:
                         with open(fp, encoding="utf-8", errors="replace") as fh:
-                            for _i, _b, r_ln in ce.find_checkbox_lines(fh.read().splitlines()):
-                                _cl, c_uid = cs.strip_sync_comment(r_ln)
-                                if c_uid:
-                                    all_live_sync_ids.add(c_uid)
+                            layer_txt = fh.read()
+                        is_ro_layer = str(fm_fn(layer_txt).get("cal_mode") or "").strip().lower() == "read-only"
+                        for _i, _b, r_ln in ce.find_checkbox_lines(layer_txt.splitlines()):
+                            cl_r, c_uid = cs.strip_sync_comment(r_ln)
+                            if c_uid:
+                                all_live_sync_ids.add(c_uid)
+                            if not is_ro_layer:
+                                n_it = ce._norm_todo_compare(cl_r)
+                                if n_it:
+                                    all_live_items.append((n_it, cal_tokens_fn(n_it)))
                     except OSError:
                         pass
     deleted = []
@@ -3019,7 +3045,7 @@ def hook_detect_deleted_open_calendar_tasks(brain, git_fn, fm_fn, cal_tokens_fn,
             cur_lines = cur_text.splitlines()
         else:
             cur_lines = []
-        cur_all = []
+        cur_all = list(all_live_items)
         cur_sync_ids = set(all_live_sync_ids)
         for _idx, _box, rest in ce.find_checkbox_lines(cur_lines):
             clean_r, cur_uid = cs.strip_sync_comment(rest)

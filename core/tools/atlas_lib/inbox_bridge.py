@@ -86,7 +86,7 @@ def save_inbox_config(brain: str, entries: dict[str, str]) -> str:
     """Persist inbox bridge config atomically to `brain/_secrets/inbox.env` with `0o600` permissions."""
     env_p = _secrets_env_path(brain)
     os.makedirs(os.path.dirname(env_p), exist_ok=True)
-    tmp_p = env_p + ".tmp"
+    tmp_p = f"{env_p}.{os.getpid()}.tmp"
     lines = ["# Atlas Mobile Inbox Bridge Configuration (chmod 600)"]
     for k in sorted(entries.keys()):
         v = str(entries[k]).replace("\r", "").replace("\n", "")
@@ -106,8 +106,7 @@ def save_inbox_config(brain: str, entries: dict[str, str]) -> str:
 
 def sanitize_capture_filename(name: str, default_ext: str = ".md") -> str:
     """Sanitize a remote capture filename against path traversal, dotfiles, and unsafe characters."""
-    raw = str(name or "").replace("\\", "/")
-    raw = urllib.parse.unquote(raw)
+    raw = urllib.parse.unquote(str(name or "")).replace("\\", "/")
     base = Path(raw).name
     # Strip leading dots (no dotfiles / hidden files) and control chars
     base = re.sub(r"[\x00-\x1f\x7f<>:\"|?*]", "", base).lstrip(". ").strip()
@@ -145,7 +144,7 @@ def _unique_inbox_path(inbox_dir: str, filename: str) -> Path:
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".tmp")
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     with open(tmp, "wb") as fh:
         fh.write(data)
     os.replace(tmp, target)
@@ -300,8 +299,19 @@ def pull_inbox_captures(
     eff_limit = max(1, min(100, int(limit or 25)))
 
     src = str(source or cfg.get("ATLAS_INBOX_SOURCE") or "auto").strip().lower()
-    webdav_url = url if (url and src == "webdav") else (url if (url and src == "auto" and not cfg.get("ATLAS_INBOX_RELAY_URL")) else cfg.get("ATLAS_INBOX_WEBDAV_URL", ""))
-    relay_url = url if (url and src == "relay") else cfg.get("ATLAS_INBOX_RELAY_URL", "")
+    if url and src == "auto":
+        # Explicit --url always overrides saved config URLs; infer relay only if URL already points to /api/inbox, else webdav
+        if "/api/inbox" in url.lower():
+            src = "relay"
+            relay_url = url
+            webdav_url = cfg.get("ATLAS_INBOX_WEBDAV_URL", "")
+        else:
+            src = "webdav"
+            webdav_url = url
+            relay_url = cfg.get("ATLAS_INBOX_RELAY_URL", "")
+    else:
+        webdav_url = url if (url and src == "webdav") else cfg.get("ATLAS_INBOX_WEBDAV_URL", "")
+        relay_url = url if (url and src == "relay") else cfg.get("ATLAS_INBOX_RELAY_URL", "")
     eff_token = token or cfg.get("ATLAS_INBOX_TOKEN", "")
     eff_user = user or cfg.get("ATLAS_INBOX_WEBDAV_USER", "")
     eff_pass = password or cfg.get("ATLAS_INBOX_WEBDAV_PASSWORD", "")

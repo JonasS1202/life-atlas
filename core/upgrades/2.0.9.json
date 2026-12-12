@@ -1,0 +1,5 @@
+{
+  "notes": [
+    "Atlas `2.0.9` closes 15+ `PreToolUse` shell-guard bypasses (escaped backslashes/Windows trailing `\\\"`, `$(...)`/backtick command substitution, `>|`/`>& file` redirects, `perl -pi`/`sed --in-place`/`sed -Ei`, `env -i`/`xargs`, `powershell`/`pwsh`/`cmd`, versioned `python3.X`, `os.system`/`subprocess`, `find -delete`/`tar`/`rsync`/`curl`/`git`, and Charter §4 `git -c` bypasses), fixes project re-entry and `/atlas-*` routing regressions plus `atlas.py trace` parity, aligns `frontmatter_end_offset()` with `parse_frontmatter()`, fixes short umlaut ASCII-fold search (`Köln`/`Büro`) and 3-part German compound decomposition, prevents mid-link truncation and raw-JSON leaks in `daily_log()`, filters non-brain links in `consolidate`, fixes byte-accurate UTF-8 `Content-Length` framing on text streams in `mcp_server`, and fixes explicit `--url` overrides in `inbox_bridge`."
+  ]
+}

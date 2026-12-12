@@ -416,11 +416,10 @@ def serve_stdio(root: str, brain: str, stdin: Any = None, stdout: Any = None) ->
     out = stdout if stdout is not None else sys.stdout
 
     while True:
-        raw_line = inp.readline()
-        if not raw_line:
+        raw_line_orig = inp.readline()
+        if not raw_line_orig:
             break
-        if isinstance(raw_line, bytes):
-            raw_line = raw_line.decode("utf-8", errors="replace")
+        raw_line = raw_line_orig.decode("utf-8", errors="replace") if isinstance(raw_line_orig, bytes) else raw_line_orig
         line = raw_line.strip()
         if not line:
             continue
@@ -434,14 +433,20 @@ def serve_stdio(root: str, brain: str, stdin: Any = None, stdout: Any = None) ->
                 hdr = inp.readline()
                 if not hdr or (isinstance(hdr, bytes) and hdr in (b"\r\n", b"\n")) or (isinstance(hdr, str) and not hdr.strip()):
                     break
-            body_raw = inp.read(length)
-            if isinstance(body_raw, bytes):
-                body = body_raw.decode("utf-8", errors="replace")
+            if isinstance(raw_line_orig, bytes):
+                body_raw = inp.read(length)
+                body = body_raw.decode("utf-8", errors="replace") if isinstance(body_raw, bytes) else str(body_raw or "")
             else:
-                body = str(body_raw or "")
-                # If a caller passed a text StringIO with UTF-8 Content-Length > char len, strip safely
-                if len(body.encode("utf-8")) > length:
-                    body = body.encode("utf-8")[:length].decode("utf-8", errors="replace")
+                # Byte-accurate reading on text streams (e.g. io.StringIO) so multi-byte UTF-8 frames never over-read the next header
+                chars: list[str] = []
+                got_bytes = 0
+                while got_bytes < length:
+                    ch = inp.read(1)
+                    if not ch:
+                        break
+                    chars.append(ch)
+                    got_bytes += len(ch.encode("utf-8"))
+                body = "".join(chars)
             line = body.strip()
             if not line:
                 continue

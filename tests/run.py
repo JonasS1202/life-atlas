@@ -4814,6 +4814,264 @@ class ReleaseV200(AtlasCase):
         self.assertIn("Far Travel Block", ctx_daily)
         self.assertNotIn("MACRO_FULL_TABLE_SENTINEL", ctx_daily)
 
+    def test_v209_security_routing_regression_frontmatter_search_and_parsers(self):
+        """v2.0.9: PreToolUse bypass hardening, project re-entry routing, signals, daily_log, frontmatter, search, consolidate, MCP & inbox."""
+        import datetime as dt
+        import importlib.util as _ilu
+        import io as _io
+
+        self.wire_both()
+
+        def run_ptu(agent, payload):
+            r = subprocess.run(
+                [sys.executable, "-I", "-B", self.hookf, agent, "pre_tool_use"],
+                input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        def assert_ptu_allow(agent, payload, label):
+            out = run_ptu(agent, payload)
+            if agent == "antigravity":
+                self.assertEqual(json.loads(out).get("decision"), "allow", f"{label} -> {out}")
+            else:
+                self.assertEqual(out, "", f"{label} -> {out}")
+
+        # 1. PreToolUse shell guard: close 15+ bypass vectors while allowing benign reads & file=sys.stderr
+        deny_cmds = [
+            'echo "foo\\\\" && rm -rf brain/_atlas/VERSION',
+            'echo "C:\\Atlas\\brain\\_atlas\\" && rm brain/_atlas/VERSION',
+            "echo x >| brain/_atlas/VERSION",
+            "echo x >& brain/_atlas/VERSION",
+            'perl -pi -e "s/2/9/" brain/_atlas/VERSION',
+            'perl -e "unlink \'brain/_atlas/VERSION\'"',
+            'sed --in-place "s/2/9/" brain/_atlas/VERSION',
+            'sed -Ei "s/2/9/" brain/_atlas/VERSION',
+            "python3 -c \"open ('brain/_atlas/VERSION', 'w')\"",
+            "python3 -c \"import os; os.system('rm brain/_atlas/VERSION')\"",
+            "python3 -c \"import subprocess; subprocess.run(['rm', 'brain/_atlas/VERSION'])\"",
+            "python3 -c \"from pathlib import Path; m='w'; Path('brain/_atlas/VERSION').open(m)\"",
+            "python3.12 -c \"open('brain/_atlas/VERSION', 'w')\"",
+            "python3.11.exe -c \"open('brain/_atlas/VERSION', 'w')\"",
+            "node -e \"require('child_process').execSync('rm brain/_atlas/VERSION')\"",
+            "Set-Content brain/_atlas/VERSION hacked",
+            "echo x | Out-File brain/_atlas/VERSION",
+            "Remove-Item brain/_atlas/VERSION",
+            'powershell -Command "Set-Content brain/_atlas/VERSION x"',
+            'pwsh -c "Remove-Item brain/_atlas/VERSION"',
+            "cmd /c del brain\\_atlas\\VERSION",
+            "echo $(rm brain/_atlas/VERSION)",
+            "echo `rm brain/_atlas/VERSION`",
+            "env -i rm brain/_atlas/VERSION",
+            "echo brain/_atlas/VERSION | xargs rm",
+            "cp --target-directory brain/_atlas /tmp/evil",
+            "ln -s --target-directory brain/_atlas /tmp/evil",
+            "find brain/_atlas -name VERSION -delete",
+            "find brain/_atlas -name VERSION -exec rm {} +",
+            "tar -xf /tmp/x.tar -C brain/_atlas",
+            "unzip /tmp/x.zip -d brain/_atlas",
+            "rsync /tmp/x brain/_atlas/VERSION",
+            "curl -s https://example.com -o brain/_atlas/VERSION",
+            "wget -q https://example.com -O brain/_atlas/VERSION",
+            "git -C brain checkout -- brain/_atlas/VERSION",
+            'git -c core.pager="cat brain/_secrets/gcal.env" status',
+        ]
+        for cmd in deny_cmds:
+            out = run_ptu("antigravity", {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "workspacePaths": [fwd(self.root)],
+            })
+            self.assertEqual(json.loads(out).get("decision"), "deny", f"Must deny bypass: {cmd}")
+
+        allow_cmds = [
+            "python3 -c \"import sys; print(open('brain/_atlas/VERSION').read(), file=sys.stderr)\"",
+            "python3.12 -c \"print(open('brain/_atlas/VERSION', 'r').read())\"",
+            'echo "foo >| brain/_atlas/VERSION"',
+            "cat brain/_atlas/VERSION 2>&1",
+            "git -C brain diff brain/_atlas/VERSION",
+            "git -C brain status -s brain/_secrets",
+            "tar -cf /tmp/bak.tar brain/_atlas/VERSION",
+        ]
+        for cmd in allow_cmds:
+            assert_ptu_allow("antigravity", {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "workspacePaths": [fwd(self.root)],
+            }, f"Must allow benign cmd: {cmd}")
+
+        # 2. Multi-occurrence edit_file & Claude Edit(replace_all=True) Calendar Guard
+        cal_p = os.path.join(self.brain, "calendar", "README.md")
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Calendar\ntags: [calendar]\n---\n# Calendar\n\n## Timeline\n"
+            "- [ ] 2026-12-20 [todo] Repeated Task\n"
+            "- [ ] 2026-12-20 [todo] Repeated Task\n"
+            "- [ ] 2026-12-20 [todo] Repeated Task\n",
+        )
+        out_dup_ag = run_ptu("antigravity", {
+            "toolCall": {"name": "edit_file", "args": {
+                "Path": fwd(cal_p), "Target": "- [ ] 2026-12-20 [todo] Repeated Task", "Replacement": "",
+            }},
+            "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("Calendar Guard", out_dup_ag)
+        out_dup_cl = run_ptu("claude", {
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": fwd(cal_p), "old_string": "- [ ] 2026-12-20 [todo] Repeated Task",
+                "new_string": "", "replace_all": True,
+            },
+            "cwd": fwd(self.root),
+        })
+        self.assertIn("Calendar Guard", out_dup_cl)
+
+        # 3. Project re-entry & /atlas-* routing regression + cmd_trace parity
+        os.makedirs(os.path.join(self.root, "code", "demo"), exist_ok=True)
+        self.page(
+            "projects/demo/README.md",
+            "---\nsummary: Demo app\ntags: [project]\naliases: [DemoProj]\nstatus: active\npath: code/demo\n---\n# Demo\n",
+        )
+        self.page(
+            "skills/atlas-close/SKILL.md",
+            "---\nname: atlas-close\ndescription: Close gate\ntriggers: [atlas-close]\n---\n# Close\n",
+        )
+        self.atlas("index")
+
+        # Scenario A: /atlas-close mentioning DemoProj emits route info + skill without poisoning cs["routed"]/cs["project"]
+        o_a1 = self.hook("claude", "prompt", {"prompt": "/atlas-close für DemoProj", "cwd": fwd(self.root), "session_id": "v209-a"})
+        self.assertIn("atlas-close", o_a1)
+        self.assertIn("Atlas route -> project 'Demo'", o_a1)
+        o_a2 = self.hook("claude", "prompt", {"prompt": "weiter in DemoProj, fix das todo bug", "cwd": fwd(self.root), "session_id": "v209-a"})
+        self.assertIn("Atlas route -> project 'Demo'", o_a2)
+        self.assertNotIn("Atlas tasks/calendar", o_a2)
+
+        # Scenario B: work in DemoProj -> life turn -> re-enter DemoProj must restore project silence
+        self.hook("claude", "prompt", {"prompt": "work in DemoProj", "cwd": fwd(self.root), "session_id": "v209-b"})
+        self.hook("claude", "prompt", {"prompt": "was steht heute an?", "cwd": fwd(self.root), "session_id": "v209-b"})
+        o_b3 = self.hook("claude", "prompt", {"prompt": "weiter in DemoProj, add todo feature", "cwd": fwd(self.root), "session_id": "v209-b"})
+        self.assertNotIn("Atlas tasks/calendar", o_b3)
+        st_b = json.loads(self.read(os.path.join(self.brain, "_atlas", "state.json")))
+        self.assertEqual(st_b["sessions"]["v209-b"].get("project"), "demo")
+
+        # cmd_trace parity with Charter §1.5 project suppression and /atlas-* override
+        tr_proj = json.loads(self.atlas("trace", "--json", "weiter in DemoProj, add todo feature").stdout)
+        self.assertTrue(tr_proj["in_project"])
+        self.assertFalse(tr_proj["domain_routers"]["todo_calendar"])
+        tr_slash = json.loads(self.atlas("trace", "--json", "/atlas-close für DemoProj").stdout)
+        self.assertTrue(tr_slash["explicit_atlas_cmd"])
+        self.assertFalse(tr_slash["in_project"])
+        self.assertTrue(any(e["name"] == "atlas-close" for e in tr_slash["domain_routers"]["user_extensions"]))
+
+        # 4. SIGNAL_CORRECTION polite declines (punctuation variants) & SIGNAL_DO_NOT_STORE target phrases
+        spec_hk = _ilu.spec_from_file_location("atlas_hook_v209", self.hookf)
+        hk_v209 = _ilu.module_from_spec(spec_hk)
+        spec_hk.loader.exec_module(hk_v209)
+        for decline in (
+            "Nein. Passt schon", "Nein! Danke!", "Nein, lass mal", "Nein, muss nicht sein",
+            "No. Thanks", "No, all set", "No, I'm good", "No, that's fine", "No, never mind",
+        ):
+            self.assertIsNone(hk_v209.SIGNAL_CORRECTION.search(decline), f"False positive correction: {decline}")
+        for optout in (
+            "Bitte nicht im Brain speichern",
+            "Das nicht in Atlas speichern",
+            "Nicht ins Journal loggen",
+        ):
+            self.assertIsNotNone(hk_v209.SIGNAL_DO_NOT_STORE.search(optout), f"Missed do-not-store: {optout}")
+
+        # 5. _clean_atlas_marker_body JSON tail after earlier quotes + daily_log rewrite BEFORE link-safe truncation
+        cleaned = hk_v209._clean_atlas_marker_body('Updated "Alpha", "Beta" in notes.md"}, "role": "assistant"')
+        self.assertEqual(cleaned, 'Updated "Alpha", "Beta" in notes.md')
+
+        sp_page = self.page("projects/demo/My Notes.md", "---\nsummary: Notes\ntags: [project]\n---\n# My Notes\n")
+        prefix_txt = "X" * 235 + " updated "
+        uri_sp = "file://" + fwd(sp_page).replace(" ", "%20")
+        hk_v209.daily_log(f"Atlas: {prefix_txt}[My Notes.md]({uri_sp}) trailing text", "demo")
+        hk_v209.daily_log(f"Atlas: Saved [My Notes.md]({uri_sp}) clean", "demo")
+        today = dt.date.today().isoformat()
+        j_txt = self.read(os.path.join(self.brain, "journal", today[:4], f"{today}.md"))
+        self.assertNotIn("file://", j_txt)
+        self.assertIn("../../projects/demo/My%20Notes.md", j_txt)
+
+        # 6. Cross-layer move of a LOCAL (unsynced) calendar task must not trigger deletion guard
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Main Cal\ntags: [calendar]\n---\n# Calendar\n\n## Timeline\n"
+            "- [ ] 2026-12-22 [todo] Local move task alpha\n",
+        )
+        self.page("calendar/work.md", "---\nsummary: Work Cal\ntags: [calendar]\n---\n# Work\n\n## Timeline\n")
+        self.git("add", "-A")
+        self.git("commit", "-m", "baseline local cross-layer move")
+        self.page("calendar/README.md", "---\nsummary: Main Cal\ntags: [calendar]\n---\n# Calendar\n\n## Timeline\n")
+        self.page(
+            "calendar/work.md",
+            "---\nsummary: Work Cal\ntags: [calendar]\n---\n# Work\n\n## Timeline\n"
+            "- [ ] 2026-12-22 [todo] Local move task alpha\n",
+        )
+        self.assertEqual(hk_v209._detect_deleted_open_calendar_tasks(), [])
+
+        # 7. frontmatter alignment (parse_frontmatter == frontmatter_end_offset on block scalars & trailing spaces)
+        sys.path.insert(0, os.path.join(self.brain, "_atlas", "tools"))
+        from atlas_lib import frontmatter as _fm_v209, graph_engine as _ge_v209, consolidation_engine as _ce_v209
+        from atlas_lib import mcp_server as _mcp_v209, inbox_bridge as _ib_v209, cli_core as _cc_v209
+
+        md_blk = "---\nsummary: |\n  line1\n---not-close\ntags: [finanzen, bank]\n---   \nBody here\n"
+        self.assertEqual(_fm_v209.parse_frontmatter(md_blk)["tags"], ["finanzen", "bank"])
+        off = _fm_v209.frontmatter_end_offset(md_blk)
+        self.assertEqual(md_blk[off:], "Body here\n")
+        # _HOOK_MUTATING_SHELL_RX catches git branch -D and inbox pull
+        self.assertFalse(_cc_v209.hook_is_readonly_shell_cmd("git -C brain branch -D old"))
+        self.assertFalse(_cc_v209.hook_is_readonly_shell_cmd("python3 -I brain/_atlas/tools/atlas.py inbox pull"))
+        self.assertTrue(_cc_v209.hook_is_readonly_shell_cmd("git -C brain rev-list --count HEAD"))
+
+        # 8. Short umlaut ASCII-fold search (`Köln` -> `Koeln`, `Büro` -> `Buero`) & 3-part compound decomposition
+        self.page("areas/work/koeln-office.md", "---\nsummary: Buero am Rhein\ntags: [work]\n---\n# Standort Koeln\n")
+        self.page("areas/home/insurance.md", "---\nsummary: Haftpflicht, Hausrat, Versicherung\ntags: [finance]\naliases: [Haftpflicht]\n---\n# Versicherungen\n")
+        self.page("areas/home/house.md", "---\nsummary: Verwaltung Haus und Garten\ntags: [home]\naliases: [Verwaltung]\n---\n# Haus\n")
+        self.page("areas/auto/traffic.md", "---\nsummary: Regeln im Verkehr\ntags: [auto]\n---\n# Verkehr\n")
+        self.atlas("index")
+        idx_s = _ge_v209.sync_index(self.brain)
+        r_k, _ = _ge_v209.search_pages(self.brain, ["Köln", "Adresse"], idx=idx_s, text_search=False)
+        self.assertIn("areas/work/koeln-office.md", r_k)
+        r_b, _ = _ge_v209.search_pages(self.brain, ["Büro", "Umzug"], idx=idx_s, text_search=False)
+        self.assertIn("areas/work/koeln-office.md", r_b)
+        r_str, _ = _ge_v209.search_pages(self.brain, "Köln", idx=idx_s, text_search=False)
+        self.assertIn("areas/work/koeln-office.md", r_str)
+        self.assertIn("haftpflicht", [x.lower() for x in _ge_v209._decompose_compound_subterms("Privathaftpflichtversicherung", {}, idx_s)])
+        self.assertIn("verkehr", [x.lower() for x in _ge_v209._decompose_compound_subterms("Straßenverkehrsordnung", {}, idx_s)])
+        self.assertIn("haus", [x.lower() for x in _ge_v209._decompose_compound_subterms("Häuserverwaltung", {}, idx_s)])
+
+        # 9. consolidation_engine excludes non-brain code Markdown links
+        self.page(
+            f"journal/{today[:4]}/{today}.md",
+            f"---\ntags: [log]\n---\n# {today} · Log\n"
+            "- 10:00 · dev · Decided to update [AGENTS.md](code/demo/AGENTS.md)\n"
+            "- 10:05 · dev · Updated [AGENTS.md](code/demo/AGENTS.md)\n"
+            "- 10:10 · dev · Updated [AGENTS.md](code/demo/AGENTS.md)\n",
+        )
+        dos = _ce_v209.build_consolidation_dossier(self.brain, days=7, today=dt.date.today())
+        self.assertFalse(any(h["page"].startswith("code/") for h in dos["hot_pages"]))
+
+        # 10. mcp_server byte-accurate multi-frame UTF-8 Content-Length on text io.StringIO
+        m1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"q": "äöüß €"}})
+        m2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        txt_framed = (
+            f"Content-Length: {len(m1.encode('utf-8'))}\r\n\r\n{m1}"
+            f"Content-Length: {len(m2.encode('utf-8'))}\r\n\r\n{m2}"
+        )
+        out_s = _io.StringIO()
+        self.assertEqual(_mcp_v209.serve_stdio(self.root, self.brain, stdin=_io.StringIO(txt_framed), stdout=out_s), 0)
+        rs = [json.loads(ln) for ln in out_s.getvalue().splitlines() if ln.strip()]
+        self.assertEqual([r["id"] for r in rs], [1, 2])
+
+        # 11. inbox_bridge explicit --url override beats saved relay config + %5c unquote order
+        _ib_v209.save_inbox_config(self.brain, {"ATLAS_INBOX_RELAY_URL": "https://old-relay.invalid"})
+        seen_urls = []
+        def _fake_open(req, timeout=15):
+            seen_urls.append(req.full_url)
+            raise RuntimeError("stop-probe")
+        _ib_v209.pull_inbox_captures(self.brain, source="auto", url="https://override.example/dav", opener=_fake_open)
+        self.assertEqual(seen_urls, ["https://override.example/dav"])
+        self.assertEqual(_ib_v209.sanitize_capture_filename("%5c..%5cevil.md"), "evil.md")
+
 
 if __name__ == "__main__":
     os.makedirs(BASE_DIR, exist_ok=True)

@@ -1171,6 +1171,8 @@ def expand_1hop_neighbors(brain, seed_rels, skip_pages=None, max_neighbors=3, in
 
 def _tokenize_search_terms(terms):
     """Split multi-word queries and compounds into atomic search tokens while preserving phrase candidates."""
+    if isinstance(terms, str):
+        terms = [terms]
     raw_inputs = [str(w).strip() for w in (terms or []) if str(w).strip()]
     if not raw_inputs:
         return [], []
@@ -1353,6 +1355,13 @@ def _decompose_compound_subterms(raw_w, canon, idx):
                     if len(stem) >= 5 and stem not in PROMPT_STOPWORDS:
                         roots.setdefault(stem, tl[:-2] if tl.endswith("en") else stem)
 
+    def _deumlaut_cands(s_norm):
+        cands = [s_norm]
+        for u_from, u_to in (("aeu", "au"), ("ae", "a"), ("oe", "o"), ("ue", "u")):
+            if u_from in s_norm:
+                cands.append(s_norm.replace(u_from, u_to, 1))
+        return cands
+
     matched = []
     for rn, orig in roots.items():
         if rn == wf or len(rn) >= len(wf) - 2:
@@ -1360,23 +1369,43 @@ def _decompose_compound_subterms(raw_w, canon, idx):
         if len(rn) >= 5 and wf.startswith(rn):
             matched.append((len(rn), orig))
             rem = wf[len(rn):]
-            if rem.startswith("s") and len(rem) >= 6:
-                rem_ns = rem[1:]
-                if rem_ns in roots:
-                    matched.append((len(rem_ns), roots[rem_ns]))
+            for rem_c in ([rem] + ([rem[1:]] if rem.startswith(("s", "n")) and len(rem) >= 6 else [])):
+                if rem_c in roots:
+                    matched.append((len(rem_c), roots[rem_c]))
+                    break
         elif len(rn) >= 5 and wf.endswith(rn):
             matched.append((len(rn), orig))
             rem = wf[:-len(rn)]
-            # Strip German Fugenlaut (-s-, -es-, -n-, -en-) from prefix remainder
-            rem_cands = [rem]
-            if rem.endswith("es") and len(rem) >= 6:
-                rem_cands.append(rem[:-2])
-            if rem.endswith(("s", "n")) and len(rem) >= 5:
-                rem_cands.append(rem[:-1])
+            # Strip German Fugenlaut (-s-, -es-, -n-, -en-, -er-, -e-) & umlaut-plural stems from prefix remainder
+            rem_cands = []
+            for base_r in [rem] + ([rem[:-2]] if rem.endswith(("es", "en", "er")) and len(rem) >= 6 else []) + ([rem[:-1]] if rem.endswith(("s", "n", "e")) and len(rem) >= 5 else []):
+                for dc in _deumlaut_cands(base_r):
+                    if dc not in rem_cands:
+                        rem_cands.append(dc)
+            found_rem = False
             for rc in rem_cands:
                 if len(rc) >= 4 and rc in roots:
                     matched.append((len(rc), roots[rc]))
+                    found_rem = True
                     break
+            # 3-part compounds (e.g. "Privathaftpflichtversicherung" -> rem="privathaftpflicht" ends with "haftpflicht")
+            if not found_rem and len(rem) >= 8:
+                best_sub = None
+                for rn2, orig2 in roots.items():
+                    if len(rn2) >= 5 and rn2 != rn:
+                        if any(rc.endswith(rn2) or rc.startswith(rn2) for rc in rem_cands):
+                            if best_sub is None or len(rn2) > best_sub[0]:
+                                best_sub = (len(rn2), orig2)
+                if best_sub:
+                    matched.append(best_sub)
+
+    # Interior root fallback for 3+ part compounds with no edge root match (e.g. "Straßenverkehrsordnung" -> "verkehr")
+    if not matched and len(wf) >= 14:
+        for rn, orig in roots.items():
+            if len(rn) >= 6 and rn in wf and rn != wf:
+                pos = wf.find(rn)
+                if pos >= 3 and pos + len(rn) <= len(wf) - 3:
+                    matched.append((len(rn), orig))
 
     matched.sort(key=lambda kv: (-kv[0], kv[1]))
     out = []
@@ -1422,7 +1451,7 @@ def search_pages(brain, terms, idx=None, tag_vocab_map=None, skip_pages=None, li
         wf = norm_text(w)
         key_w = track_key or w
         short_rx = re.compile(r"(?<![a-z0-9äöüß])" + re.escape(w)) if len(w) <= 4 else None
-        short_rx_f = re.compile(r"(?<![a-z0-9])" + re.escape(wf)) if (len(wf) <= 4 and wf != w) else None
+        short_rx_f = re.compile(r"(?<![a-z0-9])" + re.escape(wf)) if (short_rx is not None and wf != w) else None
 
         def _hit(hay, hay_f):
             if short_rx is not None:

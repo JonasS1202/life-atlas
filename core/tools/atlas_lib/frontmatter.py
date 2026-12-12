@@ -56,19 +56,38 @@ def yaml_quote_scalar(val):
     return s
 
 
+def _find_frontmatter_close(text):
+    """Return index of `\\n---` closing YAML frontmatter on its own line (allowing trailing spaces/tabs), or -1."""
+    if not (text and (text.startswith("---\n") or text.startswith("---\r\n"))):
+        return -1
+    pos = 3
+    n = len(text)
+    while True:
+        cand = text.find("\n---", pos)
+        if cand <= 0:
+            return -1
+        after = cand + 4
+        while after < n and text[after] in (" ", "\t"):
+            after += 1
+        if after == n or text[after] in ("\r", "\n"):
+            return cand
+        pos = cand + 4
+
+
 def frontmatter_end_offset(text):
     """Return character offset right after closing `---` line of YAML frontmatter, or 0 if none."""
-    if not (text and (text.startswith("---\n") or text.startswith("---\r\n"))):
-        return 0
-    end = text.find("\n---", 3)
+    end = _find_frontmatter_close(text)
     if end <= 0:
         return 0
     after = end + 4
-    if after < len(text) and text[after] == "\r":
+    n = len(text)
+    while after < n and text[after] in (" ", "\t"):
         after += 1
-    if after < len(text) and text[after] == "\n":
+    if after < n and text[after] == "\r":
         after += 1
-    elif after < len(text):
+    if after < n and text[after] == "\n":
+        after += 1
+    elif after < n:
         return 0
     return after
 
@@ -117,22 +136,7 @@ def _split_yaml_inline_list(inner):
 
 def parse_frontmatter(text):
     """Small YAML subset parser supporting inline/block lists, `#` inside quotes, escapes, and `>`/`|` block scalars."""
-    if not text or not (text.startswith("---\n") or text.startswith("---\r\n")):
-        return {}
-    # Find closing `---` on its own line (followed by optional spaces + newline or EOF)
-    pos = 3
-    end = -1
-    while True:
-        cand = text.find("\n---", pos)
-        if cand <= 0:
-            break
-        after = cand + 4
-        while after < len(text) and text[after] in (" ", "\t"):
-            after += 1
-        if after == len(text) or text[after] in ("\r", "\n"):
-            end = cand
-            break
-        pos = cand + 4
+    end = _find_frontmatter_close(text)
     if end <= 0:
         return {}
     out, key = {}, None

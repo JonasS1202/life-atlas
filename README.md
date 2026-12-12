@@ -145,7 +145,7 @@ test suite (`python -I tests/run.py`) and a separate test Atlas (`python -I dev/
 
 ## Status
 
-Version 2.0.8. Built from a setup in daily professional use, generalised for every part of life. Pure Python stdlib,
+Version 2.0.9. Built from a setup in daily professional use, generalised for every part of life. Pure Python stdlib,
 Chat-first by design (modular `< 900`-line CLI router; 4-signal RRF + Temporal Decay search with compound decomposition; `< 20 ms` proactive
 `PreToolUse` safety hook & `< 25 ms` prompt fast-path with `/swarm` & subagent hook isolation, pushback/correction
 lesson verification, and locked Git sync;

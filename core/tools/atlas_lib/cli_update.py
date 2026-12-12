@@ -179,7 +179,8 @@ def _apply_upgrade(brain, src, values, data, dry):
     for key, val in (data.get("settings_add") or {}).items():
         if os.path.exists(sp):
             text = read(sp)
-            end = text.find("\n---", 3)
+            from atlas_lib import frontmatter as _fm_u
+            end = _fm_u._find_frontmatter_close(text)
             if end > 0 and not re.search(rf"(?m)^{re.escape(key)}\s*:", text[:end]):
                 acts.append(f"settings.md: add `{key}: {val.split('#')[0].strip()}` (default)")
                 if not dry:

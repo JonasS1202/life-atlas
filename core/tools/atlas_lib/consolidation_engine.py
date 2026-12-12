@@ -20,6 +20,7 @@ import datetime as dt
 import hashlib
 import os
 import re
+import urllib.parse
 from typing import Any
 
 from . import graph_engine
@@ -47,13 +48,16 @@ def _normalize_journal_target(raw_ref: str) -> str | None:
     if not s or s.startswith(("http://", "https://", "mailto:", "#")):
         return None
     if s.startswith("file://"):
-        m_b = re.search(r"/brain/(.+?\.md)$", s)
+        s = urllib.parse.unquote(s)
+        m_b = re.search(r"/brain/(.+?\.md)$", s.replace("\\", "/"))
         if not m_b:
             return None
         s = m_b.group(1)
+    else:
+        s = urllib.parse.unquote(s)
     s = s.replace("\\", "/")
-    while s.startswith("../"):
-        s = s[3:]
+    while s.startswith(("../", "./")):
+        s = s[3:] if s.startswith("../") else s[2:]
     if s.startswith("brain/"):
         s = s[6:]
     if s.startswith(("_atlas/", "_secrets/", "journal/")):
@@ -180,14 +184,16 @@ def build_consolidation_dossier(
                 continue
             substantive_entries += 1
 
-            # Extract linked target pages
+            # Extract linked target pages (strictly restricted to real in-brain pages)
             targets: list[str] = []
             for m_l in _MD_LINK_RX.finditer(body):
-                norm = _normalize_journal_target(m_l.group(1))
-                if norm and norm not in targets:
-                    targets.append(norm)
-                elif m_l.group(1).endswith(".md"):
-                    st_k = os.path.splitext(os.path.basename(m_l.group(1)))[0].lower()
+                raw_href = m_l.group(1).strip()
+                norm = _normalize_journal_target(raw_href)
+                if norm and (norm in idx or os.path.isfile(os.path.join(brain, norm))):
+                    if norm not in targets:
+                        targets.append(norm)
+                elif raw_href.endswith(".md") and not raw_href.startswith(("file://", "http://", "https://", "code/", "/")) and "/" not in raw_href:
+                    st_k = os.path.splitext(os.path.basename(urllib.parse.unquote(raw_href)))[0].lower()
                     if st_k in known_by_stem and known_by_stem[st_k] not in targets:
                         targets.append(known_by_stem[st_k])
             for m_w in _WIKI_LINK_RX.finditer(body):
@@ -512,8 +518,13 @@ def _extract_page_facts(rel: str, text: str, fm: dict[str, Any]) -> dict[str, An
             if not joined.startswith(".."):
                 out_links.add(joined)
     for m_l in _MD_LINK_RX.finditer(body_clean):
-        raw_t = m_l.group(1).strip()
+        raw_t = urllib.parse.unquote(m_l.group(1).strip())
         if raw_t.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        if raw_t.startswith("file://"):
+            norm_f = _normalize_journal_target(raw_t)
+            if norm_f:
+                out_links.add(norm_f)
             continue
         if raw_t.endswith(".md"):
             joined = os.path.normpath(os.path.join(os.path.dirname(rel), raw_t)).replace("\\", "/")
