@@ -5225,6 +5225,208 @@ class ReleaseV200(AtlasCase):
         self.assertEqual(len(log_lines), 1)
         self.assertEqual(log_lines[0].count("`") % 2, 0, f"Dangling backtick in daily_log: {log_lines[0]}")
 
+    def test_v2011_pre_tool_use_cred_vars_loops_heredocs_aliases_cli_flags_and_truncate(self):
+        """v2.0.11: close Charter §4 var/git bypasses, shell loops/arrays/env/heredocs/pipes, Python/Node aliases, CLI flag bypasses, io.open FP, code-span link bug & calendar symlink."""
+        import importlib.util as _ilu
+
+        def run_ptu(agent, payload):
+            p = subprocess.run(
+                [sys.executable, "-I", self.hookf, agent, "pre_tool_use"],
+                input=json.dumps(payload), text=True, capture_output=True, timeout=20,
+            )
+            self.assertEqual(p.returncode, 0, f"{agent} pre_tool_use rc={p.returncode}: {p.stderr}")
+            return json.loads(p.stdout)
+
+        def assert_deny(cmd, expect_sub="Charter"):
+            ag = run_ptu("antigravity", {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "workspacePaths": [self.root]})
+            self.assertEqual(ag.get("decision"), "deny", f"Antigravity allowed dangerous cmd: {cmd!r}")
+            self.assertIn(expect_sub, ag.get("reason", ""))
+            cl = run_ptu("claude", {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.root})
+            self.assertEqual(cl.get("hookSpecificOutput", {}).get("permissionDecision"), "deny",
+                             f"Claude allowed dangerous cmd: {cmd!r}")
+
+        def assert_allow(cmd):
+            ag = run_ptu("antigravity", {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "workspacePaths": [self.root]})
+            self.assertEqual(ag.get("decision"), "allow", f"Antigravity false-positive on {cmd!r}: {ag}")
+            cl = run_ptu("claude", {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.root})
+            self.assertEqual(cl, {}, f"Claude false-positive on {cmd!r}: {cl}")
+
+        # 1. Charter §4 credential guard bypasses (variable assignments, env propagation, git flags)
+        cred_deny = [
+            "p=brain/_secrets/gcal.env; cat \"$p\"",
+            "p=~/.ssh/id_rsa; cat \"$p\"",
+            "k=~/.aws/credentials; cat \"$k\"",
+            "f=~/.netrc; head \"$f\"",
+            "export p=brain/_secrets/gcal.env; bash -c 'cat \"$p\"'",
+            "p=brain/_secrets/gcal.env bash -c 'cat \"$p\"'",
+            "git --config-env=core.pager=P status brain/_secrets/gcal.env",
+            "git -ccore.pager=cat status brain/_secrets/gcal.env",
+            "git --exec-path=/tmp status brain/_secrets/gcal.env",
+            "git -C brain/_secrets status",
+        ]
+        for cmd in cred_deny:
+            assert_deny(cmd, expect_sub="Charter §4")
+
+        # 2. Charter §2 shell loops, set --, arrays, env vars, eval, bash -c options, heredocs, pipes, aliases & CLI flags
+        atlas_deny = [
+            "for f in brain/_atlas/VERSION; do rm \"$f\"; done",
+            "for f in brain/_atlas/VERSION\ndo\nrm \"$f\"\ndone",
+            "bash -c 'for f in brain/_atlas/VERSION; do rm \"$f\"; done'",
+            "if true; then for f in brain/_atlas/VERSION; do rm \"$f\"; done; fi",
+            "p=brain/_atlas/VERSION bash -c 'rm \"$p\"'",
+            "env p=brain/_atlas/VERSION bash -c 'rm \"$p\"'",
+            "export p=brain/_atlas/VERSION; bash -c 'rm \"$p\"'",
+            "set -- brain/_atlas/VERSION; rm \"$1\"",
+            "set -euo pipefail -- brain/_atlas/VERSION; rm \"$1\"",
+            "bash -c 'set -- brain/_atlas/VERSION; rm \"$1\"'",
+            "bash -c 'a=(\"$@\"); rm \"${a[0]}\"' _ brain/_atlas/VERSION",
+            "bash -c 'a=(\"$@\"); rm \"${a[1]}\"' _ /tmp/ok brain/_atlas/VERSION",
+            "bash -c 'a=(\"$@\"); rm \"${a[@]}\"' _ /tmp/ok brain/_atlas/VERSION",
+            "a=(brain/_atlas/VERSION); rm \"${a[0]}\"",
+            "a=(brain/_atlas/VERSION); rm \"$a\"",
+            "p=brain/_atlas/VERSION; eval \"rm $p\"",
+            "p=brain/_atlas/VERSION; eval 'rm \"$p\"'",
+            "bash --rcfile /dev/null -c 'rm brain/_atlas/VERSION'",
+            "bash --init-file /dev/null -c 'rm \"$1\"' _ brain/_atlas/VERSION",
+            "bash -O extglob -c 'rm brain/_atlas/VERSION'",
+            "bash -co errexit 'rm brain/_atlas/VERSION'",
+            "python3 - <<'EOF'\nopen('brain/_atlas/VERSION', 'w').write('x')\nEOF",
+            "python3 - <<'EOF' && rm brain/_atlas/VERSION\nprint('ok')\nEOF",
+            "python3 - <<'EOF' | tee /tmp/out\nopen('brain/_atlas/VERSION', 'w').write('x')\nEOF",
+            "node <<'EOF'\nrequire('fs').writeFileSync('brain/_atlas/VERSION', 'x')\nEOF",
+            "bash <<'EOF'\nrm brain/_atlas/VERSION\nEOF",
+            "echo \"open('brain/_atlas/VERSION','w').write('x')\" | python3",
+            "echo \"open('brain/_atlas/VERSION','w').write('x')\" | python3 -W ignore -",
+            "echo 'rm brain/_atlas/VERSION' | bash",
+            "printf 'echo hi\\nrm brain/_atlas/VERSION\\n' | sh",
+            "bash <<< 'rm brain/_atlas/VERSION'",
+            "python3 <<< \"open('brain/_atlas/VERSION','w').write('x')\"",
+            "node --input-type module -e \"import fs from 'fs'; fs.writeFileSync('brain/_atlas/VERSION', 'x')\"",
+            "node -e \"const { rm } = require('fs/promises'); rm(process.argv[1])\" brain/_atlas/VERSION",
+            "node -e \"const { rename } = require('fs/promises'); rename('/tmp/x', process.argv[1])\" brain/_atlas/VERSION",
+            "node -e \"const { truncate } = require('fs/promises'); truncate(process.argv[1], 0)\" brain/_atlas/VERSION",
+            "node -e \"require('fs').cpSync('/tmp/x', process.argv[1])\" brain/_atlas/VERSION",
+            "node -e \"require('fs').promises.cp('/tmp/x', process.argv[1])\" brain/_atlas/VERSION",
+            "node -e \"require('fs').chmod(process.argv[1], 0o777, () => {})\" brain/_atlas/VERSION",
+            "node -e \"require('fs').symlink('/tmp/x', process.argv[1], () => {})\" brain/_atlas/VERSION",
+            "node -e \"require('fs').link('/tmp/x', process.argv[1], () => {})\" brain/_atlas/VERSION",
+            "python3 -c \"from os import replace; replace('/tmp/x', 'brain/_atlas/VERSION')\"",
+            "python3 -c \"from os import remove; remove('brain/_atlas/VERSION')\"",
+            "python3 -c \"from os import remove as r; r('brain/_atlas/VERSION')\"",
+            "python3 -c \"from os import rename; rename('/tmp/x', 'brain/_atlas/VERSION')\"",
+            "python3 -c \"import os as o; o.replace('/tmp/x', 'brain/_atlas/VERSION')\"",
+            "python3 -c \"import sys, os as o; o.replace('/tmp/x', 'brain/_atlas/VERSION')\"",
+            "python3 -c \"import os; r = os.replace; r('/tmp/x', 'brain/_atlas/VERSION')\"",
+            "python3 -c \"import os as o; o.remove('brain/_atlas/VERSION')\"",
+            "python3 -c \"from shutil import copy; copy('/tmp/x', 'brain/_atlas/VERSION')\"",
+            "python3 -c \"from shutil import move; move('/tmp/x', 'brain/_atlas/VERSION')\"",
+            "python3 -c \"from pathlib import Path; p = Path('brain/_atlas/VERSION'); m = 'w'; p.open(m)\"",
+            "python3 -c \"s='\\n'; x=\\\" \\\"; open(sys.argv[1], 'w').write('x')\" brain/_atlas/VERSION",
+            "tar cCf /tmp/dir brain/_atlas/out.tar file",
+            "tar xCf brain/_atlas /tmp/a.tar",
+            "tar xfC /tmp/a.tar brain/_atlas",
+            "tar -cfC:/Atlas/brain/_atlas/VERSION /tmp/x",
+            "tar -xf /tmp/a.tar --one-top-level=brain/_atlas",
+            "tar -xf /tmp/a.tar --one-top-level brain/_atlas",
+            "curl -obrain/_atlas/VERSION https://example.com",
+            "curl -sLo brain/_atlas/VERSION https://example.com",
+            "curl --output-dir brain/_atlas -O https://example.com/VERSION",
+            "curl --output-dir=brain/_atlas -O https://example.com/VERSION",
+            "wget -qO brain/_atlas/VERSION https://example.com",
+            "wget -Obrain/_atlas/VERSION https://example.com",
+            "wget -Pbrain/_atlas https://example.com/VERSION",
+            "wget -qP brain/_atlas https://example.com/VERSION",
+            "unzip /tmp/a.zip brain/_atlas/VERSION",
+            "git -C brain/_atlas reset --hard HEAD",
+            "git -C brain/_atlas checkout -- .",
+            "git -C brain/_atlas clean -fd",
+            "git --work-tree brain/_atlas checkout -- .",
+            "cp /tmp/x brain/_atlas/VERSION -f",
+            "ln -s /tmp/x brain/_atlas/VERSION -f",
+            "rsync /tmp/x brain/_atlas/VERSION --verbose",
+            "sed -n 'w brain/_atlas/VERSION' /tmp/x",
+            "sed 's/a/b/gw brain/_atlas/VERSION' /tmp/x",
+            "perl -e '1;' -e 'unlink \"brain/_atlas/VERSION\"'",
+            "perl -e 'truncate(\"brain/_atlas/VERSION\", 0)'",
+            "perl -e 'exec(\"rm\", \"brain/_atlas/VERSION\")'",
+            "perl -MFile::Copy -e 'copy(\"/tmp/x\", \"brain/_atlas/VERSION\")'",
+        ]
+        for cmd in atlas_deny:
+            assert_deny(cmd, expect_sub="Charter §2")
+
+        # 3. Benign read-only / safe commands that MUST remain allowed (including io.open FP fix)
+        allow_cmds = [
+            "python3 -c \"import io; io.open('new.md', 'r'); print(open('brain/_atlas/VERSION').read())\"",
+            "node -e \"require('fs').open(process.argv[1], 'r', () => {})\" brain/_atlas/VERSION",
+            "node -e \"const { readFile } = require('fs/promises'); readFile(process.argv[1], 'utf8').then(console.log)\" brain/_atlas/VERSION",
+            "python3 -c \"from os import path; print(path.isfile('brain/_atlas/VERSION'))\"",
+            "python3 -c \"import os as o; print(o.path.isfile('brain/_atlas/VERSION'))\"",
+            "python3 -c \"from pathlib import Path; p = Path('brain/_atlas/VERSION'); print(p.open().read())\"",
+            "python3 -c \"from pathlib import Path; p = Path('brain/_atlas/VERSION'); print(p.open('r').read())\"",
+            "python3 -c \"from pathlib import Path; p = Path('brain/_atlas/VERSION'); print(p.open(encoding='utf-8').read())\"",
+            "for f in brain/_atlas/VERSION; do cat \"$f\"; done",
+            "bash -c 'for f in brain/_atlas/VERSION; do cat \"$f\"; done'",
+            "p=brain/_atlas/VERSION bash -c 'cat \"$p\"'",
+            "export p=brain/_atlas/VERSION; bash -c 'cat \"$p\"'",
+            "bash -c 'a=(\"$@\"); rm \"${a[0]}\"' _ /tmp/ok brain/_atlas/VERSION",
+            "python3 - <<'EOF'\nprint(open('brain/_atlas/VERSION').read())\nEOF",
+            "python3 - <<'EOF' | tee /tmp/out\nprint(open('brain/_atlas/VERSION').read())\nEOF",
+            "echo \"print(open('brain/_atlas/VERSION').read())\" | python3",
+            "echo 'cat brain/_atlas/VERSION' | bash",
+            "echo 'hi' | python3 -W ignore brain/_atlas/tools/atlas.py check",
+            "python3 <<< \"print(open('brain/_atlas/VERSION').read())\"",
+            "unzip -l /tmp/a.zip brain/_atlas/VERSION",
+            "unzip -p /tmp/a.zip brain/_atlas/VERSION",
+            "cp brain/_atlas/VERSION /tmp/x -v",
+            "ln -s brain/_atlas/VERSION /tmp/x -f",
+            "rsync brain/_atlas/VERSION /tmp/x -v",
+            "git -C brain/_atlas status",
+            "git -C brain/_atlas log -n 1",
+            "git -C /tmp/brain ls-files brain/_secrets/gcal.env",
+            "sed -n '1,5p' brain/_atlas/VERSION",
+            "sed 's/old/new/g' brain/_atlas/VERSION",
+            "sed -n '/brain\\/_atlas\\/VERSION/p' notes.md",
+            "sed 's|brain/_atlas/VERSION|2.0|g' notes.md",
+            "perl -ne 'print if /2/' brain/_atlas/VERSION",
+            "tar -c -C brain/_atlas VERSION -f /tmp/a.tar",
+            "tar cf /tmp/a.tar brain/_atlas/VERSION",
+            "curl -Hfoo https://example.com/brain/_atlas/VERSION",
+            "curl -s https://example.com -o /tmp/v && cat brain/_atlas/VERSION",
+            "wget -qO /tmp/v https://example.com && cat brain/_atlas/VERSION",
+        ]
+        for cmd in allow_cmds:
+            assert_allow(cmd)
+
+        # 4. _truncate_md_safe ignores fake link patterns starting inside inline code spans
+        spec_hk = _ilu.spec_from_file_location("atlas_hook_v2011", self.hookf)
+        hk_v2011 = _ilu.module_from_spec(spec_hk)
+        spec_hk.loader.exec_module(hk_v2011)
+
+        s_fake_link = "Fixed `x = [a](` and updated (details) in [page](page.md) trailing"
+        r_fake = hk_v2011._truncate_md_safe(s_fake_link, 30)
+        self.assertIn("`x = [a](`", r_fake)
+        self.assertTrue(r_fake.startswith("Fixed `x = [a](` and updated"), f"Over-truncated: {r_fake!r}")
+
+        # 5. Calendar Guard blocks symlink without .md extension pointing to brain/calendar/README.md
+        cal_p = os.path.join(self.brain, "calendar", "README.md")
+        os.makedirs(os.path.dirname(cal_p), exist_ok=True)
+        with open(cal_p, "w", encoding="utf-8") as fh:
+            fh.write("# Calendar\n- [ ] Task A\n- [ ] Task B\n- [ ] Task C\n")
+        sym_p = os.path.join(self.root, "cal_symlink_no_ext")
+        try:
+            os.symlink(cal_p, sym_p)
+            ag_sym = run_ptu("antigravity", {
+                "toolCall": {"name": "write_file", "args": {"Path": sym_p, "Content": "# Calendar\n"}},
+                "workspacePaths": [self.root],
+            })
+            self.assertEqual(ag_sym.get("decision"), "deny")
+            self.assertIn("Calendar Guard", ag_sym.get("reason", ""))
+        except OSError:
+            pass
+        finally:
+            if os.path.islink(sym_p):
+                os.unlink(sym_p)
+
 
 if __name__ == "__main__":
     os.makedirs(BASE_DIR, exist_ok=True)

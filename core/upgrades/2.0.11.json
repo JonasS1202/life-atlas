@@ -1,0 +1,5 @@
+{
+  "notes": [
+    "Atlas `2.0.11` hardens `PreToolUse` against Charter §4 shell variable/git credential bypasses, `for`-loop/`set --`/bash-array/env-propagation/`eval`/`bash -c` option/heredoc/here-string/piped-stdin bypasses, Python/Node aliased & destructured mutators, `_ptu_norm_shell_cmd()` quote-splitting, `tar`/`curl`/`wget`/`unzip`/`git -C`/`cp`/`ln`/`rsync`/`sed w`/`perl` multi-`-e` bypasses, and extensionless calendar symlinks — while fixing the `io.open('new.md', 'r')` false positive and preventing fake link matches inside inline code spans in `_truncate_md_safe()`."
+  ]
+}
