@@ -1,0 +1,5 @@
+{
+  "notes": [
+    "Atlas `2.0.10` closes `PreToolUse` trailing-argument inline script (`python3 -c` / `node -e` / `--eval` with `sys.argv`/`process.argv`) and POSIX shell positional-parameter (`bash`/`sh`/`zsh`/`dash -c` with `$1`/`$@`/`shift`/`for`/vars, `sed -E -i`, and shell control-flow prefixes) bypasses, eliminates read-only false positives on 2-arg `str.replace()`, `sys.stdout.write`/`sys.stderr.write`/`process.stdout.write`, and case-sensitive `tar -c` vs `-C`, and extends `_truncate_md_safe()` to avoid cutting mid-inline-code-span (`` `...` ``) in `daily_log()`."
+  ]
+}

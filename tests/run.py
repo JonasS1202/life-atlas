@@ -5072,6 +5072,159 @@ class ReleaseV200(AtlasCase):
         self.assertEqual(seen_urls, ["https://override.example/dav"])
         self.assertEqual(_ib_v209.sanitize_capture_filename("%5c..%5cevil.md"), "evil.md")
 
+    def test_v2010_pre_tool_use_argv_pos_args_false_positives_and_truncate_code_span(self):
+        """v2.0.10: close trailing-arg inline script & sh -c positional bypasses, fix str.replace/stdio/tar -c false positives, code-span safe truncate."""
+        import datetime as dt
+        import importlib.util as _ilu
+
+        self.wire_both()
+
+        def run_ptu(agent, payload):
+            r = subprocess.run(
+                [sys.executable, "-I", "-B", self.hookf, agent, "pre_tool_use"],
+                input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        def assert_deny(cmd):
+            out_ag = run_ptu("antigravity", {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "workspacePaths": [fwd(self.root)],
+            })
+            self.assertEqual(json.loads(out_ag).get("decision"), "deny", f"Antigravity must deny: {cmd}")
+            out_cl = run_ptu("claude", {
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd},
+                "cwd": fwd(self.root),
+            })
+            self.assertIn("deny", out_cl, f"Claude must deny: {cmd}")
+
+        def assert_allow(cmd):
+            out_ag = run_ptu("antigravity", {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "workspacePaths": [fwd(self.root)],
+            })
+            self.assertEqual(json.loads(out_ag).get("decision"), "allow", f"Antigravity must allow: {cmd} -> {out_ag}")
+            out_cl = run_ptu("claude", {
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd},
+                "cwd": fwd(self.root),
+            })
+            self.assertEqual(out_cl, "{}", f"Claude must allow: {cmd} -> {out_cl}")
+
+        # 1. Bypasses that MUST be denied
+        deny_cmds = [
+            "python3 -c \"import sys; open(sys.argv[1], 'w').write('x')\" brain/_atlas/VERSION",
+            "python3.12 -c \"import sys; open(sys.argv[1], 'w').write('x')\" brain/_atlas/VERSION",
+            "python3 -c \"from pathlib import Path; import sys; Path('/tmp/x').replace(sys.argv[1])\" brain/_atlas/VERSION",
+            "python3 -c \"import os, sys; os.replace ('/tmp/x', sys.argv[1])\" brain/_atlas/VERSION",
+            "python3 -c \"from pathlib import Path; Path('/tmp/x').replace(os.path.join('brain', '_atlas', 'VERSION'))\"",
+            "python3 -c \"from pathlib import Path; Path('/tmp/x').replace('brain/_atlas/a=b')\"",
+            "python3 -c \"import sys; sys.stdout.write('ok'); open(sys.argv[1], 'w').write('x')\" brain/_atlas/VERSION",
+            "python3 -c \"import sys; sys.stdout = open(sys.argv[1], 'w'); sys.stdout.write('x')\" brain/_atlas/VERSION",
+            "node -e \"require('fs').writeFileSync(process.argv[1], 'x')\" brain/_atlas/VERSION",
+            "node --eval \"require('fs').writeFileSync(process.argv[1], 'x')\" brain/_atlas/VERSION",
+            "node --eval=\"require('fs').writeFileSync(process.argv[1], 'x')\" brain/_atlas/VERSION",
+            "node -e \"require('fs').promises.writeFile(process.argv[1], 'x')\" brain/_atlas/VERSION",
+            "node -e \"require('fs').openSync(process.argv[1], 'w')\" brain/_atlas/VERSION",
+            "node -e \"require('fs').rmSync(process.argv[1])\" brain/_atlas/memory/MEMORY.md",
+            "node -e \"require('fs').rm(process.argv[1], ()=>{})\" brain/_atlas/memory/MEMORY.md",
+            "bash -c 'rm \"$1\"' _ brain/_atlas/VERSION",
+            "bash -c -- 'rm \"$1\"' _ brain/_atlas/VERSION",
+            "bash -c -e 'rm \"$1\"' _ brain/_atlas/VERSION",
+            "bash -ce 'rm \"$1\"' _ brain/_atlas/VERSION",
+            "sh -c 'rm \"$1\"' _ brain/_atlas/VERSION",
+            "zsh -c 'rm $1' _ brain/_atlas/VERSION",
+            "dash -c 'rm \"${1}\"' _ brain/_atlas/VERSION",
+            "bash -c 'rm \"$@\"' _ brain/_atlas/VERSION",
+            "bash -c 'rm \"$0\"' brain/_atlas/VERSION",
+            "bash -c 'echo x > \"$1\"' _ brain/_atlas/VERSION",
+            "bash -c 'shift; rm \"$1\"' _ /tmp/ok brain/_atlas/VERSION",
+            "bash -c 'p=\"$1\"; rm \"$p\"' _ brain/_atlas/VERSION",
+            "bash -c 'for f; do rm \"$f\"; done' _ brain/_atlas/VERSION",
+            "bash -c 'rm \"$1\"' _ brain/_atlas/memory/MEMORY.md",
+            "bash -c 'tar -xf /tmp/x.tar -C \"$1\"' _ brain/_atlas",
+            "if true; then rm brain/_atlas/VERSION; fi",
+            "p=brain/_atlas/VERSION; rm \"$p\"",
+            "sed -E -i \"s/2/9/\" brain/_atlas/VERSION",
+            "sed --regexp-extended -i \"s/2/9/\" brain/_atlas/VERSION",
+            "perl -pi.bak -e \"s/2/9/\" brain/_atlas/VERSION",
+            "perl -E \"unlink 'brain/_atlas/memory/MEMORY.md'\"",
+            "tar -xf /tmp/x.tar -C brain/_atlas",
+            "tar -xf /tmp/x.tar -Cbrain/_atlas",
+            "tar -xCf brain/_atlas /tmp/x.tar",
+            "tar -xfC /tmp/x.tar brain/_atlas",
+            "tar -cf brain/_atlas/VERSION /tmp/x",
+            "tar -xf /tmp/x.tar brain/_atlas/VERSION",
+            "wget -q https://example.com -P brain/_atlas",
+        ]
+        for cmd in deny_cmds:
+            assert_deny(cmd)
+
+        # 2. Benign reads & writable `_atlas/memory/` ops that MUST be allowed
+        allow_cmds = [
+            "python3 -c \"print(open('brain/_atlas/VERSION').read().replace('\\n', ''))\"",
+            "python3 -c \"print(open('brain/_atlas/VERSION').read().replace('a,b', 'c,d'))\"",
+            "python3 -c \"import datetime as dt; print(dt.date.today().replace(day=1), open('brain/_atlas/VERSION').read())\"",
+            "python3 -c \"import sys; sys.stdout.write(open('brain/_atlas/VERSION').read())\"",
+            "python3 -c \"import sys; sys.stderr.write(open('brain/_atlas/VERSION').read())\"",
+            "python3 -c \"import sys; sys.stdout.writelines([open('brain/_atlas/VERSION').read()])\"",
+            "python3 -c \"import sys; sys.stdout.buffer.write(open('brain/_atlas/VERSION', 'rb').read())\"",
+            "node -e \"process.stdout.write(require('fs').readFileSync('brain/_atlas/VERSION', 'utf8'))\"",
+            "node -e \"console.log(require('fs').openSync(process.argv[1], 'r'))\" brain/_atlas/VERSION",
+            "tar -c brain/_atlas/VERSION -f /tmp/a.tar",
+            "tar -cf /tmp/a.tar brain/_atlas/VERSION",
+            "tar -czf /tmp/a.tgz -C brain/_atlas VERSION",
+            "tar -tf /tmp/a.tar brain/_atlas/VERSION",
+            "python3 -c \"import sys; open(sys.argv[1], 'w').write('x')\" brain/_atlas/memory/MEMORY.md",
+            "node -e \"require('fs').writeFileSync(process.argv[1], 'x')\" brain/_atlas/memory/MEMORY.md",
+            "bash -c 'cat \"$1\"' _ brain/_atlas/VERSION",
+            "bash -c -- 'cat \"$1\"' _ brain/_atlas/VERSION",
+            "bash -c 'echo ok > \"$1\"' _ brain/_atlas/memory/MEMORY.md",
+            "bash -c 'cat \"$1\" && rm \"$2\"' _ brain/_atlas/VERSION /tmp/tmp.txt",
+            "bash -c 'tar -c \"$1\" -f /tmp/a.tar' _ brain/_atlas/VERSION",
+            "perl -I /tmp -e \"print\" brain/_atlas/VERSION",
+            "python3 -I brain/_atlas/tools/atlas.py check -c foo",
+            "p=brain/_atlas/VERSION; cat \"$p\"",
+            "p=brain/_atlas/memory/MEMORY.md; echo ok > \"$p\"",
+            "if test -f brain/_atlas/VERSION; then cat brain/_atlas/VERSION; fi",
+        ]
+        for cmd in allow_cmds:
+            assert_allow(cmd)
+
+        # 3. _truncate_md_safe avoids cutting mid-inline-code-span (`...`, ``...``) & nested link/code spans
+        spec_hk = _ilu.spec_from_file_location("atlas_hook_v2010", self.hookf)
+        hk_v2010 = _ilu.module_from_spec(spec_hk)
+        spec_hk.loader.exec_module(hk_v2010)
+
+        s_code = "A" * 290 + " `brain/projects/demo/README.md` trailing"
+        r_code = hk_v2010._truncate_md_safe(s_code, 300)
+        self.assertEqual(r_code, "A" * 290)
+        self.assertEqual(r_code.count("`") % 2, 0)
+
+        s_dbl = "A" * 285 + " see ``foo `bar` baz_qux`` trailing"
+        self.assertEqual(hk_v2010._truncate_md_safe(s_dbl, 300), "A" * 285 + " see")
+
+        s_nested1 = "A" * 285 + " [`README.md`](../../projects/demo/README.md) trailing"
+        self.assertEqual(hk_v2010._truncate_md_safe(s_nested1, 300), "A" * 285)
+
+        s_nested2 = "A" * 285 + " `[README.md](../../projects/demo/README.md)` trailing"
+        self.assertEqual(hk_v2010._truncate_md_safe(s_nested2, 300), "A" * 285)
+
+        s_fit = "A" * 290 + " `ok` more trailing text"
+        r_fit = hk_v2010._truncate_md_safe(s_fit, 300)
+        self.assertIn("`ok`", r_fit)
+        self.assertEqual(r_fit.count("`"), 2)
+
+        # End-to-end daily_log check with long inline code span crossing char 300
+        hk_v2010.daily_log("Atlas: " + "B" * 288 + " `atlas_hook_long_identifier_here` end", "demo")
+        today = dt.date.today().isoformat()
+        j_txt = self.read(os.path.join(self.brain, "journal", today[:4], f"{today}.md"))
+        log_lines = [ln for ln in j_txt.splitlines() if "BBBB" in ln]
+        self.assertEqual(len(log_lines), 1)
+        self.assertEqual(log_lines[0].count("`") % 2, 0, f"Dangling backtick in daily_log: {log_lines[0]}")
+
 
 if __name__ == "__main__":
     os.makedirs(BASE_DIR, exist_ok=True)

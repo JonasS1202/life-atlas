@@ -2,6 +2,14 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [2.0.10] - 2026-12-12
+
+- **PreToolUse Shell-Guard Bypasses & False-Positive Fixes (`core/hooks/atlas_hook.py`):**
+  - **Closed Trailing-Arg Inline Script & Shell Positional-Parameter Bypasses:** Inline `python`/`python3`/`py`/`node` write checks now inspect `_ptu_has_protected_atlas_seg(s)` across the full subcommand (closing `python3 -c "... open(sys.argv[1], 'w') ..." brain/_atlas/VERSION` and `node -e "require('fs').writeFileSync(process.argv[1], 'x')" brain/_atlas/VERSION` while keeping writable `brain/_atlas/memory/...` allowed), cover `require('fs').*` / `fs/promises` write & delete methods (`writeFileSync`, `appendFileSync`, `rmSync`, `unlinkSync`, `openSync(..., 'w')`) and `--eval`/`--print` flags, and stop interpreter flag parsing at the first positional script argument. Added POSIX-accurate `_ptu_extract_sh_c()` and `_ptu_expand_sh_pos_args()` for `bash`/`sh`/`zsh`/`dash` so positional parameters (`$0`..`$9`, `${1}`, `$@`, `$*`, `shift`, `for` loops, `-c --`, `-c -e`, `-ce`) and simple shell variable assignments (`p=brain/_atlas/VERSION; rm "$p"`) are expanded before recursive inspection; unwrapped shell control-flow prefixes (`if`, `then`, `do`, `else`, `elif`, `while`, `until`, `!`, `{`) in `_ptu_unwrap_prog()`.
+  - **Eliminated Benign Read-Only False Positives & Case-Folding Collisions:** Replaced blanket `".replace("` and `".write("` matching in `_ptu_inline_script_writes()` with argument-aware `_ptu_inline_has_path_replace()` (allowing 2-arg `str.replace('\n', '')` and `dt.replace(day=1)` while blocking `os.replace(...)` and 1-arg `Path.replace(target)`) and receiver-aware `_ptu_inline_has_non_stdio_write()` (allowing `sys.stdout.write`, `sys.stderr.write`, `sys.stdout.writelines`, `sys.stdout.buffer.write`, `process.stdout.write`, and `process.stderr.write` while blocking file-handle writes). Preserved original ASCII flag case in `_ptu_check_shell()` so `tar -c brain/_atlas/VERSION -f /tmp/a.tar` (create/read) is no longer conflated with `-C` (extract directory), `tar -cf brain/_atlas/...` archive writes & `tar -xf` member extractions are blocked, `sed -E -i` / `sed --regexp-extended -i` / `perl -pi.bak` bypasses are closed, and `perl -I /tmp -e "print"` no longer false-positives.
+- **Markdown-Safe Daily-Log Truncation Polish (`core/hooks/atlas_hook.py`):**
+  - Extended `_truncate_md_safe()` to detect paired inline code spans (`` `...` `` and multi-backtick spans) alongside `[label](href)` Markdown links (including nested code-in-link and link-in-code spans) so `daily_log()` never cuts mid-code-span and never leaves dangling unmatched backticks.
+
 ## [2.0.9] - 2026-12-12
 
 - **PreToolUse Shell & Calendar Security Deep Hardening (`core/hooks/atlas_hook.py`, `atlas_lib/cli_core.py`):**

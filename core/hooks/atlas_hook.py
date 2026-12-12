@@ -252,14 +252,15 @@ def _ptu_count_cal_boxes(text):
     return open_n, closed_n
 
 
-def _ptu_split_shell_subs(cmd_low):
+def _ptu_split_shell_subs_with_seps(cmd_str):
+    """Split shell command into `(subcmd, trailing_sep)` pairs outside quotes, preserving `>|`."""
     parts = []
     cur = []
     i = 0
-    n = len(cmd_low)
+    n = len(cmd_str)
     quote = ""
     while i < n:
-        ch = cmd_low[i]
+        ch = cmd_str[i]
         if quote == "'":
             cur.append(ch)
             if ch == "'":
@@ -268,7 +269,7 @@ def _ptu_split_shell_subs(cmd_low):
         elif quote == '"':
             if ch == "\\" and i + 1 < n:
                 cur.append(ch)
-                cur.append(cmd_low[i + 1])
+                cur.append(cmd_str[i + 1])
                 i += 2
                 continue
             cur.append(ch)
@@ -277,30 +278,34 @@ def _ptu_split_shell_subs(cmd_low):
             i += 1
         elif ch == "\\" and i + 1 < n:
             cur.append(ch)
-            cur.append(cmd_low[i + 1])
+            cur.append(cmd_str[i + 1])
             i += 2
         elif ch in ("'", '"'):
             quote = ch
             cur.append(ch)
             i += 1
         elif ch in (";", "\n"):
-            parts.append("".join(cur))
+            parts.append(("".join(cur), ch))
             cur = []
             i += 1
-        elif ch in ("&", "|") and i + 1 < n and cmd_low[i + 1] == ch:
-            parts.append("".join(cur))
+        elif ch in ("&", "|") and i + 1 < n and cmd_str[i + 1] == ch:
+            parts.append(("".join(cur), ch + ch))
             cur = []
             i += 2
         elif ch == "|" and not (cur and cur[-1] == ">"):
-            parts.append("".join(cur))
+            parts.append(("".join(cur), ch))
             cur = []
             i += 1
         else:
             cur.append(ch)
             i += 1
     if cur:
-        parts.append("".join(cur))
+        parts.append(("".join(cur), ""))
     return parts
+
+
+def _ptu_split_shell_subs(cmd_low):
+    return [sub for sub, _sep in _ptu_split_shell_subs_with_seps(cmd_low)]
 
 
 def _ptu_has_seg(text, seg):
@@ -558,24 +563,274 @@ def _ptu_tokenize_shell(s):
     return toks
 
 
-def _ptu_extract_inline_code(args, flag_char):
-    """Extract inline code from `-c code`, `-Ic code`, or attached `-ccode` args."""
+def _ptu_extract_inline_code_with_rest(args, flag_chars, long_flags=(), val_flags=()):
+    """Extract `(inline_code, trailing_args)` from `-c code ...`, `-Ic code ...`, `-ccode ...`, or `--eval ...`."""
+    i = 0
+    n = len(args)
+    fc_set = set(flag_chars)
+    while i < n:
+        a = args[i]
+        a_low = a.lower()
+        if a == "--":
+            break
+        if a_low in long_flags:
+            if i + 1 < n:
+                return args[i + 1], args[i + 2:]
+            return "", []
+        for lf in long_flags:
+            if a_low.startswith(lf + "="):
+                return a.split("=", 1)[1], args[i + 1:]
+        if len(a) == 2 and a[0] == "-" and a[1] in fc_set:
+            if i + 1 < n:
+                return args[i + 1], args[i + 2:]
+            return "", []
+        if a.startswith("-") and not a.startswith("--") and len(a) > 2:
+            if a[1] in fc_set:
+                return a[2:], args[i + 1:]
+            # Combined short flags ending with flag_char (e.g. `-Ic`, `-lc`, `-ibc`)
+            if a[1:].isalpha() and a[-1] in fc_set and not any(ch in val_flags for ch in (f"-{c}" for c in a[1:-1])):
+                if i + 1 < n:
+                    return args[i + 1], args[i + 2:]
+                return "", []
+        if a in val_flags or a_low in val_flags:
+            i += 2
+            continue
+        if a.startswith("-") or a.startswith("+"):
+            i += 1
+            continue
+        # First positional argument (script filename) ends interpreter option parsing
+        break
+    return None, []
+
+
+def _ptu_extract_sh_c(args):
+    """Extract `(command_string, pos_args)` from POSIX `sh`/`bash`/`zsh`/`dash` args (`-c`, `-c --`, `-c -e`, `-ce`, `-lc`)."""
+    has_c = False
     i = 0
     n = len(args)
     while i < n:
         a = args[i]
         if a == "--":
+            i += 1
             break
-        if a == f"-{flag_char}":
-            return args[i + 1] if i + 1 < n else ""
-        if a.startswith("-") and not a.startswith("--") and len(a) > 2:
-            if a[1] == flag_char:
-                return a[2:]
-            # Combined short flags ending with flag_char (e.g. `-ic`, `-lc`, `-ibc`)
-            if a[1:].isalpha() and a.endswith(flag_char):
-                return args[i + 1] if i + 1 < n else ""
-        i += 1
-    return None
+        if a in ("-o", "+o"):
+            i += 2
+            continue
+        if a.startswith("--"):
+            i += 1
+            continue
+        if a.startswith("-") and len(a) >= 2:
+            if a[1:].isalpha() and "c" in a[1:]:
+                has_c = True
+                i += 1
+                continue
+            if a[1] == "c":
+                return a[2:], args[i + 1:]
+            i += 1
+            continue
+        if a.startswith("+") and len(a) >= 2:
+            i += 1
+            continue
+        break
+    if has_c and i < n:
+        return args[i], args[i + 1:]
+    return None, []
+
+
+def _ptu_extract_inline_code(args, flag_char):
+    """Extract inline code from `-c code`, `-Ic code`, or attached `-ccode` args."""
+    code, _rest = _ptu_extract_inline_code_with_rest(args, flag_char)
+    return code
+
+
+def _ptu_expand_sh_vars(sub_str, pos_args, vars_map):
+    """Expand POSIX positional params (`$0`..`$9`, `${1}`, `$@`, `$*`) and tracked vars outside single quotes."""
+    if "$" not in sub_str:
+        return sub_str
+
+    def _fmt(val, in_dq):
+        if in_dq:
+            return val
+        if not val:
+            return ""
+        if any(c in val for c in (" ", "\t", "\r", "\n", ";", "|", "&", ">", "<")):
+            return '"' + val.replace('"', '\\"') + '"'
+        return val
+
+    def _lookup_pos(idx):
+        return pos_args[idx] if 0 <= idx < len(pos_args) else ""
+
+    def _lookup_at(in_dq, standalone_dq):
+        items = pos_args[1:]
+        if not items:
+            return ""
+        if standalone_dq:
+            return '" "'.join(it.replace('"', '\\"') for it in items)
+        if in_dq:
+            return " ".join(items)
+        return " ".join(_fmt(it, False) for it in items)
+
+    out = []
+    i = 0
+    n = len(sub_str)
+    quote = ""
+    while i < n:
+        ch = sub_str[i]
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = ""
+            i += 1
+        elif ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(sub_str[i + 1])
+            i += 2
+        elif quote == '"':
+            if ch == '"':
+                quote = ""
+                out.append(ch)
+                i += 1
+            elif ch == "$" and i + 1 < n:
+                nxt = sub_str[i + 1]
+                if nxt.isdigit():
+                    out.append(_fmt(_lookup_pos(int(nxt)), True))
+                    i += 2
+                elif nxt in ("@", "*"):
+                    standalone = (i >= 1 and sub_str[i - 1] == '"' and i + 2 < n and sub_str[i + 2] == '"')
+                    out.append(_lookup_at(True, standalone))
+                    i += 2
+                elif nxt == "{":
+                    end = sub_str.find("}", i + 2)
+                    if end > i + 2:
+                        expr = sub_str[i + 2:end]
+                        k = 0
+                        while k < len(expr) and expr[k] not in (":", "-", "+", "=", "?", "%", "#", "/"):
+                            k += 1
+                        name = expr[:k]
+                        if name.isdigit():
+                            out.append(_fmt(_lookup_pos(int(name)), True))
+                        elif name in ("@", "*"):
+                            standalone = (i >= 1 and sub_str[i - 1] == '"' and end + 1 < n and sub_str[end + 1] == '"')
+                            out.append(_lookup_at(True, standalone))
+                        elif name in vars_map:
+                            out.append(_fmt(vars_map[name], True))
+                        else:
+                            out.append(sub_str[i:end + 1])
+                        i = end + 1
+                    else:
+                        out.append(ch)
+                        i += 1
+                elif nxt.isalpha() or nxt == "_":
+                    k = i + 2
+                    while k < n and (sub_str[k].isalnum() or sub_str[k] == "_"):
+                        k += 1
+                    name = sub_str[i + 1:k]
+                    if name in vars_map:
+                        out.append(_fmt(vars_map[name], True))
+                    else:
+                        out.append(sub_str[i:k])
+                    i = k
+                else:
+                    out.append(ch)
+                    i += 1
+            else:
+                out.append(ch)
+                i += 1
+        elif ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+        elif ch == "$" and i + 1 < n:
+            nxt = sub_str[i + 1]
+            if nxt.isdigit():
+                out.append(_fmt(_lookup_pos(int(nxt)), False))
+                i += 2
+            elif nxt in ("@", "*"):
+                out.append(_lookup_at(False, False))
+                i += 2
+            elif nxt == "{":
+                end = sub_str.find("}", i + 2)
+                if end > i + 2:
+                    expr = sub_str[i + 2:end]
+                    k = 0
+                    while k < len(expr) and expr[k] not in (":", "-", "+", "=", "?", "%", "#", "/"):
+                        k += 1
+                    name = expr[:k]
+                    if name.isdigit():
+                        out.append(_fmt(_lookup_pos(int(name)), False))
+                    elif name in ("@", "*"):
+                        out.append(_lookup_at(False, False))
+                    elif name in vars_map:
+                        out.append(_fmt(vars_map[name], False))
+                    else:
+                        out.append(sub_str[i:end + 1])
+                    i = end + 1
+                else:
+                    out.append(ch)
+                    i += 1
+            elif nxt.isalpha() or nxt == "_":
+                k = i + 2
+                while k < n and (sub_str[k].isalnum() or sub_str[k] == "_"):
+                    k += 1
+                name = sub_str[i + 1:k]
+                if name in vars_map:
+                    out.append(_fmt(vars_map[name], False))
+                else:
+                    out.append(sub_str[i:k])
+                i = k
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _ptu_pick_atlas_loop_val(items):
+    """Choose the most sensitive item in a shell `for` list (protected `_atlas` > any `_atlas` > joined)."""
+    for it in items:
+        if _ptu_has_protected_atlas_seg(it.lower()):
+            return it
+    for it in items:
+        if _ptu_has_seg(it.lower(), "_atlas"):
+            return it
+    return " ".join(items)
+
+
+def _ptu_expand_sh_pos_args(inner_sh, pos_args):
+    """Expand positional parameters (`$0`..`$9`, `$@`, `shift`), `for` loop vars, and simple `var=val` assignments."""
+    cur_pos = list(pos_args or ())
+    vars_map = {}
+    out = []
+    for sub, sep in _ptu_split_shell_subs_with_seps(inner_sh):
+        exp = _ptu_expand_sh_vars(sub, cur_pos, vars_map) if (cur_pos or vars_map) else sub
+        out.append(exp)
+        if sep:
+            out.append(sep)
+        toks = _ptu_tokenize_shell(exp.strip())
+        if not toks:
+            continue
+        t0 = toks[0]
+        if t0 == "shift":
+            cnt = int(toks[1]) if (len(toks) >= 2 and toks[1].isdigit()) else 1
+            if cur_pos:
+                cur_pos = cur_pos[:1] + cur_pos[1 + cnt:]
+            continue
+        if t0 == "for" and len(toks) >= 2 and toks[1].isidentifier():
+            if len(toks) == 2:
+                if cur_pos[1:]:
+                    vars_map[toks[1]] = _ptu_pick_atlas_loop_val(cur_pos[1:])
+            elif len(toks) >= 4 and toks[2] == "in":
+                vars_map[toks[1]] = _ptu_pick_atlas_loop_val(toks[3:])
+            continue
+        start_i = 1 if t0 in ("export", "local", "readonly", "declare", "typeset") else 0
+        assign_toks = [t for t in toks[start_i:] if not (start_i and t.startswith("-"))]
+        if assign_toks and all("=" in t and t.split("=", 1)[0].isidentifier() for t in assign_toks):
+            for t in assign_toks:
+                k, v = t.split("=", 1)
+                vars_map[k] = v
+    return "".join(out)
 
 
 def _ptu_open_call_writes(code_low):
@@ -592,7 +847,8 @@ def _ptu_open_call_writes(code_low):
         if idx > 0 and (code_low[idx - 1].isalnum() or code_low[idx - 1] == "_"):
             pos = idx + 4
             continue
-        lp = idx + 4
+        is_opensync = code_low[idx:idx + 8] == "opensync"
+        lp = idx + 8 if is_opensync else idx + 4
         while lp < n and code_low[lp] in (" ", "\t", "\r", "\n"):
             lp += 1
         if lp >= n or code_low[lp] != "(":
@@ -652,7 +908,7 @@ def _ptu_open_call_writes(code_low):
             elif ai == 1:
                 if a not in _read_modes:
                     return True
-            elif ai == 0 and is_method:
+            elif ai == 0 and is_method and not is_opensync:
                 if receiver_is_call:
                     if a not in _read_modes:
                         return True
@@ -678,16 +934,138 @@ def _ptu_inline_has_non_stdio_file_kw(code_low):
         pos = idx + 5
 
 
+_PTU_STDIO_WRITERS = frozenset((
+    "sys.stdout", "sys.stderr",
+    "sys.stdout.buffer", "sys.stderr.buffer",
+    "sys.__stdout__", "sys.__stderr__",
+    "process.stdout", "process.stderr",
+))
+
+
+def _ptu_inline_has_non_stdio_write(code_low):
+    """Return True if any `.write(...)` / `.writelines(...)` call targets a receiver other than stdio."""
+    n = len(code_low)
+    for meth in (".writelines", ".write"):
+        mlen = len(meth)
+        pos = 0
+        while True:
+            idx = code_low.find(meth, pos)
+            if idx < 0:
+                break
+            after = idx + mlen
+            if after < n and (code_low[after].isalnum() or code_low[after] == "_"):
+                pos = after
+                continue
+            lp = after
+            while lp < n and code_low[lp] in (" ", "\t", "\r", "\n"):
+                lp += 1
+            if lp >= n or code_low[lp] != "(":
+                pos = after
+                continue
+            rk = idx - 1
+            while rk >= 0 and code_low[rk] in (" ", "\t"):
+                rk -= 1
+            rend = rk + 1
+            while rk >= 0 and (code_low[rk].isalnum() or code_low[rk] in ("_", ".")):
+                rk -= 1
+            recv = code_low[rk + 1:rend]
+            if recv not in _PTU_STDIO_WRITERS:
+                return True
+            pos = lp + 1
+    return False
+
+
+def _ptu_inline_has_path_replace(code_low):
+    """Return True if `.replace(...)` looks like `os.replace(...)` or 1-arg `Path.replace(target)` (not 2-arg `str.replace`)."""
+    n = len(code_low)
+    pos = 0
+    while True:
+        idx = code_low.find(".replace", pos)
+        if idx < 0:
+            return False
+        after = idx + 8
+        if after < n and (code_low[after].isalnum() or code_low[after] == "_"):
+            pos = after
+            continue
+        lp = after
+        while lp < n and code_low[lp] in (" ", "\t", "\r", "\n"):
+            lp += 1
+        if lp >= n or code_low[lp] != "(":
+            pos = after
+            continue
+        rk = idx - 1
+        while rk >= 0 and code_low[rk] in (" ", "\t"):
+            rk -= 1
+        rend = rk + 1
+        while rk >= 0 and (code_low[rk].isalnum() or code_low[rk] == "_"):
+            rk -= 1
+        recv = code_low[rk + 1:rend]
+        if recv in ("os", "posix", "nt"):
+            return True
+        i = lp + 1
+        depth = 1
+        quote = ""
+        args = []
+        cur = []
+        while i < n and depth > 0:
+            ch = code_low[i]
+            if quote:
+                cur.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    cur.append(code_low[i + 1])
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+            elif ch in ("'", '"'):
+                quote = ch
+                cur.append(ch)
+            elif ch in ("(", "[", "{"):
+                depth += 1
+                cur.append(ch)
+            elif ch in (")", "]", "}"):
+                depth -= 1
+                if depth == 0:
+                    args.append("".join(cur).strip())
+                    break
+                cur.append(ch)
+            elif ch == "," and depth == 1:
+                args.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+            i += 1
+        if depth > 0 and cur:
+            args.append("".join(cur).strip())
+        non_empty = [a for a in args if a]
+        if any(a.startswith("*") for a in non_empty):
+            return True
+        if len(non_empty) == 1:
+            a0 = non_empty[0]
+            if "=" in a0 and a0[0] not in ("'", '"') and a0.split("=", 1)[0].strip().isidentifier():
+                if a0.split("=", 1)[0].strip() == "target":
+                    return True
+            else:
+                return True
+        pos = i + 1
+
+
 def _ptu_inline_script_writes(code_low):
     """Return True if an inline python/node snippet performs file writes/truncation/renames/subprocess (not pure read-only open)."""
     if any(w in code_low for w in (
         "write_text", "write_bytes", "shutil.", "fs.write", "fs.append", "fs.rm", "fs.unlink",
-        "fs.rename", "fs.copyfile", ".write(", ".writelines(", ".truncate(",
+        "fs.rename", "fs.copyfile", "writefile", "appendfile", "writesync", "createwritestream",
+        "copyfile", "renamesync", "truncatesync", "chmodsync", "chownsync", "mkdirsync",
+        "symlinksync", "linksync", ".truncate(",
         "json.dump(", "os.replace(", "os.rename(", "os.chmod(", "os.chown(", "os.symlink(", "os.link(",
-        "os.makedirs(", "os.mkdir(", ".mkdir(", ".touch(", ".rename(", ".replace(",
+        "os.makedirs(", "os.mkdir(", ".mkdir(", ".touch(", ".rename(",
         "os.system(", "os.popen(", "subprocess.", "child_process", "execsync(", "spawnsync(",
         "exec(", "eval(",
     )):
+        return True
+    if ".write" in code_low and _ptu_inline_has_non_stdio_write(code_low):
+        return True
+    if ".replace" in code_low and _ptu_inline_has_path_replace(code_low):
         return True
     if "file=" in code_low and _ptu_inline_has_non_stdio_file_kw(code_low):
         return True
@@ -696,25 +1074,26 @@ def _ptu_inline_script_writes(code_low):
     return False
 
 
-def _ptu_norm_shell_cmd(cmd_str):
-    """Lowercase and normalize path backslashes into `/` without corrupting `\\\\"` or Windows trailing `\\"` quotes."""
-    raw_low = (cmd_str or "").lower()
-    if "\\" not in raw_low:
-        return raw_low
+def _ptu_norm_shell_cmd(cmd_str, lower=True):
+    """Normalize path backslashes into `/` (optionally lowercasing) without corrupting `\\\\"` or Windows trailing `\\"` quotes."""
+    raw = (cmd_str or "")
+    raw_s = raw.lower() if lower else raw
+    if "\\" not in raw_s:
+        return raw_s
     out = []
     i = 0
-    n = len(raw_low)
+    n = len(raw_s)
     quote = ""
     had_path_bs_in_dq = False
     esc_dq_depth = 0
     while i < n:
-        ch = raw_low[i]
+        ch = raw_s[i]
         if quote == "'":
-            if ch == "\\" and i + 1 < n and raw_low[i + 1] == "\\":
+            if ch == "\\" and i + 1 < n and raw_s[i + 1] == "\\":
                 out.append("//")
                 i += 2
                 continue
-            if ch == "\\" and i + 1 < n and raw_low[i + 1] not in ("'", '"'):
+            if ch == "\\" and i + 1 < n and raw_s[i + 1] not in ("'", '"'):
                 out.append("/")
                 i += 1
                 continue
@@ -724,14 +1103,14 @@ def _ptu_norm_shell_cmd(cmd_str):
             i += 1
         elif quote == '"':
             if ch == "\\" and i + 1 < n:
-                nxt = raw_low[i + 1]
+                nxt = raw_s[i + 1]
                 if nxt == "\\":
                     # Escaped backslash inside double quotes must NOT leave a dangling `\` before a closing quote!
                     out.append("//")
                     i += 2
                     continue
                 if nxt == '"':
-                    nxt2 = raw_low[i + 2] if i + 2 < n else ""
+                    nxt2 = raw_s[i + 2] if i + 2 < n else ""
                     if esc_dq_depth == 0 and had_path_bs_in_dq and nxt2 in ("", " ", "\t", "\r", "\n", ";", "|", "&", ">", "<", ")"):
                         # Windows trailing directory backslash before closing quote (e.g. "C:\Atlas\brain\_atlas\")
                         out.append('/"')
@@ -759,7 +1138,7 @@ def _ptu_norm_shell_cmd(cmd_str):
             i += 1
         else:
             if ch == "\\" and i + 1 < n:
-                nxt = raw_low[i + 1]
+                nxt = raw_s[i + 1]
                 if nxt == "\\":
                     out.append("//")
                     i += 2
@@ -782,9 +1161,10 @@ def _ptu_norm_shell_cmd(cmd_str):
 
 
 def _ptu_unwrap_prog(toks):
-    """Strip leading env assignments and wrapper commands (`sudo`, `env`, `command`, `nohup`, `nice`, `time`) with flags."""
+    """Strip leading env assignments, shell control-flow prefixes, and wrapper commands (`sudo`, `env`, `command`, `nohup`, `nice`, `time`)."""
     idx = 0
     n = len(toks)
+    _shell_prefixes = frozenset(("if", "then", "do", "else", "elif", "while", "until", "!", "{"))
     _wrappers = frozenset(("sudo", "env", "command", "nohup", "nice", "time"))
     _opt_takes_arg = {
         "sudo": frozenset(("-u", "-g", "-c", "-p", "-t", "-r", "-h")),
@@ -796,15 +1176,20 @@ def _ptu_unwrap_prog(toks):
             idx += 1
         if idx >= n:
             break
-        base = toks[idx].rsplit("/", 1)[-1]
+        raw_base = toks[idx].rsplit("/", 1)[-1]
+        base = raw_base.lower()
         if base.endswith(".exe"):
             base = base[:-4]
+        if base in _shell_prefixes:
+            idx += 1
+            continue
         if base not in _wrappers:
             break
         idx += 1
         takes_val = _opt_takes_arg.get(base, frozenset())
         while idx < n:
             t = toks[idx]
+            t_low = t.lower()
             if t == "--":
                 idx += 1
                 break
@@ -812,35 +1197,41 @@ def _ptu_unwrap_prog(toks):
                 idx += 1
                 continue
             if t.startswith("-"):
-                idx += 2 if (t in takes_val and idx + 1 < n) else 1
+                idx += 2 if (t_low in takes_val and idx + 1 < n) else 1
                 continue
             break
     if idx >= n:
         return "", []
-    prog = toks[idx].rsplit("/", 1)[-1]
+    prog = toks[idx].rsplit("/", 1)[-1].lower()
     if prog.endswith(".exe"):
         prog = prog[:-4]
     return prog, toks[idx + 1:]
 
 
 def _ptu_sed_perl_inplace(args):
-    """Return True if sed/perl args include `-i`, `--in-place`, or combined short flags containing `i` (e.g. `-pi`, `-Ei`)."""
+    """Return True if sed/perl args include `-i`, `--in-place`, or combined short flags containing `i` (e.g. `-pi`, `-Ei`, `-pi.bak`)."""
     i = 0
     n = len(args)
     while i < n:
         a = args[i]
         if a == "--":
             break
-        if a in ("-e", "-f", "-m", "-I"):
+        if a in ("-e", "-f", "-m", "-I", "-M", "--expression", "--file"):
             i += 2
             continue
         if a == "--in-place" or a.startswith("--in-place="):
             return True
-        if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
-            if a[1] == "i":
-                return True
-            if a[1:].isalpha() and "i" in a[1:]:
-                return True
+        if a.startswith("--"):
+            i += 1
+            continue
+        if a.startswith("-") and len(a) >= 2:
+            for ch in a[1:]:
+                if ch in ("e", "f", "m", "I", "M"):
+                    break
+                if ch == "i":
+                    return True
+                if not ch.isalpha():
+                    break
             i += 1
             continue
         break
@@ -848,27 +1239,34 @@ def _ptu_sed_perl_inplace(args):
 
 
 def _ptu_check_shell(cmd_str, _depth=0):
-    cmd_low = _ptu_norm_shell_cmd(cmd_str)
+    cmd_orig = _ptu_norm_shell_cmd(cmd_str, lower=False)
+    cmd_low = cmd_orig.lower()
     if not cmd_low.strip() or _depth > 3:
         return None
     _cred_markers = ("/.ssh", "~/.ssh", "/.aws", "~/.aws", "/.gnupg", "~/.gnupg",
                      "/.password-store", "~/.password-store", "/.netrc", "~/.netrc",
                      "login data", "logins.json", "key4.db", "key3.db")
     cmd_has_atlas = _ptu_has_seg(cmd_low, "_atlas")
+    if cmd_has_atlas and "=" in cmd_orig and "$" in cmd_orig:
+        cmd_orig = _ptu_expand_sh_pos_args(cmd_orig, ())
+        cmd_low = cmd_orig.lower()
+        cmd_has_atlas = _ptu_has_seg(cmd_low, "_atlas")
     cmd_has_protected_atlas = _ptu_has_protected_atlas_seg(cmd_low)
-    for sub in _ptu_split_shell_subs(cmd_low):
-        s = sub.strip()
+    for sub_orig in _ptu_split_shell_subs(cmd_orig):
+        s_orig = sub_orig.strip()
+        s = s_orig.lower()
         if not s:
             continue
         # Recursively inspect `$(...)` and backtick command substitutions first (Charter §2 & §4)
-        for inner_sub in _ptu_extract_cmd_subs(s):
+        for inner_sub in _ptu_extract_cmd_subs(s_orig):
             sub_deny = _ptu_check_shell(inner_sub, _depth=_depth + 1)
             if sub_deny:
                 return sub_deny
-        toks = _ptu_tokenize_shell(s)
-        prog, args = _ptu_unwrap_prog(toks)
+        toks_orig = _ptu_tokenize_shell(s_orig)
+        prog, args_orig = _ptu_unwrap_prog(toks_orig)
         if not prog:
             continue
+        args = [a.lower() for a in args_orig]
         # Charter §4: credential stores & brain/_secrets/
         if any(m in s for m in _cred_markers) or _ptu_has_seg(s, "_secrets"):
             _git_sub = ""
@@ -956,24 +1354,144 @@ def _ptu_check_shell(cmd_str, _depth=0):
             if prog == "rsync" and len(args) >= 2 and _ptu_has_protected_atlas_seg(args[-1]):
                 return ("Charter §2 Guard: Copying into brain/_atlas/ via rsync is blocked. "
                         "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
-            if prog in ("tar", "unzip"):
+            if prog == "tar":
+                _tar_create = False
+                _tar_extract = False
+                _tar_mutate_archive = False
+                _tar_list = False
                 _dest_dirs = []
-                for ai, a in enumerate(args):
-                    if a in ("-c", "-d", "--directory") and ai + 1 < len(args):
-                        _dest_dirs.append(args[ai + 1])
-                    elif a.startswith("--directory="):
-                        _dest_dirs.append(a.split("=", 1)[1])
-                if any(_ptu_has_protected_atlas_seg(d) for d in _dest_dirs):
+                _arch_files = []
+                _non_flag_args = []
+                ai = 0
+                while ai < len(args_orig):
+                    ao = args_orig[ai]
+                    if ao == "--":
+                        _non_flag_args.extend(args_orig[ai + 1:])
+                        break
+                    if ao in ("-C", "--directory") and ai + 1 < len(args_orig):
+                        _dest_dirs.append(args_orig[ai + 1])
+                        ai += 2
+                        continue
+                    if ao.startswith("--directory="):
+                        _dest_dirs.append(ao.split("=", 1)[1])
+                        ai += 1
+                        continue
+                    if ao.startswith("-C") and len(ao) > 2:
+                        _dest_dirs.append(ao[2:])
+                        ai += 1
+                        continue
+                    if ao in ("-f", "--file") and ai + 1 < len(args_orig):
+                        _arch_files.append(args_orig[ai + 1])
+                        ai += 2
+                        continue
+                    if ao.startswith("--file="):
+                        _arch_files.append(ao.split("=", 1)[1])
+                        ai += 1
+                        continue
+                    if ao.startswith("-f") and len(ao) > 2:
+                        _arch_files.append(ao[2:])
+                        ai += 1
+                        continue
+                    if ao == "--create":
+                        _tar_create = True
+                        ai += 1
+                        continue
+                    if ao in ("--extract", "--get"):
+                        _tar_extract = True
+                        ai += 1
+                        continue
+                    if ao == "--list":
+                        _tar_list = True
+                        ai += 1
+                        continue
+                    if ao in ("--append", "--update", "--delete"):
+                        _tar_mutate_archive = True
+                        ai += 1
+                        continue
+                    if ao.startswith("-") and not ao.startswith("--") and len(ao) >= 2:
+                        flags = ao[1:]
+                        if "c" in flags:
+                            _tar_create = True
+                        if "x" in flags:
+                            _tar_extract = True
+                        if "t" in flags:
+                            _tar_list = True
+                        if "r" in flags or "u" in flags:
+                            _tar_mutate_archive = True
+                        fi = 0
+                        skip_next = 0
+                        while fi < len(flags):
+                            fc = flags[fi]
+                            if fc == "C":
+                                if fi + 1 < len(flags) and flags[fi + 1:] != "f":
+                                    _dest_dirs.append(flags[fi + 1:])
+                                    break
+                                if ai + 1 + skip_next < len(args_orig):
+                                    _dest_dirs.append(args_orig[ai + 1 + skip_next])
+                                    skip_next += 1
+                            elif fc == "f":
+                                if fi + 1 < len(flags) and not flags[fi + 1:].startswith("C"):
+                                    _arch_files.append(flags[fi + 1:])
+                                    break
+                                if ai + 1 + skip_next < len(args_orig):
+                                    _arch_files.append(args_orig[ai + 1 + skip_next])
+                                    skip_next += 1
+                            fi += 1
+                        ai += 1 + skip_next
+                        continue
+                    if ao.startswith("--"):
+                        ai += 1
+                        continue
+                    if ai == 0 and not _tar_create and not _tar_extract and not _tar_list and "/" not in ao and all(c in "cxturvzjJpfCh" for c in ao):
+                        if "c" in ao:
+                            _tar_create = True
+                        if "x" in ao:
+                            _tar_extract = True
+                        if "t" in ao:
+                            _tar_list = True
+                        if "r" in ao or "u" in ao:
+                            _tar_mutate_archive = True
+                        if "f" in ao and ai + 1 < len(args_orig):
+                            _arch_files.append(args_orig[ai + 1])
+                            ai += 2
+                            continue
+                        ai += 1
+                        continue
+                    _non_flag_args.append(ao)
+                    ai += 1
+                if (_tar_create or _tar_mutate_archive) and any(_ptu_has_protected_atlas_seg(f.lower()) for f in _arch_files):
+                    return ("Charter §2 Guard: Writing archive into brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+                if (not _tar_create and not _tar_list) or _tar_extract:
+                    if any(_ptu_has_protected_atlas_seg(d.lower()) for d in _dest_dirs):
+                        return ("Charter §2 Guard: Extracting archive into brain/_atlas/ is blocked. "
+                                "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+                if _tar_extract and any(_ptu_has_protected_atlas_seg(a.lower()) for a in _non_flag_args):
+                    return ("Charter §2 Guard: Extracting archive into brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            if prog == "unzip":
+                _dest_dirs = []
+                for ai, ao in enumerate(args_orig):
+                    if ao == "-d" and ai + 1 < len(args_orig):
+                        _dest_dirs.append(args_orig[ai + 1])
+                    elif ao.startswith("-d") and len(ao) > 2:
+                        _dest_dirs.append(ao[2:])
+                if any(_ptu_has_protected_atlas_seg(d.lower()) for d in _dest_dirs):
                     return ("Charter §2 Guard: Extracting archive into brain/_atlas/ is blocked. "
                             "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
             if prog in ("curl", "wget"):
                 _dl_out = []
-                for ai, a in enumerate(args):
-                    if a in ("-o", "--output", "--output-document") and ai + 1 < len(args):
-                        _dl_out.append(args[ai + 1])
-                    elif a.startswith(("--output=", "--output-document=")):
-                        _dl_out.append(a.split("=", 1)[1])
-                if any(_ptu_has_protected_atlas_seg(d) for d in _dl_out):
+                for ai, ao in enumerate(args_orig):
+                    al = ao.lower()
+                    if al in ("-o", "--output", "--output-document") and ai + 1 < len(args_orig):
+                        _dl_out.append(args_orig[ai + 1])
+                    elif al.startswith(("--output=", "--output-document=")):
+                        _dl_out.append(ao.split("=", 1)[1])
+                    elif prog == "wget" and ao in ("-P", "--directory-prefix") and ai + 1 < len(args_orig):
+                        _dl_out.append(args_orig[ai + 1])
+                    elif prog == "wget" and ao.startswith("--directory-prefix="):
+                        _dl_out.append(ao.split("=", 1)[1])
+                if any(_ptu_has_protected_atlas_seg(d.lower()) for d in _dl_out):
                     return ("Charter §2 Guard: Downloading directly into brain/_atlas/ is blocked. "
                             "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
             if prog == "git":
@@ -995,27 +1513,33 @@ def _ptu_check_shell(cmd_str, _depth=0):
                 if _g_sub in ("checkout", "restore", "reset") and any(_ptu_has_protected_atlas_seg(a) for a in _g_rest):
                     return ("Charter §2 Guard: Overwriting brain/_atlas/ via git is blocked. "
                             "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
-            if prog in ("sed", "perl") and _ptu_sed_perl_inplace(args):
+            if prog in ("sed", "perl") and _ptu_sed_perl_inplace(args_orig):
                 if _ptu_has_protected_atlas_seg(s):
                     return ("Charter §2 Guard: In-place edit of brain/_atlas/ is blocked. "
                             "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
             if prog == "perl":
-                inner_pl = _ptu_extract_inline_code(args, "e")
-                if inner_pl is not None and any(w in inner_pl for w in ("unlink", "rename", "system", "open", "rmdir", "chmod")):
-                    if _ptu_has_protected_atlas_seg(s):
+                inner_pl, _pl_rest = _ptu_extract_inline_code_with_rest(args_orig, "eE", val_flags=("-I", "-M", "-m"))
+                if inner_pl is not None:
+                    inner_pl_low = inner_pl.lower()
+                    if any(w in inner_pl_low for w in ("unlink", "rmdir")):
+                        return ("Charter §2 Guard: Inline perl deletion in brain/_atlas/ is blocked. "
+                                "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+                    if any(w in inner_pl_low for w in ("rename", "system", "open", "chmod")) and _ptu_has_protected_atlas_seg(s):
                         return ("Charter §2 Guard: Inline perl modification of brain/_atlas/ is blocked. "
                                 "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
             if prog in ("bash", "sh", "zsh", "dash"):
-                inner_sh = _ptu_extract_inline_code(args, "c")
+                inner_sh, sh_pos_args = _ptu_extract_sh_c(args_orig)
                 if inner_sh:
+                    if sh_pos_args:
+                        inner_sh = _ptu_expand_sh_pos_args(inner_sh, sh_pos_args)
                     nested_deny = _ptu_check_shell(inner_sh, _depth=_depth + 1)
                     if nested_deny:
                         return nested_deny
             if prog in ("powershell", "pwsh"):
                 inner_ps = None
                 for ai, a in enumerate(args):
-                    if a in ("-c", "-command") and ai + 1 < len(args):
-                        inner_ps = " ".join(args[ai + 1:])
+                    if a in ("-c", "-command") and ai + 1 < len(args_orig):
+                        inner_ps = " ".join(args_orig[ai + 1:])
                         break
                     if a in ("-enc", "-encodedcommand"):
                         return ("Charter §2 Guard: Encoded PowerShell command touching brain/_atlas/ is blocked. "
@@ -1027,23 +1551,32 @@ def _ptu_check_shell(cmd_str, _depth=0):
             if prog == "cmd":
                 inner_cmd = None
                 for ai, a in enumerate(args):
-                    if a in ("/c", "/k") and ai + 1 < len(args):
-                        inner_cmd = " ".join(args[ai + 1:])
+                    if a in ("/c", "/k") and ai + 1 < len(args_orig):
+                        inner_cmd = " ".join(args_orig[ai + 1:])
                         break
                 if inner_cmd:
                     nested_deny = _ptu_check_shell(inner_cmd, _depth=_depth + 1)
                     if nested_deny:
                         return nested_deny
             if prog in ("python", "python3", "py", "node") or prog.startswith("python3."):
-                flag_ch = "e" if prog == "node" else "c"
-                inner_code = _ptu_extract_inline_code(args, flag_ch)
-                if inner_code is None and prog == "node":
-                    inner_code = _ptu_extract_inline_code(args, "p")
+                if prog == "node":
+                    inner_code, _ic_rest = _ptu_extract_inline_code_with_rest(
+                        args_orig, "ep", long_flags=("--eval", "--print"),
+                        val_flags=("-r", "--require", "-C", "--conditions"),
+                    )
+                else:
+                    inner_code, _ic_rest = _ptu_extract_inline_code_with_rest(
+                        args_orig, "c", val_flags=("-W", "-X", "--check-hash-based-pycs"),
+                    )
                 if inner_code is not None:
-                    if any(w in inner_code for w in ("unlink", "rmtree", "os.remove", "fs.rm")):
+                    inner_code_low = inner_code.lower()
+                    if any(w in inner_code_low for w in (
+                        "unlink", "rmtree", "os.remove", "os.rmdir", "fs.rm", "fs.rmdir",
+                        ".rmdir(", "rmsync", "unlinksync", "rmdirsync", ".rm(",
+                    )):
                         return ("Charter §2 Guard: Inline script deletion in brain/_atlas/ is blocked. "
                                 "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
-                    if _ptu_inline_script_writes(inner_code) and _ptu_has_protected_atlas_seg(inner_code):
+                    if _ptu_inline_script_writes(inner_code_low) and _ptu_has_protected_atlas_seg(s):
                         return ("Charter §2 Guard: Inline script write to brain/_atlas/ is blocked. "
                                 "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
     return None
@@ -2906,14 +3439,46 @@ def _autolink_daily_entry(line_text, journal_dir):
 
 
 def _truncate_md_safe(text, limit=300):
-    """Truncate a daily-log line without cutting through the middle of a `[label](href)` Markdown link."""
+    """Truncate a daily-log line without cutting mid-`[label](href)` Markdown link or mid-inline-code-span (`` `...` ``)."""
     if len(text) <= limit:
         return text
+    spans = [(m.start(), m.end()) for m in re.finditer(r"!?\[[^\]]*\]\([^)]*\)", text)]
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            ticks = j - i
+            k = j
+            closed = -1
+            while k < n:
+                if text[k] == "`":
+                    m_end = k
+                    while m_end < n and text[m_end] == "`":
+                        m_end += 1
+                    if m_end - k == ticks:
+                        closed = m_end
+                        break
+                    k = m_end
+                else:
+                    k += 1
+            if closed > 0:
+                spans.append((i, closed))
+                i = closed
+                continue
+            i = j
+        else:
+            i += 1
     cut = limit
-    for m in re.finditer(r"!?\[[^\]]*\]\([^)]*\)", text):
-        if m.start() < cut < m.end():
-            cut = m.start()
-            break
+    changed = True
+    while changed and cut > 0:
+        changed = False
+        for start, end in spans:
+            if start < cut < end:
+                cut = start
+                changed = True
     if cut <= 0:
         cut = limit
     return text[:cut].rstrip(" ,;:-")
