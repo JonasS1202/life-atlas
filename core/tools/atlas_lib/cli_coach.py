@@ -1899,9 +1899,19 @@ def _coach_context(
     def _strip_fm(md_s: str) -> str:
         return re.sub(r"^---\s*\n.*?\n---\s*\n+", "", md_s or "", count=1, flags=re.S).strip()
 
+    def _truncate_clean(txt: str, limit: int, src_rel: str) -> str:
+        if len(txt) <= limit:
+            return txt
+        cut = txt.rfind("\n", 0, limit)
+        if cut < int(limit * 0.6):
+            cut = txt.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        return txt[:cut].rstrip() + f"\n... [truncated at {cut} chars — read `{src_rel}` for full details]"
+
     if pb_text.strip():
         say("\n=== 2A. ATHLETE PLAYBOOK & FEELINGS-FILE (brain/coach/playbook.md) ===")
-        say(_strip_fm(pb_text)[:6000])
+        say(_truncate_clean(_strip_fm(pb_text), 6000, "brain/coach/playbook.md"))
 
     say("\n=== 2. ATHLETE PROFILE & THRESHOLDS (brain/coach/profile.md) ===")
     if prof_text:
@@ -1910,7 +1920,7 @@ def _coach_context(
     say("\n=== 3. MACRO PERIODIZATION (brain/coach/macro-plan.md) ===")
     macro_path = os.path.join(brain, "coach", "macro-plan.md")
     if os.path.isfile(macro_path):
-        if eff_mode == "macro" or macro["stale"]:
+        if eff_mode == "macro" or (macro["stale"] and eff_mode == "plan-14d"):
             say(_strip_fm(read(macro_path)))
         else:
             say(f"Active Phase: {macro['active_phase']} (updated {macro['updated']})")
@@ -1931,8 +1941,9 @@ def _coach_context(
     say("\n=== 5. CALENDAR HORIZON (brain/calendar/README.md) ===")
     goals = [i for i in all_cal if i["kind"] == "goal" and i["delta"] >= 0 and i["status"] == "open"]
     blk_horizon = 365 if (eff_mode == "macro" or macro["stale"]) else 28
+    event_horizon = 7 if eff_mode in ("daily", "checkin") else 14
     blocked = [i for i in all_cal if 0 <= i["delta"] <= blk_horizon and i["status"] == "open"
-               and (i["kind"] == "blocked" or (i["kind"] == "event" and i["time"]))]
+               and (i["kind"] == "blocked" or (i["kind"] == "event" and i["time"] and i["delta"] <= event_horizon))]
     workouts = [i for i in all_cal if -14 <= i["delta"] <= 14 and i["kind"] == "workout"]
     say("Upcoming Goals (365d):")
     for g in goals:

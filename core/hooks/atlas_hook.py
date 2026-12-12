@@ -207,12 +207,12 @@ def _inspect_ag_transcript_state(transcript_path, brain_dir=None):
     if last_non_hook is not None and last_non_hook.get("type") == "USER_INPUT":
         info["last_step_is_user"] = True
 
-    if last_ui_idx >= 0:
-        for r in tail_rows[last_ui_idx + 1:]:
-            if r.get("type") == "SYSTEM_MESSAGE" and r.get("source") == "SYSTEM":
-                if _has_worker_marker(str(r.get("content") or "")):
-                    info["trailing_worker_wakeup"] = True
-                    break
+    check_rows = tail_rows[last_ui_idx + 1:] if last_ui_idx >= 0 else (tail_rows if head_has_ui else [])
+    for r in check_rows:
+        if r.get("type") == "SYSTEM_MESSAGE" and r.get("source") == "SYSTEM":
+            if _has_worker_marker(str(r.get("content") or "")):
+                info["trailing_worker_wakeup"] = True
+                break
     return info
 
 
@@ -260,11 +260,25 @@ def _ptu_split_shell_subs(cmd_low):
     quote = ""
     while i < n:
         ch = cmd_low[i]
-        if quote:
+        if quote == "'":
             cur.append(ch)
-            if ch == quote:
+            if ch == "'":
                 quote = ""
             i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                cur.append(ch)
+                cur.append(cmd_low[i + 1])
+                i += 2
+                continue
+            cur.append(ch)
+            if ch == '"':
+                quote = ""
+            i += 1
+        elif ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(cmd_low[i + 1])
+            i += 2
         elif ch in ("'", '"'):
             quote = ch
             cur.append(ch)
@@ -341,9 +355,245 @@ def _ptu_has_protected_atlas_seg(text):
     return False
 
 
-def _ptu_check_shell(cmd_str):
-    cmd_low = (cmd_str or "").replace("\\", "/").lower()
-    if not cmd_low.strip():
+def _ptu_unquoted_redir_targets(s):
+    """Extract targets of unquoted shell output redirections (`>`, `>>`, `1>`, `2>`, `&>`), ignoring `>` inside quotes."""
+    targets = []
+    i = 0
+    n = len(s)
+    quote = ""
+    while i < n:
+        ch = s[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = ""
+            i += 1
+        elif ch == "\\" and i + 1 < n:
+            i += 2
+        elif ch in ("'", '"'):
+            quote = ch
+            i += 1
+        elif ch == ">":
+            j = i + 1
+            if j < n and s[j] == ">":
+                j += 1
+            while j < n and s[j] in (" ", "\t"):
+                j += 1
+            if j < n and s[j] == "&":
+                i = j + 1
+                continue
+            buf = []
+            tq = ""
+            while j < n:
+                c2 = s[j]
+                if tq:
+                    if c2 == "\\" and tq == '"' and j + 1 < n:
+                        buf.append(s[j + 1])
+                        j += 2
+                        continue
+                    if c2 == tq:
+                        tq = ""
+                        j += 1
+                        continue
+                    buf.append(c2)
+                    j += 1
+                elif c2 in ("'", '"'):
+                    tq = c2
+                    j += 1
+                elif c2 in (" ", "\t", "\r", "\n", ";", "|", "&", ">", "<"):
+                    break
+                else:
+                    buf.append(c2)
+                    j += 1
+            tok = "".join(buf).strip()
+            if tok and not tok.startswith(("/dev/null", "$null")) and tok != "nul":
+                targets.append(tok)
+            i = j
+        else:
+            i += 1
+    return targets
+
+
+def _ptu_tokenize_shell(s):
+    """Lightweight quote-aware shell tokenizer (stdlib-free, preserves unquoted payload for `-c`/`-e`)."""
+    toks = []
+    cur = []
+    i = 0
+    n = len(s)
+    quote = ""
+    in_tok = False
+    while i < n:
+        ch = s[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            else:
+                cur.append(ch)
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                cur.append(s[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quote = ""
+            else:
+                cur.append(ch)
+            i += 1
+        elif ch == "\\" and i + 1 < n:
+            cur.append(s[i + 1])
+            in_tok = True
+            i += 2
+        elif ch in ("'", '"'):
+            quote = ch
+            in_tok = True
+            i += 1
+        elif ch in (" ", "\t", "\r", "\n"):
+            if in_tok:
+                toks.append("".join(cur))
+                cur = []
+                in_tok = False
+            i += 1
+        else:
+            cur.append(ch)
+            in_tok = True
+            i += 1
+    if in_tok:
+        toks.append("".join(cur))
+    return toks
+
+
+def _ptu_extract_inline_code(args, flag_char):
+    """Extract inline code from `-c code`, `-Ic code`, or attached `-ccode` args."""
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            break
+        if a == f"-{flag_char}":
+            return args[i + 1] if i + 1 < n else ""
+        if a.startswith("-") and not a.startswith("--") and len(a) > 2:
+            if a[1] == flag_char:
+                return a[2:]
+            # Combined short flags ending with flag_char (e.g. `-ic`, `-lc`, `-ibc`)
+            if a[1:].isalpha() and a.endswith(flag_char):
+                return args[i + 1] if i + 1 < n else ""
+        i += 1
+    return None
+
+
+def _ptu_open_call_writes(code_low):
+    """Return True if any `open(...)` / `.open(...)` call passes a write/append/create/update or non-read mode."""
+    pos = 0
+    n = len(code_low)
+    _read_modes = frozenset((
+        "'r'", '"r"', "'rb'", '"rb"', "'rt'", '"rt"', "'br'", '"br"', "'tr'", '"tr"', "'ru'", '"ru"',
+    ))
+    while True:
+        idx = code_low.find("open(", pos)
+        if idx < 0:
+            return False
+        if idx > 0 and (code_low[idx - 1].isalnum() or code_low[idx - 1] == "_"):
+            pos = idx + 5
+            continue
+        is_method = idx > 0 and code_low[idx - 1] == "."
+        i = idx + 5
+        depth = 1
+        quote = ""
+        args = []
+        cur = []
+        while i < n and depth > 0:
+            ch = code_low[i]
+            if quote:
+                cur.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    cur.append(code_low[i + 1])
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+            elif ch in ("'", '"'):
+                quote = ch
+                cur.append(ch)
+            elif ch in ("(", "[", "{"):
+                depth += 1
+                cur.append(ch)
+            elif ch in (")", "]", "}"):
+                depth -= 1
+                if depth == 0:
+                    args.append("".join(cur).strip())
+                    break
+                cur.append(ch)
+            elif ch == "," and depth == 1:
+                args.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+            i += 1
+        if depth > 0 and cur:
+            args.append("".join(cur).strip())
+        for ai, a in enumerate(args):
+            if not a:
+                continue
+            if a.startswith("*"):
+                return True
+            if "=" in a:
+                k, v = a.split("=", 1)
+                if k.strip() == "mode" and v.strip() not in _read_modes:
+                    return True
+            elif ai == 1:
+                if a not in _read_modes:
+                    return True
+            elif ai == 0 and is_method:
+                if len(a) >= 2 and a[0] in ("'", '"') and a[-1] == a[0]:
+                    inner = a[1:-1]
+                    if len(inner) <= 6 and any(mc in inner for mc in ("w", "a", "x", "+")):
+                        return True
+        pos = i + 1
+
+
+def _ptu_inline_script_writes(code_low):
+    """Return True if an inline python/node snippet performs file writes/truncation/renames (not pure read-only open)."""
+    if any(w in code_low for w in (
+        "write_text", "write_bytes", "shutil.", "fs.write", "fs.append", "fs.rm", "fs.unlink",
+        "fs.rename", "fs.copyfile", ".write(", ".writelines(", ".truncate(",
+        "json.dump(", "os.replace(", "os.rename(", "os.chmod(", "os.chown(", "os.symlink(", "os.link(",
+        "os.makedirs(", "os.mkdir(", ".mkdir(", ".touch(", ".rename(", ".replace(", "file=",
+    )):
+        return True
+    if "open(" in code_low and _ptu_open_call_writes(code_low):
+        return True
+    return False
+
+
+def _ptu_norm_shell_cmd(cmd_str):
+    """Lowercase and turn path backslashes into `/` while preserving `\\"` / `\\'` shell escapes."""
+    raw_low = (cmd_str or "").lower()
+    if "\\" not in raw_low:
+        return raw_low
+    out = []
+    i = 0
+    n = len(raw_low)
+    while i < n:
+        ch = raw_low[i]
+        if ch == "\\" and i + 1 < n and raw_low[i + 1] not in ('"', "'"):
+            out.append("/")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _ptu_check_shell(cmd_str, _depth=0):
+    cmd_low = _ptu_norm_shell_cmd(cmd_str)
+    if not cmd_low.strip() or _depth > 3:
         return None
     _cred_markers = ("/.ssh", "~/.ssh", "/.aws", "~/.aws", "/.gnupg", "~/.gnupg",
                      "/.password-store", "~/.password-store", "/.netrc", "~/.netrc",
@@ -352,7 +602,7 @@ def _ptu_check_shell(cmd_str):
         s = sub.strip()
         if not s:
             continue
-        toks = s.split()
+        toks = _ptu_tokenize_shell(s)
         idx = 0
         while idx < len(toks) and "=" in toks[idx] and not toks[idx].startswith(("-", "/")):
             idx += 1
@@ -381,12 +631,10 @@ def _ptu_check_shell(cmd_str):
         # Charter §2: shell writes/deletions inside brain/_atlas/ (read, atlas.py CLI, and
         # non-destructive writes to `_atlas/memory/` & non-journal/non-backup `_atlas/migrations/` remain allowed)
         if _ptu_has_seg(s, "_atlas"):
-            if ">" in s:
-                for redir in s.split(">")[1:]:
-                    rt = redir.lstrip("> ").strip()
-                    if rt and not rt.startswith(("&1", "&2", "/dev/null")) and _ptu_has_protected_atlas_seg(rt.split()[0]):
-                        return ("Charter §2 Guard: Direct shell write to brain/_atlas/ is blocked. "
-                                "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            for rt in _ptu_unquoted_redir_targets(s):
+                if _ptu_has_protected_atlas_seg(rt):
+                    return ("Charter §2 Guard: Direct shell write to brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
             if prog in ("rm", "rmdir", "mv", "truncate", "dd", "chmod", "chown", "install", "patch"):
                 if any(_ptu_has_seg(a, "_atlas") for a in args):
                     return ("Charter §2 Guard: Direct modification of brain/_atlas/ is blocked. "
@@ -395,23 +643,43 @@ def _ptu_check_shell(cmd_str):
                 if any(_ptu_has_protected_atlas_seg(a) for a in args):
                     return ("Charter §2 Guard: Direct modification of brain/_atlas/ is blocked. "
                             "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
-            if prog == "ln" and len(args) >= 2 and _ptu_has_seg(args[-1], "_atlas"):
-                return ("Charter §2 Guard: Linking into brain/_atlas/ is blocked. "
-                        "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
-            if prog == "cp" and len(args) >= 2 and _ptu_has_protected_atlas_seg(args[-1]):
-                return ("Charter §2 Guard: Copying into brain/_atlas/ is blocked. "
-                        "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            if prog in ("ln", "cp") and len(args) >= 2:
+                dst_cands = [args[-1]]
+                for ai, a in enumerate(args):
+                    if a == "-t" and ai + 1 < len(args):
+                        dst_cands.append(args[ai + 1])
+                    elif a.startswith("-t") and len(a) > 2:
+                        dst_cands.append(a[2:])
+                    elif a.startswith("--target-directory="):
+                        dst_cands.append(a.split("=", 1)[1])
+                if prog == "ln" and any(_ptu_has_seg(dc, "_atlas") for dc in dst_cands):
+                    return ("Charter §2 Guard: Linking into brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+                if prog == "cp" and any(_ptu_has_protected_atlas_seg(dc) for dc in dst_cands):
+                    return ("Charter §2 Guard: Copying into brain/_atlas/ is blocked. "
+                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
             if prog in ("sed", "perl") and any(a == "-i" or a.startswith("-i") for a in args):
                 if _ptu_has_protected_atlas_seg(s):
                     return ("Charter §2 Guard: In-place edit of brain/_atlas/ is blocked. "
                             "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
-            if prog in ("python", "python3", "py", "node", "bash", "sh") and ("-c" in args or "-e" in args):
-                if any(w in s for w in ("unlink", "rmtree", "os.remove")):
-                    return ("Charter §2 Guard: Inline script deletion in brain/_atlas/ is blocked. "
-                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
-                if any(w in s for w in ("open(", "write_text", "write_bytes", "shutil.", "fs.write")) and _ptu_has_protected_atlas_seg(s):
-                    return ("Charter §2 Guard: Inline script write to brain/_atlas/ is blocked. "
-                            "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+            if prog in ("bash", "sh", "zsh", "dash"):
+                inner_sh = _ptu_extract_inline_code(args, "c")
+                if inner_sh:
+                    nested_deny = _ptu_check_shell(inner_sh, _depth=_depth + 1)
+                    if nested_deny:
+                        return nested_deny
+            if prog in ("python", "python3", "py", "node"):
+                flag_ch = "e" if prog == "node" else "c"
+                inner_code = _ptu_extract_inline_code(args, flag_ch)
+                if inner_code is None and prog == "node":
+                    inner_code = _ptu_extract_inline_code(args, "p")
+                if inner_code is not None:
+                    if any(w in inner_code for w in ("unlink", "rmtree", "os.remove", "fs.rm")):
+                        return ("Charter §2 Guard: Inline script deletion in brain/_atlas/ is blocked. "
+                                "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
+                    if _ptu_inline_script_writes(inner_code) and _ptu_has_protected_atlas_seg(inner_code):
+                        return ("Charter §2 Guard: Inline script write to brain/_atlas/ is blocked. "
+                                "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
     return None
 
 
@@ -487,8 +755,10 @@ def check_pre_tool_use(agent, data, brain_dir=None):
                                 "(only `_atlas/memory/` and non-journal/non-backup `_atlas/migrations/` files are writable). "
                                 "Propose core changes or run /atlas-update (`atlas.py core-apply`) instead.")
 
-    if is_write and cands[0].endswith(".md") and any(_ptu_is_under(c, cr) for c in cands for cr in cal_roots):
-        if os.path.isfile(abs_p):
+    is_cal_md = cands[0].endswith(".md") and any(_ptu_is_under(c, cr) for c in cands for cr in cal_roots)
+    if is_cal_md and os.path.isfile(abs_p) and (is_write or is_edit):
+        is_append = bool(tool_args.get("Append") or tool_args.get("append"))
+        if is_write and not is_append:
             try:
                 if os.path.getsize(abs_p) <= 524288:
                     with open(abs_p, encoding="utf-8", errors="replace") as fh:
@@ -501,6 +771,49 @@ def check_pre_tool_use(agent, data, brain_dir=None):
                         unaccounted_drop = (old_open - new_open) - max(0, new_closed - old_closed)
                         if old_open >= 2 and unaccounted_drop >= 2:
                             return (f"Calendar Guard: Overwriting {os.path.basename(abs_p)} would delete "
+                                    f"{unaccounted_drop} open task(s) without marking them [x]/[-]. "
+                                    "Mark tasks [x]/[-] or use `atlas.py todo done|skip|move|unschedule`.")
+            except OSError:
+                pass
+        elif is_edit:
+            try:
+                if os.path.getsize(abs_p) <= 524288:
+                    with open(abs_p, encoding="utf-8", errors="replace") as fh:
+                        head_txt = fh.read(1500)
+                    if "cal_mode: read-only" not in head_txt.lower():
+                        pairs = []
+                        if isinstance(tool_args.get("Edits"), list):
+                            for ed in tool_args["Edits"]:
+                                if isinstance(ed, dict):
+                                    pairs.append((str(ed.get("Target") or ""), str(ed.get("Replacement") or "")))
+                        elif isinstance(tool_args.get("edits"), list):
+                            for ed in tool_args["edits"]:
+                                if isinstance(ed, dict):
+                                    pairs.append((str(ed.get("old_string") or ""), str(ed.get("new_string") or "")))
+                        elif isinstance(tool_args.get("ReplacementChunks"), list):
+                            for ch in tool_args["ReplacementChunks"]:
+                                if isinstance(ch, dict):
+                                    pairs.append((str(ch.get("TargetContent") or ""), str(ch.get("ReplacementContent") or "")))
+                        else:
+                            old_s = tool_args.get("Target") or tool_args.get("TargetContent") or tool_args.get("old_string") or ""
+                            new_s = tool_args.get("Replacement")
+                            if new_s is None:
+                                new_s = tool_args.get("ReplacementContent")
+                            if new_s is None:
+                                new_s = tool_args.get("new_string")
+                            if old_s:
+                                pairs.append((str(old_s), str(new_s or "")))
+                        old_open = old_closed = new_open = new_closed = 0
+                        for o_txt, n_txt in pairs:
+                            oo, oc = _ptu_count_cal_boxes(o_txt)
+                            no, nc = _ptu_count_cal_boxes(n_txt)
+                            old_open += oo
+                            old_closed += oc
+                            new_open += no
+                            new_closed += nc
+                        unaccounted_drop = (old_open - new_open) - max(0, new_closed - old_closed)
+                        if old_open >= 2 and unaccounted_drop >= 2:
+                            return (f"Calendar Guard: Editing {os.path.basename(abs_p)} would delete "
                                     f"{unaccounted_drop} open task(s) without marking them [x]/[-]. "
                                     "Mark tasks [x]/[-] or use `atlas.py todo done|skip|move|unschedule`.")
             except OSError:
@@ -759,7 +1072,7 @@ DEFAULTS = {"briefing": "daily", "questions": "per-briefing", "maintenance_days"
             "briefing_user_markdown": "false", "daily_log": "on",
             "inbox_cloud": "", "calendar_ics": "", "evening_hour": "18"}
 MARKER = re.compile(r"(?mi)^[\s>*_`-]*atlas[\s*_`]*:")
-MARKER_LINE = re.compile(r"(?mi)^[\s>*_`-]*atlas[\s*_`]*:[\s*_`]*(.+?)\s*$")
+MARKER_LINE = re.compile(r"(?mi)^[\s>*_`-]*atlas[\s*_`]*:(?:[*_`]+(?=\s|$))?[ \t]*(.+?)\s*$")
 SIGNAL_DO_NOT_STORE = re.compile(
     r"(?i)\b(nicht\s+(?:speichern|merken|aufnehmen|notieren|loggen|ablegen)|"
     r"speicher(?:e)?\s+(?:das\s+|es\s+)?nicht|merk\s+(?:dir\s+)?(?:das\s+|es\s+)?nicht|"
@@ -773,7 +1086,10 @@ SIGNAL_EXPLICIT = re.compile(
     r"save (?:this|that)|note (?:that|this)|add (?:this )?to (?:my )?calendar|"
     r"don'?t forget|from now on|going forward|never again)\b")
 SIGNAL_CORRECTION = re.compile(
-    r"(?i)(^\s*(nein|nee|falsch|no|wrong)\b[\s,.!]|"
+    r"(?i)(^\s*(?:(?:nein|nee)\b(?!\s*,?\s*(?:danke|passt(?:\s+(?:schon|so|alles))?|alles\s+gut|schon\s+gut|egal|kein\s+problem|brauch\w*\s+(?:du|ich)?\s*nicht|nichts|nix)\b)|"
+    r"falsch\b|"
+    r"no\b(?!\s*,?\s*(?:thanks|thank\s+you|worries|problem|need|rush|big\s+deal|issue|all\s+good|offense)\b)|"
+    r"wrong\b)[\s,.!]|"
     r"\b(stimmt nicht|ist falsch|war falsch|nicht so|falsch verstanden|"
     r"korrigier|that'?s wrong|not like that|you misunderstood|"
     r"kannst\s+du\s+(?:[\w'-]+\s+){0,4}nicht\s+(?:(?:auch|einfach|direkt|eben)\s+)?selb(?:st|er)|"
@@ -1991,7 +2307,7 @@ def prompt_text(prompt, cwd, session, user_step_meta=None):
     # 3. Domain & user-extension routers (Coach, Mail, Tasks/Calendar, Custom Skills — only outside code-project mode)
     tools_py = _show("_atlas/tools/atlas.py", cwd)
     py = _py_cmd()
-    if in_project or routes:
+    if in_project:
         if sess.get("coach_mode"):
             clear_coach_mode = True
     else:
@@ -2123,7 +2439,8 @@ def prompt_text(prompt, cwd, session, user_step_meta=None):
                 for slug in new_routed:
                     if slug not in existing_r:
                         existing_r.append(slug)
-                cs["project"] = new_project
+                if not explicit_atlas_cmd:
+                    cs["project"] = new_project
             if clear_coach_mode:
                 cs.pop("coach_mode", None)
                 cs.pop("coach_turns_idle", None)
@@ -2179,9 +2496,29 @@ def autocommit_and_push():
 
 
 def _autolink_daily_entry(line_text, journal_dir):
-    """Turn recognized existing `brain/` paths in a daily-log line into relative Markdown links."""
-    masked = re.sub(r"!?\[[^\]]*\]\([^)]*\)", lambda m: " " * len(m.group(0)), line_text)
-    out = line_text
+    """Normalize local `file://` in-brain links and turn recognized bare `brain/` paths into relative Markdown links."""
+    import urllib.parse as _up
+    brain_real = os.path.normcase(os.path.realpath(BRAIN))
+    brain_norm = os.path.normcase(os.path.normpath(BRAIN))
+
+    def _rewrite_file_uri(m):
+        lbl, uri = m.group(1), m.group(2)
+        raw_p = _up.unquote(uri[7:])
+        if len(raw_p) >= 3 and raw_p[0] == "/" and raw_p[2] == ":":
+            raw_p = raw_p[1:]
+        raw_p_no_anc = raw_p.split("#", 1)[0]
+        try:
+            c_norm = os.path.normcase(os.path.normpath(raw_p_no_anc))
+            c_real = os.path.normcase(os.path.realpath(raw_p_no_anc))
+        except OSError:
+            return m.group(0)
+        if (_ptu_is_under(c_norm, brain_norm) or _ptu_is_under(c_real, brain_real)) and os.path.isfile(raw_p_no_anc):
+            href = os.path.relpath(raw_p_no_anc, journal_dir).replace("\\", "/")
+            return f"[{lbl}]({href})"
+        return m.group(0)
+
+    out = re.sub(r"\[([^\]]+)\]\((file://[^)\s]+)\)", _rewrite_file_uri, line_text)
+    masked = re.sub(r"!?\[[^\]]*\]\([^)]*\)", lambda m: " " * len(m.group(0)), out)
     for m in reversed(list(_mod("graph_engine").BRAIN_PATH_RX.finditer(masked))):
         raw_p = m.group(2)
         rel = raw_p[6:] if raw_p.startswith("brain/") else raw_p
@@ -2192,14 +2529,26 @@ def _autolink_daily_entry(line_text, journal_dir):
     return out
 
 
+def _clean_atlas_marker_body(raw):
+    """Clean a matched `Atlas:` line without truncating valid quoted prose like `Added \"foo\", updated bar.md`."""
+    s = (raw or "").strip()
+    m_j = re.search(r'(?<!\\)"\s*[,}\]]', s)
+    if m_j:
+        prefix = s[:m_j.start()]
+        unesc_quotes = len(re.findall(r'(?<!\\)"', prefix))
+        if unesc_quotes % 2 == 0:
+            tail = s[m_j.start():]
+            if re.match(r'^"\s*(?:,\s*"[A-Za-z0-9_]+"|\s*[}\]])', tail):
+                s = prefix
+    return s.strip().strip("\\")
+
+
 _NOTHING_NEW_RX = re.compile(r"^(?:nothing\s+new|nichts\s+neues)(?:\s*\([^)]*\))?\.?$", re.I)
 
 
 def daily_log(text, context):
     """Append the `Atlas:` line(s) to journal/<year>/<date>.md (0 tokens: the script writes it)."""
-    # Antigravity transcripts are JSON: cut the line where the JSON string ends ("}, ", ...).
-    found = [re.split(r'(?<!\\)"\s*[,}\]]', m.group(1))[0].strip().strip('"\\')
-             for m in MARKER_LINE.finditer(text or "")]
+    found = [_clean_atlas_marker_body(m.group(1)) for m in MARKER_LINE.finditer(text or "")]
     found = [f for f in found if f and not f.lower().startswith("reminder") and not _NOTHING_NEW_RX.match(f)]
     if not found:
         return
@@ -2273,7 +2622,7 @@ def _has_correction_lesson(dirty_paths, last_text):
     if not txt:
         return False
     for m in MARKER_LINE.finditer(txt):
-        line_val = re.split(r'(?<!\\)"\s*[,}\]]', m.group(1))[0].strip().strip('"\\')
+        line_val = _clean_atlas_marker_body(m.group(1))
         if _LESSON_MARKER_RX.search(line_val):
             return True
     for raw_ln in txt.splitlines():
@@ -2512,10 +2861,18 @@ def stop(agent, data):
             return
         if data.get("terminationReason") not in (None, "model_stop", "NO_TOOL_CALL"):
             return
-        key = hashlib.sha256((session + (data.get("lastUserInput") or "")).encode("utf-8")).hexdigest()[:16]
+        step_tok = str(tinfo.get("last_user_step")) if (tinfo and tinfo.get("last_user_step") is not None) else ""
+        key = hashlib.sha256((session + "|" + step_tok + "|" + (data.get("lastUserInput") or "")).encode("utf-8")).hexdigest()[:16]
         g_key = f"guard:{key}"
-        if _state().get("antigravity_last_guard") != g_key:
-            update_state(lambda cur: cur.__setitem__("antigravity_last_guard", g_key))
+        st_chk = _state()
+        last_g = (st_chk.get("sessions", {}).get(session, {}).get("last_guard") if session else st_chk.get("antigravity_last_guard"))
+        if last_g != g_key:
+            def _mut_wg(cur):
+                if session:
+                    _session(cur, session)["last_guard"] = g_key
+                else:
+                    cur["antigravity_last_guard"] = g_key
+            update_state(_mut_wg)
             emit_continue(agent, guard_reason)
         return
 
@@ -2576,19 +2933,34 @@ def stop(agent, data):
         return
     if data.get("terminationReason") not in (None, "model_stop", "NO_TOOL_CALL"):
         return
-    # Extra state guard in case older Antigravity builds omit `continuationActive`.
-    key = hashlib.sha256((session + (data.get("lastUserInput") or "")).encode("utf-8")).hexdigest()[:16]
+    # Extra per-session state guard (including step index) in case older Antigravity builds omit `continuationActive`.
+    step_tok = str(tinfo.get("last_user_step")) if (tinfo and tinfo.get("last_user_step") is not None) else ""
+    key = hashlib.sha256((session + "|" + step_tok + "|" + (data.get("lastUserInput") or "")).encode("utf-8")).hexdigest()[:16]
+    st_chk = _state()
+    sess_chk = st_chk.get("sessions", {}).get(session, {}) if session else {}
     if guard_reason:
         g_key = f"guard:{key}"
-        if _state().get("antigravity_last_guard") != g_key:
-            update_state(lambda cur: cur.__setitem__("antigravity_last_guard", g_key))
+        last_g = sess_chk.get("last_guard") if session else st_chk.get("antigravity_last_guard")
+        if last_g != g_key:
+            def _mut_g(cur):
+                if session:
+                    _session(cur, session)["last_guard"] = g_key
+                else:
+                    cur["antigravity_last_guard"] = g_key
+            update_state(_mut_g)
             emit_continue(agent, guard_reason)
         return
-    if _state().get("antigravity_last_nudge") == key:
+    last_n = sess_chk.get("last_nudge") if session else st_chk.get("antigravity_last_nudge")
+    if last_n == key:
         return
     reason = _decide(session, marker, ag_did_work, lesson_recorded=lesson_recorded)
     if reason:
-        update_state(lambda cur: cur.__setitem__("antigravity_last_nudge", key))
+        def _mut_n(cur):
+            if session:
+                _session(cur, session)["last_nudge"] = key
+            else:
+                cur["antigravity_last_nudge"] = key
+        update_state(_mut_n)
         emit_continue(agent, reason)
 
 

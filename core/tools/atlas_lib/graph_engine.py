@@ -1320,6 +1320,77 @@ def _to_ranks(score_map):
     return {rel: idx_r + 1 for idx_r, (rel, _sc) in enumerate(ordered)}
 
 
+def _decompose_compound_subterms(raw_w, canon, idx):
+    """Pure-stdlib German/compound fallback: split an unmatched >=10-char word using the brain's own tags, titles & aliases."""
+    if not raw_w or not re.fullmatch(r"[A-Za-zÄÖÜäöüß]{10,}", raw_w):
+        return []
+    wl = raw_w.lower()
+    wf = norm_text(wl)
+    if len(wf) < 10:
+        return []
+    # Build brain-local root set (tags, tag synonyms, page aliases/titles/summaries) — zero hardcoded domain lists
+    roots = {}
+    for k in (canon or ()):
+        kn = norm_text(k).strip()
+        if len(kn) >= 4 and kn.isalpha() and kn not in PROMPT_STOPWORDS:
+            roots[kn] = k
+    for rel, e in (idx or {}).items():
+        if rel.startswith(("_", "journal/")):
+            continue
+        blob = " ".join([
+            str(e.get("title") or ""),
+            str(e.get("summary") or ""),
+            " ".join(str(a) for a in (e.get("aliases") or ())),
+        ])
+        for tok in re.findall(r"[A-Za-zÄÖÜäöüß]{4,}", blob):
+            tl = tok.lower()
+            tn = norm_text(tl)
+            if tn not in PROMPT_STOPWORDS and tl not in PROMPT_STOPWORDS:
+                roots.setdefault(tn, tl)
+                # Also index singular stem for common German -en/-n/-e plurals (e.g. versicherungen -> versicherung)
+                if len(tn) >= 7 and tn.endswith("en"):
+                    stem = tn[:-2]
+                    if len(stem) >= 5 and stem not in PROMPT_STOPWORDS:
+                        roots.setdefault(stem, tl[:-2] if tl.endswith("en") else stem)
+
+    matched = []
+    for rn, orig in roots.items():
+        if rn == wf or len(rn) >= len(wf) - 2:
+            continue
+        if len(rn) >= 5 and wf.startswith(rn):
+            matched.append((len(rn), orig))
+            rem = wf[len(rn):]
+            if rem.startswith("s") and len(rem) >= 6:
+                rem_ns = rem[1:]
+                if rem_ns in roots:
+                    matched.append((len(rem_ns), roots[rem_ns]))
+        elif len(rn) >= 5 and wf.endswith(rn):
+            matched.append((len(rn), orig))
+            rem = wf[:-len(rn)]
+            # Strip German Fugenlaut (-s-, -es-, -n-, -en-) from prefix remainder
+            rem_cands = [rem]
+            if rem.endswith("es") and len(rem) >= 6:
+                rem_cands.append(rem[:-2])
+            if rem.endswith(("s", "n")) and len(rem) >= 5:
+                rem_cands.append(rem[:-1])
+            for rc in rem_cands:
+                if len(rc) >= 4 and rc in roots:
+                    matched.append((len(rc), roots[rc]))
+                    break
+
+    matched.sort(key=lambda kv: (-kv[0], kv[1]))
+    out = []
+    seen = set()
+    for _ln, term in matched:
+        tn = norm_text(term)
+        if tn not in seen and not any(tn in s_old for s_old in seen):
+            seen.add(tn)
+            out.append(term)
+            if len(out) >= 3:
+                break
+    return out
+
+
 def search_pages(brain, terms, idx=None, tag_vocab_map=None, skip_pages=None, limit=12, text_search=True, db_path=None):
     """Pure-Stdlib 4-signal Reciprocal Rank Fusion (RRF) + Temporal Decay search.
 
@@ -1344,13 +1415,54 @@ def search_pages(brain, terms, idx=None, tag_vocab_map=None, skip_pages=None, li
             canon[w.lower()] = tag.lower()
 
     lex_scores, why = {}, {}
+    word_lex_hits = {}
+
+    def _score_lex_word(raw_w, weight=1.0, track_key=None):
+        w = raw_w.lower()
+        wf = norm_text(w)
+        key_w = track_key or w
+        short_rx = re.compile(r"(?<![a-z0-9äöüß])" + re.escape(w)) if len(w) <= 4 else None
+        short_rx_f = re.compile(r"(?<![a-z0-9])" + re.escape(wf)) if (len(wf) <= 4 and wf != w) else None
+
+        def _hit(hay, hay_f):
+            if short_rx is not None:
+                if short_rx.search(hay):
+                    return True
+                if short_rx_f is not None and short_rx_f.search(hay_f):
+                    return True
+                return False
+            return (w in hay) or (wf in hay_f)
+
+        for rel, e in idx.items():
+            if rel.startswith("_") or rel in skip:
+                continue
+            hay_title = (e.get("title") or "").lower()
+            hay_sum = (e.get("summary") or "").lower()
+            aliases = [a.lower() for a in e.get("aliases", [])]
+            page_tags = {canon.get(t.lower(), t.lower()) for t in e.get("tags", [])}
+            pts = 0.0
+            if canon.get(w, w) in page_tags or canon.get(wf, wf) in page_tags:
+                pts += 8.0
+            if any(_hit(a, norm_text(a)) for a in aliases):
+                pts += 6.0
+            if _hit(hay_title, norm_text(hay_title)):
+                pts += 5.0
+            if _hit(hay_sum, norm_text(hay_sum)):
+                pts += 3.0
+            rel_l = rel.lower()
+            if _hit(rel_l, norm_text(rel_l)):
+                pts += 1.5
+            if pts > 0:
+                lex_scores[rel] = lex_scores.get(rel, 0.0) + pts * weight
+                why.setdefault(rel, set()).add(key_w)
+                word_lex_hits.setdefault(key_w, set()).add(rel)
+
     for rel, e in idx.items():
         if rel.startswith("_") or rel in skip:
             continue
         hay_title = (e.get("title") or "").lower()
         hay_sum = (e.get("summary") or "").lower()
         aliases = [a.lower() for a in e.get("aliases", [])]
-        page_tags = {canon.get(t.lower(), t.lower()) for t in e.get("tags", [])}
         for ph in phrases:
             pl = ph.lower()
             pf = norm_text(pl)
@@ -1364,25 +1476,11 @@ def search_pages(brain, terms, idx=None, tag_vocab_map=None, skip_pages=None, li
             if p_pts > 0:
                 lex_scores[rel] = lex_scores.get(rel, 0.0) + p_pts
                 why.setdefault(rel, set()).add(pl)
-        for raw_w in words:
-            w = raw_w.lower()
-            wf = norm_text(w)
-            pts = 0.0
-            if canon.get(w, w) in page_tags or canon.get(wf, wf) in page_tags:
-                pts += 8.0
-            if any(w in a or wf in norm_text(a) for a in aliases):
-                pts += 6.0
-            if w in hay_title or wf in norm_text(hay_title):
-                pts += 5.0
-            if w in hay_sum or wf in norm_text(hay_sum):
-                pts += 3.0
-            if w in rel.lower() or wf in norm_text(rel.lower()):
-                pts += 1.5
-            if pts > 0:
-                lex_scores[rel] = lex_scores.get(rel, 0.0) + pts
-                why.setdefault(rel, set()).add(w)
+    for raw_w in words:
+        _score_lex_word(raw_w, weight=1.0)
 
     fts_scores, tri_scores, in_deg = {}, {}, {}
+    unmatched_long_words = []
     if text_search:
         conn = open_graph_db(brain, db_path)
         try:
@@ -1391,14 +1489,35 @@ def search_pages(brain, terms, idx=None, tag_vocab_map=None, skip_pages=None, li
             for raw_w in words:
                 w = raw_w.lower()
                 f_hits, t_hits = _query_split_signals(conn, raw_w, has_trigram=has_trigram)
+                word_direct_hits = set(word_lex_hits.get(w, ()))
                 for rel, sc in f_hits.items():
                     if rel in idx and not rel.startswith("_") and rel not in skip:
                         fts_scores[rel] = fts_scores.get(rel, 0.0) + sc
                         why.setdefault(rel, set()).add(w)
-                for rel, sc in t_hits.items():
-                    if rel in idx and not rel.startswith("_") and rel not in skip:
-                        tri_scores[rel] = tri_scores.get(rel, 0.0) + sc
-                        why.setdefault(rel, set()).add(w)
+                        word_direct_hits.add(rel)
+                # Suppress short (<=4 char) mid-word trigram infix noise (e.g. "Robi" -> "anaerobic")
+                # whenever lexical or whole-word/prefix FTS5 already matched; preserve >=5-char compounds & 0-hit fallback.
+                allow_tri = (len(re.sub(r"\s+", "", raw_w)) >= 5) or (not word_direct_hits)
+                if allow_tri:
+                    for rel, sc in t_hits.items():
+                        if rel in idx and not rel.startswith("_") and rel not in skip:
+                            tri_scores[rel] = tri_scores.get(rel, 0.0) + sc
+                            why.setdefault(rel, set()).add(w)
+                            word_direct_hits.add(rel)
+                if len(raw_w) >= 10 and not any(not is_folder_hub(r) for r in word_direct_hits):
+                    unmatched_long_words.append(raw_w)
+
+            # Compound decomposition fallback for zero-non-hub-hit >=10-char German/compound words
+            for raw_w in unmatched_long_words:
+                sub_terms = _decompose_compound_subterms(raw_w, canon, idx)
+                for st in sub_terms:
+                    st_l = st.lower()
+                    _score_lex_word(st, weight=0.7, track_key=st_l)
+                    sf_hits, _st_hits = _query_split_signals(conn, st, has_trigram=False)
+                    for rel, sc in sf_hits.items():
+                        if rel in idx and not rel.startswith("_") and rel not in skip:
+                            fts_scores[rel] = fts_scores.get(rel, 0.0) + sc * 0.7
+                            why.setdefault(rel, set()).add(st_l)
 
             cands_all = set(lex_scores) | set(fts_scores) | set(tri_scores)
             if cands_all:
@@ -1414,6 +1533,11 @@ def search_pages(brain, terms, idx=None, tag_vocab_map=None, skip_pages=None, li
                             in_deg[row["dst"]] = float(row["cnt"])
         finally:
             conn.close()
+    else:
+        for raw_w in words:
+            if len(raw_w) >= 10 and not any(not is_folder_hub(r) for r in word_lex_hits.get(raw_w.lower(), ())):
+                for st in _decompose_compound_subterms(raw_w, canon, idx):
+                    _score_lex_word(st, weight=0.7, track_key=st.lower())
 
     candidates = set(lex_scores) | set(fts_scores) | set(tri_scores)
     if not candidates:

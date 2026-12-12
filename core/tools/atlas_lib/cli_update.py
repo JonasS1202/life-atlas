@@ -26,7 +26,7 @@ def _core_files(base):
     for dp, dns, fns in os.walk(base):
         dns[:] = [d for d in dns if d not in CORE_SKIP_DIRS]
         for fn in fns:
-            if fn.startswith("state.json") or fn.startswith("conflicts.json") or fn == ROUTER_BASE or fn.endswith((".pyc", ".pyo")):
+            if fn.startswith("state.json") or fn.startswith("conflicts.json") or fn == ROUTER_BASE or fn.endswith((".pyc", ".pyo", ".lock", ".tmp")):
                 continue
             full = os.path.join(dp, fn)
             out[fwd(os.path.relpath(full, base))] = sha256_file(full)

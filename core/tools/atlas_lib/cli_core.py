@@ -39,6 +39,39 @@ SECRET_RX = re.compile(
     r"\bxox[baprs]-[A-Za-z0-9-]{10,}|"
     r"\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
+_HARD_SECRET_RX = re.compile(
+    r"\bsk-[A-Za-z0-9_-]{20,}|\bsk_live_[A-Za-z0-9]{16,}|"
+    r"\bghp_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{20,}|"
+    r"\bya29\.[A-Za-z0-9_-]{20,}|\bGOCSPX-[A-Za-z0-9_-]{15,}|"
+    r"\bxox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
+_KV_SECRET_RX = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|passwor[dt]|passwd|pin)\s*[:=]\s*([\"']?)([^\s\"'`<>]{8,})"
+)
+_CODE_EXTS_SECRET_FILTER = frozenset((".py", ".js", ".ts", ".tsx", ".jsx", ".ps1", ".sh", ".cs", ".go", ".rs", ".java", ".rb", ".php"))
+_CODE_EXPR_VAL_RX = re.compile(
+    r"^(?:[A-Za-z_][\w.]*\(|[A-Za-z_][\w.]*\[|"
+    r"(?:os\.environ|env|args|cfg|config|self|params|headers|data|res|resp)\.[A-Za-z_][\w.]*|"
+    r"\$\{?[A-Za-z_][\w]*\}?|(?:None|True|False|null|undefined)$)"
+)
+
+
+def _line_has_possible_secret(line, rel=""):
+    if not SECRET_RX.search(line):
+        return False
+    ext = os.path.splitext(rel)[1].lower()
+    if ext not in _CODE_EXTS_SECRET_FILTER:
+        return True
+    if _HARD_SECRET_RX.search(line):
+        return True
+    for m in _KV_SECRET_RX.finditer(line):
+        quote_ch, val = m.group(1), m.group(2)
+        if quote_ch:
+            return True
+        if not _CODE_EXPR_VAL_RX.match(val):
+            return True
+    return False
 
 
 # ================================================================= helpers
@@ -1804,7 +1837,7 @@ def cmd_check(args):
             except OSError:
                 continue
             for i, line in enumerate(text_f.splitlines(), 1):
-                if SECRET_RX.search(line):
+                if _line_has_possible_secret(line, rel):
                     leaks.append(f"{rel}:{i}")
         if leaks:
             warns.append("possible credentials outside _secrets/ (they would be pushed): " + ", ".join(leaks[:20]))
@@ -2684,14 +2717,15 @@ _HOOK_BENIGN_REDIRECT_RX = re.compile(
 _HOOK_MUTATING_SHELL_RX = re.compile(
     r"(?i)(?:(?<!-)--(?:execute|fix)\b|\btodo\s+(?:done|move|unschedule|skip|reopen|add)\b|"
     r"\bcal\s+(?:create|update|delete|rsvp|sync|push|auth|resolve|init)\b|"
-    r"\bcoach\s+(?:note|sync|zwo|auth-strava)\b|\bstate\s+--set\b|"
+    r"\bcoach\s+(?:note|sync|zwo|push|set-profile|add-rule|auth-[a-z-]+)\b|"
+    r"\bconflicts\s+(?:add|resolve)\b|\bmark\s+(?:maintenance|update-check)\b|\bstate\s+--set\b|"
     r"\bmail\s+(?:init|ingest|move|copy|trash|delete|flags|labels|mkdir)\b|"
     r"\bgit(?:\.exe)?\s+(?:commit|push|add|tag|checkout|switch|merge|rebase|reset|stash|clean|rm|mv)\b|"
     r"\bfind\b[^\n]*\s-(?:delete|exec|execdir|ok|okdir)\b|"
     r"\b(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|tee|install|dd|truncate|"
     r"del|erase|ren|copy|move|icacls|attrib|"
     r"Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Clear-Content)\b|"
-    r"\bsed\s+-i\b|\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z0-9.]+\s+)*-c\b)"
+    r"\bsed\s+-i\b|\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z0-9.]+\s+)*-[A-Za-z]*c(?:[\s\"']|$))"
 )
 _HOOK_READONLY_CMD_HEAD_RX = re.compile(
     r"(?i)^(?:ls|dir|cat|head|tail|more|grep|egrep|fgrep|rg|find|findstr|wc|stat|file|pwd|whoami|id|uname|date|echo|ps|"
@@ -2910,15 +2944,22 @@ def hook_parse_antigravity_turn(transcript_path, ag_work_rx, ignored_tools_rx):
             tlow = str(tc.get("name") or "").strip().lower()
             if not tlow or ignored_tools_rx.search(tlow) or tlow in HOOK_READONLY_AG_TOOLS:
                 continue
-            if tlow == "run_command":
-                args_obj = tc.get("args") or {}
-                raw_cmd = args_obj.get("CommandLine", "") if isinstance(args_obj, dict) else ""
+            if tlow in ("run_command", "run_shell_command", "bash"):
+                args_obj = tc.get("args")
+                if isinstance(args_obj, str):
+                    try:
+                        args_obj = json.loads(args_obj)
+                    except ValueError:
+                        args_obj = {}
+                if not isinstance(args_obj, dict):
+                    args_obj = {}
+                raw_cmd = args_obj.get("CommandLine") or args_obj.get("command") or ""
                 if isinstance(raw_cmd, str) and raw_cmd.startswith('"') and raw_cmd.endswith('"'):
                     try:
                         raw_cmd = json.loads(raw_cmd)
                     except ValueError:
                         pass
-                if hook_is_readonly_shell_cmd(raw_cmd):
+                if raw_cmd and hook_is_readonly_shell_cmd(raw_cmd):
                     continue
             did_work = True
     return "\n\n".join(contents), did_work
@@ -2942,6 +2983,22 @@ def hook_detect_deleted_open_calendar_tasks(brain, git_fn, fm_fn, cal_tokens_fn,
             dirty_rels.append(p_part)
     if not dirty_rels:
         return []
+    # Collect all live sync IDs across every calendar/*.md layer so moving a synced task between layers is never a false positive
+    all_live_sync_ids = set()
+    cal_dir = os.path.join(brain, "calendar")
+    if os.path.isdir(cal_dir):
+        for fn in os.listdir(cal_dir):
+            if fn.lower().endswith(".md"):
+                fp = os.path.join(cal_dir, fn)
+                if os.path.isfile(fp):
+                    try:
+                        with open(fp, encoding="utf-8", errors="replace") as fh:
+                            for _i, _b, r_ln in ce.find_checkbox_lines(fh.read().splitlines()):
+                                _cl, c_uid = cs.strip_sync_comment(r_ln)
+                                if c_uid:
+                                    all_live_sync_ids.add(c_uid)
+                    except OSError:
+                        pass
     deleted = []
     for rel in dirty_rels:
         head_res = git_fn("show", f"HEAD:{rel}")
@@ -2963,7 +3020,7 @@ def hook_detect_deleted_open_calendar_tasks(brain, git_fn, fm_fn, cal_tokens_fn,
         else:
             cur_lines = []
         cur_all = []
-        cur_sync_ids = set()
+        cur_sync_ids = set(all_live_sync_ids)
         for _idx, _box, rest in ce.find_checkbox_lines(cur_lines):
             clean_r, cur_uid = cs.strip_sync_comment(rest)
             if cur_uid:

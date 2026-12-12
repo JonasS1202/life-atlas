@@ -73,11 +73,66 @@ def frontmatter_end_offset(text):
     return after
 
 
+def _split_yaml_inline_list(inner):
+    """Split a YAML inline list body on unquoted commas (preserves commas inside single/double quotes)."""
+    items = []
+    cur = []
+    quote = None
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                cur.append(ch)
+                cur.append(inner[i + 1])
+                i += 2
+                continue
+            if quote == "'" and ch == "'" and i + 1 < n and inner[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            cur.append(ch)
+            i += 1
+        elif ch == ",":
+            tok = "".join(cur).strip()
+            if tok:
+                items.append(unquote_yaml_scalar(tok))
+            cur = []
+            i += 1
+        else:
+            cur.append(ch)
+            i += 1
+    tok = "".join(cur).strip()
+    if tok:
+        items.append(unquote_yaml_scalar(tok))
+    return items
+
+
 def parse_frontmatter(text):
     """Small YAML subset parser supporting inline/block lists, `#` inside quotes, escapes, and `>`/`|` block scalars."""
-    if not text or not (text.startswith("---\n") or text.startswith("---\r\n") or text.startswith("---")):
+    if not text or not (text.startswith("---\n") or text.startswith("---\r\n")):
         return {}
-    end = text.find("\n---", 3)
+    # Find closing `---` on its own line (followed by optional spaces + newline or EOF)
+    pos = 3
+    end = -1
+    while True:
+        cand = text.find("\n---", pos)
+        if cand <= 0:
+            break
+        after = cand + 4
+        while after < len(text) and text[after] in (" ", "\t"):
+            after += 1
+        if after == len(text) or text[after] in ("\r", "\n"):
+            end = cand
+            break
+        pos = cand + 4
     if end <= 0:
         return {}
     out, key = {}, None
@@ -107,7 +162,7 @@ def parse_frontmatter(text):
                 continue
             val = strip_yaml_comment(raw_v).strip()
             if val.startswith("[") and val.endswith("]"):
-                out[key] = [unquote_yaml_scalar(v) for v in val[1:-1].split(",") if v.strip()]
+                out[key] = _split_yaml_inline_list(val[1:-1])
             else:
                 out[key] = unquote_yaml_scalar(val) if val else []
             i += 1

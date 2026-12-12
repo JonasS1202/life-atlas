@@ -226,9 +226,9 @@ def decode_mime_header(value: str | None) -> str:
     try:
         parts = email.header.decode_header(value)
     except Exception:
-        return str(value).strip()
+        return re.sub(r"\s*[\r\n]+\s*", " ", str(value)).strip()
     try:
-        return str(email.header.make_header(parts)).strip()
+        out = str(email.header.make_header(parts))
     except Exception:
         decoded: list[str] = []
         for content, charset in parts:
@@ -240,7 +240,8 @@ def decode_mime_header(value: str | None) -> str:
                     decoded.append(content.decode("utf-8", errors="replace"))
             else:
                 decoded.append(str(content))
-        return "".join(decoded).strip()
+        out = "".join(decoded)
+    return re.sub(r"\s*[\r\n]+\s*", " ", out).strip()
 
 
 def load_accounts(env_path: Path | None = None) -> dict[str, dict[str, Any]]:

@@ -32,7 +32,9 @@ _JOURNAL_DAILY_RX = re.compile(r"^(\d{4}-\d{2}-\d{2})\.md$")
 _JOURNAL_BULLET_RX = re.compile(r"^\s*-\s+(?:(\d{2}:\d{2})\s*·\s*([^·]+?)\s*·\s*)?(.+)$")
 _MD_LINK_RX = re.compile(r"\[[^\]]+\]\(([^)#]+)")
 _WIKI_LINK_RX = re.compile(r"\[\[([^\]|#]+)")
-_BARE_REL_RX = re.compile(r"\b(?:brain/)?((?:areas|projects|howto|people|self|coach|calendar)/[A-Za-z0-9ÄÖÜäöüß._/\-]+\.md)\b")
+_BARE_REL_RX = re.compile(
+    r"(?<![A-Za-z0-9_/\-.])(?:brain/)?((?:areas|projects|howto|people|self|coach|calendar|skills)/[A-Za-z0-9ÄÖÜäöüß._/\-]+\.md)\b"
+)
 _NOTHING_NEW_RX = re.compile(r"(?i)^(?:atlas:\s*)?(?:nothing\s+new|nichts\s+neues)\.?$")
 _DECISION_RX = re.compile(
     r"(?i)\b(?:entschied\w*|entscheidung\w*|decided|decision|präferenz\w*|prefer\w*|regel\w*|rule\b|"
@@ -194,7 +196,7 @@ def build_consolidation_dossier(
                     targets.append(known_by_stem[wk])
             for m_r in _BARE_REL_RX.finditer(body):
                 br = m_r.group(1)
-                if br not in targets:
+                if br not in targets and (br in idx or os.path.isfile(os.path.join(brain, br))):
                     targets.append(br)
 
             entry = {

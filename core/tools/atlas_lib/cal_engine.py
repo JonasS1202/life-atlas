@@ -1468,8 +1468,9 @@ def format_todo_review_md(review):
         )
         for p in procr[:8]:
             badge = " [STALE]" if p.get("stale") else ""
+            disp_what = re.sub(r"\s+", " ", _ORIG_DATE_RX.sub("", str(p.get("what") or ""))).strip()
             lines.append(
-                f"  - `{p['date']}` {p['what']} *(orig {p['orig_date']}, {p['age_days']}d alt{badge})*"
+                f"  - `{p['date']}` {disp_what} *(orig {p['orig_date']}, {p['age_days']}d alt{badge})*"
             )
     else:
         lines.append("- **Prokrastination:** keine geschobenen oder überfälligen Aufgaben.")

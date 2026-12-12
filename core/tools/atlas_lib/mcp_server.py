@@ -411,8 +411,8 @@ def handle_request(req_obj: Any, root: str, brain: str) -> dict[str, Any] | None
 
 
 def serve_stdio(root: str, brain: str, stdin: Any = None, stdout: Any = None) -> int:
-    """Run the Atlas MCP JSON-RPC 2.0 stdio loop (newline-delimited JSON)."""
-    inp = stdin if stdin is not None else sys.stdin
+    """Run the Atlas MCP JSON-RPC 2.0 stdio loop (newline-delimited JSON or byte-accurate Content-Length framing)."""
+    inp = stdin if stdin is not None else (getattr(sys.stdin, "buffer", None) or sys.stdin)
     out = stdout if stdout is not None else sys.stdout
 
     while True:
@@ -424,7 +424,7 @@ def serve_stdio(root: str, brain: str, stdin: Any = None, stdout: Any = None) ->
         line = raw_line.strip()
         if not line:
             continue
-        # Support optional LSP-style Content-Length framing if a client sends it
+        # Support optional LSP-style Content-Length framing (byte-accurate for UTF-8 streams)
         if line.lower().startswith("content-length:"):
             try:
                 length = int(line.split(":", 1)[1].strip())
@@ -434,9 +434,14 @@ def serve_stdio(root: str, brain: str, stdin: Any = None, stdout: Any = None) ->
                 hdr = inp.readline()
                 if not hdr or (isinstance(hdr, bytes) and hdr in (b"\r\n", b"\n")) or (isinstance(hdr, str) and not hdr.strip()):
                     break
-            body = inp.read(length)
-            if isinstance(body, bytes):
-                body = body.decode("utf-8", errors="replace")
+            body_raw = inp.read(length)
+            if isinstance(body_raw, bytes):
+                body = body_raw.decode("utf-8", errors="replace")
+            else:
+                body = str(body_raw or "")
+                # If a caller passed a text StringIO with UTF-8 Content-Length > char len, strip safely
+                if len(body.encode("utf-8")) > length:
+                    body = body.encode("utf-8")[:length].decode("utf-8", errors="replace")
             line = body.strip()
             if not line:
                 continue

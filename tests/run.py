@@ -4382,6 +4382,438 @@ class ReleaseV200(AtlasCase):
         })
         self.assertEqual(w_s, "")
 
+    def test_v208_hook_security_routing_signals_and_stop_hardening(self):
+        """v2.0.8: PreToolUse shell/calendar hardening, /atlas-* routing, polite declines, daily_log, long transcript & per-session stop."""
+        import datetime as dt
+        import importlib.util as _ilu
+
+        self.wire_both()
+
+        def run_ptu(agent, payload):
+            r = subprocess.run(
+                [sys.executable, "-I", "-B", self.hookf, agent, "pre_tool_use"],
+                input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        def assert_ptu_allow(agent, payload, label):
+            out = run_ptu(agent, payload)
+            if agent == "antigravity":
+                self.assertEqual(json.loads(out).get("decision"), "allow", f"{label} -> {out}")
+            else:
+                self.assertEqual(out, "", f"{label} -> {out}")
+
+        # 1. PreToolUse shell guard: allow quoted `>` and read-only `open()`; block nested/flag/target bypasses
+        allow_cmds = [
+            'echo "test -> brain/_atlas/VERSION"',
+            "echo 'hello >> brain/_atlas/charter.md'",
+            "python3 -I -c \"with open('brain/_atlas/state.json', encoding='utf-8') as f: print('warning', 'active', 'xml', len(f.read()))\"",
+            "python3 -I -c \"from pathlib import Path; print(Path('brain/_atlas/VERSION').open('r').read())\"",
+        ]
+        for cmd in allow_cmds:
+            assert_ptu_allow("antigravity", {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "workspacePaths": [fwd(self.root)],
+            }, f"Read-only/quoted command must be allowed: {cmd}")
+
+        deny_cmds = [
+            "echo x > brain/_atlas/VERSION",
+            'sh -c "rm -rf brain/_atlas/charter.md"',
+            'bash -lc "mv brain/_atlas/VERSION /tmp/x"',
+            'sh -c "python3 -c \\"open(\'brain/_atlas/VERSION\',\'w\').write(\'x\')\\""',
+            "python3 -c\"open('brain/_atlas/VERSION','w').write('x')\"",
+            "python3 -Ic \"open('brain/_atlas/VERSION','w')\"",
+            "python3 -I -c \"from pathlib import Path; Path('brain/_atlas/VERSION').open('w')\"",
+            "python3 -I -c \"import os; os.open('brain/_atlas/VERSION', os.O_WRONLY)\"",
+            "cp -t brain/_atlas/ foo.txt",
+            "cp --target-directory=brain/_atlas/ foo.txt",
+            "ln -t brain/_atlas/ foo.txt",
+        ]
+        for cmd in deny_cmds:
+            out = run_ptu("antigravity", {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "workspacePaths": [fwd(self.root)],
+            })
+            self.assertEqual(json.loads(out).get("decision"), "deny", f"Mutating _atlas shell command must be denied: {cmd}")
+
+        # 2. PreToolUse Calendar Guard: allow Append=True; block edit_file / Edit mass deletion; allow marking [x]
+        cal_p = os.path.join(self.brain, "calendar", "README.md")
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Calendar\ntags: [calendar]\n---\n# Calendar\n\n## Timeline\n"
+            "- [ ] 2026-12-20 [todo] Task Alpha\n"
+            "- [ ] 2026-12-21 [todo] Task Beta\n"
+            "- [ ] 2026-12-22 [todo] Task Gamma\n",
+        )
+        assert_ptu_allow("antigravity", {
+            "toolCall": {"name": "write_file", "args": {
+                "Path": fwd(cal_p), "Append": True, "Content": "- [ ] 2026-12-23 [todo] Task Delta\n",
+            }},
+            "workspacePaths": [fwd(self.root)],
+        }, "Append=True to calendar must be allowed")
+
+        out_ed_del = run_ptu("antigravity", {
+            "toolCall": {"name": "edit_file", "args": {
+                "Path": fwd(cal_p),
+                "Target": "- [ ] 2026-12-20 [todo] Task Alpha\n- [ ] 2026-12-21 [todo] Task Beta\n",
+                "Replacement": "",
+            }},
+            "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("Calendar Guard", out_ed_del)
+
+        out_cl_del = run_ptu("claude", {
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": fwd(cal_p),
+                "old_string": "- [ ] 2026-12-20 [todo] Task Alpha\n- [ ] 2026-12-21 [todo] Task Beta\n",
+                "new_string": "",
+            },
+            "cwd": fwd(self.root),
+        })
+        self.assertIn("Calendar Guard", out_cl_del)
+
+        out_multi_del = run_ptu("antigravity", {
+            "toolCall": {"name": "edit_file", "args": {
+                "Path": fwd(cal_p),
+                "Edits": [
+                    {"Target": "- [ ] 2026-12-20 [todo] Task Alpha\n", "Replacement": ""},
+                    {"Target": "- [ ] 2026-12-21 [todo] Task Beta\n", "Replacement": ""},
+                ],
+            }},
+            "workspacePaths": [fwd(self.root)],
+        })
+        self.assertIn("Calendar Guard", out_multi_del)
+
+        assert_ptu_allow("antigravity", {
+            "toolCall": {"name": "edit_file", "args": {
+                "Path": fwd(cal_p),
+                "Target": "- [ ] 2026-12-20 [todo] Task Alpha\n- [ ] 2026-12-21 [todo] Task Beta\n",
+                "Replacement": "- [x] 2026-12-20 [todo] Task Alpha\n- [-] 2026-12-21 [todo] Task Beta\n",
+            }},
+            "workspacePaths": [fwd(self.root)],
+        }, "Marking tasks [x]/[-] must be allowed")
+
+        # 3. Explicit `/atlas-*` command mentioning a project keeps domain/extension routing and does not stick project mode
+        demo_repo = os.path.join(self.root, "code", "demo-app")
+        os.makedirs(demo_repo, exist_ok=True)
+        self.page(
+            "projects/demo-app/README.md",
+            "---\nsummary: Demo App project\ntags: [project]\naliases: [DemoApp]\npath: code/demo-app\n---\n# DemoApp\n",
+        )
+        self.page(
+            "skills/atlas-close/SKILL.md",
+            "---\nname: atlas-close\ndescription: Close gate\ntriggers: [atlas-close, /atlas-close]\n---\n# Close\n",
+        )
+        self.atlas("routes", "--execute")
+        self.atlas("index")
+        p_slash = self.hook("claude", "prompt", {
+            "prompt": "/atlas-close check DemoApp status",
+            "session_id": "slash-proj-1",
+            "cwd": fwd(self.root),
+        })
+        self.assertIn("Atlas route -> project 'DemoApp'", p_slash)
+        self.assertIn("Atlas user extension -> skill 'atlas-close'", p_slash)
+        p_next = self.hook("claude", "prompt", {
+            "prompt": "Zeig mir meine offenen Todos",
+            "session_id": "slash-proj-1",
+            "cwd": fwd(self.root),
+        })
+        self.assertIn("Atlas tasks/calendar ->", p_next)
+
+        # 4. SIGNAL_CORRECTION: polite DE/EN declines must NOT fire; real corrections MUST fire
+        for polite in (
+            "Nein danke, passt schon",
+            "Nein, alles gut",
+            "Nee, egal",
+            "No thanks, all good",
+            "No worries",
+            "No problem",
+            "No need",
+        ):
+            out_p = self.hook("claude", "prompt", {"prompt": polite, "session_id": "pol-1"})
+            self.assertNotIn("learning signal (correction)", out_p, f"Polite decline false positive: {polite}")
+        for real_corr in (
+            "Nein, das stimmt nicht",
+            "Nein, der Preis ist 250 Euro",
+            "No, port 8080 instead",
+            "Falsch, das war Dienstag",
+            "Mach das selbst",
+        ):
+            out_c = self.hook("claude", "prompt", {"prompt": real_corr, "session_id": "corr-real-1"})
+            self.assertIn("learning signal (correction)", out_c, f"Real correction missed: {real_corr}")
+
+        # 5. daily_log(): backticks, quoted prose, raw JSON tail, and local file:// link normalization
+        self.page("areas/demo.md", "---\nsummary: Demo area\ntags: [area]\n---\n# Demo\n")
+        demo_abs = fwd(os.path.join(self.brain, "areas", "demo.md"))
+        tp_dl = os.path.join(self.tmp, "dl_tr.jsonl")
+        with open(tp_dl, "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        for msg in (
+            "Done.\n\nAtlas: `DemoApp` build fixed in brain/projects/demo-app/README.md",
+            'Done.\n\nAtlas: Added "Alpha", "Beta" to brain/areas/demo.md',
+            f"Done.\n\nAtlas: Checked [demo](file:///{demo_abs.lstrip('/')})",
+        ):
+            self.hook("claude", "stop", {
+                "session_id": "dl-1",
+                "transcript_path": tp_dl,
+                "last_assistant_message": msg,
+            })
+        today = dt.date.today().isoformat()
+        j_path = os.path.join(self.brain, "journal", today[:4], f"{today}.md")
+        j_txt = self.read(j_path)
+        self.assertIn("`DemoApp` build fixed", j_txt)
+        self.assertIn('Added "Alpha", "Beta" to', j_txt)
+        self.assertIn("[demo](../../areas/demo.md)", j_txt)
+        self.assertNotIn("file://", j_txt)
+
+        # Raw JSON tail trimming in _clean_atlas_marker_body
+        hook_spec = _ilu.spec_from_file_location("atlas_hook_v208", os.path.join(self.brain, "_atlas", "hooks", "atlas_hook.py"))
+        hk_mod = _ilu.module_from_spec(hook_spec)
+        hook_spec.loader.exec_module(hk_mod)
+        self.assertEqual(
+            hk_mod._clean_atlas_marker_body('Updated brain/areas/demo.md", "type": "PLANNER_RESPONSE"}'),
+            "Updated brain/areas/demo.md",
+        )
+        self.assertEqual(
+            hk_mod._clean_atlas_marker_body('Added "Alpha", updated brain/areas/demo.md'),
+            'Added "Alpha", updated brain/areas/demo.md',
+        )
+
+        # 6. Long >256 KB transcript trailing worker wakeup + per-session stop last_nudge isolation
+        tp_long = os.path.join(self.tmp, "ag_long_worker.jsonl")
+        with open(tp_long, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Start long task",
+            }) + "\n")
+            pad = "x" * 2000
+            for si in range(1, 140):
+                fh.write(json.dumps({"step_index": si, "source": "MODEL", "type": "TOOL_OUTPUT", "content": pad}) + "\n")
+            fh.write(json.dumps({
+                "step_index": 141, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-12T01:00:00Z sender=worker-1 done",
+            }) + "\n")
+        info_long = hk_mod._inspect_ag_transcript_state(tp_long, brain_dir=self.brain)
+        self.assertTrue(info_long["has_user_input"])
+        self.assertTrue(info_long["trailing_worker_wakeup"])
+
+        # Per-session Stop `last_nudge` isolation + step_index differentiation
+        tp_sa = os.path.join(self.tmp, "ag_sa.jsonl")
+        tp_sb = os.path.join(self.tmp, "ag_sb.jsonl")
+        for tp_x, cid_x in ((tp_sa, "sess-A"), (tp_sb, "sess-B")):
+            with open(tp_x, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Merke dir Testwert 42"}) + "\n")
+                fh.write(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Okay, verstanden."}) + "\n")
+            self.hook("antigravity", "prompt", {
+                "conversationId": cid_x, "invocationNum": 0,
+                "lastUserInput": "Merke dir Testwert 42", "transcriptPath": fwd(tp_x), "workspacePaths": [fwd(self.root)],
+            })
+        sa_1 = self.hook("antigravity", "stop", {
+            "conversationId": "sess-A", "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+            "fullyIdle": True, "lastUserInput": "Merke dir Testwert 42", "transcriptPath": fwd(tp_sa),
+        })
+        sb_1 = self.hook("antigravity", "stop", {
+            "conversationId": "sess-B", "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+            "fullyIdle": True, "lastUserInput": "Merke dir Testwert 42", "transcriptPath": fwd(tp_sb),
+        })
+        self.assertIn("Atlas reminder", sa_1)
+        self.assertIn("Atlas reminder", sb_1)
+        # Re-firing Stop for sess-A at same step MUST be suppressed even after sess-B ran!
+        sa_dup = self.hook("antigravity", "stop", {
+            "conversationId": "sess-A", "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+            "fullyIdle": True, "lastUserInput": "Merke dir Testwert 42", "transcriptPath": fwd(tp_sa),
+        })
+        self.assertEqual(sa_dup, "")
+        # New user turn in sess-A with identical prompt text at step_index=4 MUST fire again!
+        with open(tp_sa, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Merke dir Testwert 42"}) + "\n")
+            fh.write(json.dumps({"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Notiert."}) + "\n")
+        self.hook("antigravity", "prompt", {
+            "conversationId": "sess-A", "invocationNum": 0,
+            "lastUserInput": "Merke dir Testwert 42", "transcriptPath": fwd(tp_sa), "workspacePaths": [fwd(self.root)],
+        })
+        sa_2 = self.hook("antigravity", "stop", {
+            "conversationId": "sess-A", "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+            "fullyIdle": True, "lastUserInput": "Merke dir Testwert 42", "transcriptPath": fwd(tp_sa),
+        })
+        self.assertIn("Atlas reminder", sa_2)
+
+        # 7. cli_core: Antigravity turn parser, cross-layer calendar move guard, and code-expression secret filter
+        sys.path.insert(0, os.path.join(self.brain, "_atlas", "tools"))
+        from atlas_lib import cli_core as _cc_v208
+
+        tp_mut = os.path.join(self.tmp, "ag_mut.jsonl")
+        with open(tp_mut, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "mark"}) + "\n")
+            fh.write(json.dumps({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Running mark.",
+                "tool_calls": [{"name": "bash", "args": json.dumps({"command": "python3 -I brain/_atlas/tools/atlas.py mark maintenance"})}],
+            }) + "\n")
+            fh.write(json.dumps({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Done."}) + "\n")
+        _txt_mut, did_work_mut = _cc_v208.hook_parse_antigravity_turn(tp_mut, hk_mod.AG_WORK, hk_mod.IGNORED_TOOLS)
+        self.assertTrue(did_work_mut)
+        self.assertIn("Done.", _txt_mut)
+        self.assertFalse(_cc_v208.hook_is_readonly_shell_cmd("python3 -I brain/_atlas/tools/atlas.py conflicts add"))
+        self.assertFalse(_cc_v208.hook_is_readonly_shell_cmd("python3 -I brain/_atlas/tools/atlas.py coach push"))
+        self.assertFalse(_cc_v208.hook_is_readonly_shell_cmd("python3 -Ic \"open('x','w').write('y')\""))
+
+        # Cross-layer calendar move (synced ID moved from calendar/README.md to calendar/shared.md) -> zero false deletion alarm
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Calendar\ntags: [calendar]\n---\n# Calendar\n\n## Timeline\n"
+            "- [ ] 2026-12-20 [event] Synced Meeting <!-- g:evt-move-1 -->\n"
+            "- [ ] 2026-12-21 [event] Synced Review <!-- g:evt-move-2 -->\n",
+        )
+        self.page(
+            "calendar/shared.md",
+            "---\nsummary: Shared Calendar\ntags: [calendar]\n---\n# Shared\n\n## Timeline\n",
+        )
+        self.git(self.brain, "add", "-A")
+        self.git(self.brain, "commit", "-q", "-m", "seed synced cal")
+        self.page(
+            "calendar/README.md",
+            "---\nsummary: Calendar\ntags: [calendar]\n---\n# Calendar\n\n## Timeline\n",
+        )
+        self.page(
+            "calendar/shared.md",
+            "---\nsummary: Shared Calendar\ntags: [calendar]\n---\n# Shared\n\n## Timeline\n"
+            "- [ ] 2026-12-20 [event] Synced Meeting <!-- g:evt-move-1 -->\n"
+            "- [ ] 2026-12-21 [event] Synced Review <!-- g:evt-move-2 -->\n",
+        )
+        self.assertEqual(hk_mod._detect_deleted_open_calendar_tasks(), [])
+        # Genuine deletion of both synced items from shared.md MUST still be caught
+        self.page("calendar/shared.md", "---\nsummary: Shared Calendar\ntags: [calendar]\n---\n# Shared\n\n## Timeline\n")
+        self.assertGreaterEqual(len(hk_mod._detect_deleted_open_calendar_tasks()), 1)
+
+        # Code-expression secret filter
+        self.assertFalse(_cc_v208._line_has_possible_secret("token = _ensure_access_token()", "howto/scripts/helper.py"))
+        self.assertFalse(_cc_v208._line_has_possible_secret('api_key = os.environ.get("KEY")', "howto/scripts/helper.py"))
+        self.assertTrue(_cc_v208._line_has_possible_secret('token = "real-secret-value-1234"', "howto/scripts/helper.py"))
+        self.assertTrue(_cc_v208._line_has_possible_secret("tok = 'ghp_abcdefghijklmnopqrstuvwxyz123456'", "howto/scripts/helper.py"))
+        self.assertTrue(_cc_v208._line_has_possible_secret("password: MySecretPassword123", "areas/demo.md"))
+
+    def test_v208_search_consolidation_coach_mail_frontmatter_and_mcp(self):
+        """v2.0.8: state.lock .base/ check, consolidate boundaries, compound search, short-token noise, frontmatter, todo review, mail folding, MCP UTF-8, coach context."""
+        import datetime as dt
+        import io as _io
+
+        self.wire_both()
+
+        # 1. Runtime state.lock & *.tmp must not cause missing .base/ or keep-local drift
+        with open(os.path.join(self.brain, "_atlas", "state.lock"), "w", encoding="utf-8") as fh:
+            fh.write("")
+        with open(os.path.join(self.brain, "_atlas", "tmp.tmp"), "w", encoding="utf-8") as fh:
+            fh.write("")
+        diag_out = self.atlas("probe", "--diagnose").stdout
+        self.assertIn("missing=0", diag_out)
+        diff_out = self.atlas("core-diff", "--source", REPO).stdout
+        self.assertNotIn("state.lock", diff_out)
+        self.assertNotIn("tmp.tmp", diff_out)
+
+        # 2. consolidation_engine: hyphenated skills/atlas-coach/SKILL.md must NOT invent phantom coach/SKILL.md
+        self.page("skills/custom-tool/SKILL.md", "---\nname: custom-tool\ndescription: Custom\n---\n# Custom\n")
+        today = dt.date.today().isoformat()
+        self.page(
+            f"journal/{today[:4]}/{today}.md",
+            f"---\nsummary: Daily log {today}\ntags: [log]\n---\n# {today} · Log\n\n"
+            "- 10:00 · brain · updated skills/atlas-coach/SKILL.md and skills/atlas-calendar/SKILL.md\n"
+            "- 10:05 · brain · updated skills/atlas-coach/SKILL.md\n"
+            "- 10:10 · brain · updated skills/atlas-coach/SKILL.md\n"
+            "- 10:15 · brain · updated skills/custom-tool/SKILL.md\n",
+        )
+        self.atlas("index")
+        cons_out = self.atlas("consolidate", "--days", "7").stdout
+        self.assertNotIn("`coach/SKILL.md`", cons_out)
+        self.assertNotIn("`calendar/SKILL.md`", cons_out)
+
+        # 3. graph_engine: German compound decomposition (`where`) & short-token trigram infix noise suppression (`find`)
+        self.page(
+            "areas/home/versicherungen.md",
+            "---\nsummary: Privathaftpflicht, Hausrat und Kfz\ntags: [versicherung, contract]\n---\n# Versicherungen\n\n## Privathaftpflicht\nDeckungssumme 50 Mio.\n",
+        )
+        self.page("people/robi.md", "---\nsummary: Freund Robi aus dem Verein\ntags: [person]\n---\n# Robi\n")
+        self.page("areas/sport/notes.md", "---\nsummary: Anaerobic threshold & Neurobiology\ntags: [sport]\n---\n# Notes\nWir probieren Probio 25 vor dem Rennen.\n")
+        self.atlas("index")
+
+        where_out = self.atlas("where", "Neue Haftpflichtversicherung").stdout
+        self.assertIn("areas/home/versicherungen.md", where_out)
+
+        find_robi = self.atlas("find", "Robi").stdout
+        self.assertIn("people/robi.md", find_robi)
+        self.assertNotIn("areas/sport/notes.md", find_robi)
+
+        # Zero-hit short-token trigram fallback MUST still work when no lexical/prefix match exists
+        find_obie = self.atlas("find", "obie").stdout
+        self.assertIn("areas/sport/notes.md", find_obie)
+
+        # 4. frontmatter: quoted commas in inline list & strict closing `---`
+        sys.path.insert(0, os.path.join(self.brain, "_atlas", "tools"))
+        from atlas_lib import frontmatter as _fm_v208
+        fm_parsed = _fm_v208.parse_frontmatter(
+            '---\nsummary: "Acme, Inc. ---- overview"\naliases: ["Acme, Inc.", "Demo Labs"]\ntags: [work, "foo, bar"]\n---\n# Body\n'
+        )
+        self.assertEqual(fm_parsed["aliases"], ["Acme, Inc.", "Demo Labs"])
+        self.assertEqual(fm_parsed["tags"], ["work", "foo, bar"])
+
+        # 5. cal_engine: format_todo_review_md must not duplicate `(orig YYYY-MM-DD)`
+        from atlas_lib import cal_engine as _cal_v208
+        rev_md = _cal_v208.format_todo_review_md({
+            "days": 7, "done_count": 0, "skipped_count": 0, "open_count": 1,
+            "procrastinated": [{
+                "date": today, "orig_date": "2026-12-01", "age_days": 11, "stale": True,
+                "what": "Steuerbeleg prüfen (orig 2026-12-01)",
+            }],
+        })
+        self.assertEqual(rev_md.count("orig 2026-12-01"), 1)
+        self.assertIn("Steuerbeleg prüfen *(orig 2026-12-01, 11d alt [STALE])*", rev_md)
+
+        # 6. atlas_mail: decode_mime_header collapses RFC-2822 folded `\r`/`\n`
+        import atlas_mail as _mail_v208
+        folded = _mail_v208.decode_mime_header("Re: Weekly\r\r\n   Status Update\r\n\tPart 2")
+        self.assertEqual(folded, "Re: Weekly Status Update Part 2")
+        self.assertNotIn("\r", folded)
+        self.assertNotIn("\n", folded)
+
+        # 7. mcp_server: byte-accurate UTF-8 Content-Length framing across multiple requests
+        from atlas_lib import mcp_server as _mcp_v208
+        req1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).encode("utf-8")
+        req2 = json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "atlas_find", "arguments": {"query": "Versicherung äöüß €"}},
+        }).encode("utf-8")
+        framed = (
+            f"Content-Length: {len(req1)}\r\n\r\n".encode("ascii") + req1
+            + f"Content-Length: {len(req2)}\r\n\r\n".encode("ascii") + req2
+        )
+        out_buf = _io.StringIO()
+        rc_mcp = _mcp_v208.serve_stdio(self.root, self.brain, stdin=_io.BytesIO(framed), stdout=out_buf)
+        self.assertEqual(rc_mcp, 0)
+        resp_lines = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual([r["id"] for r in resp_lines], [1, 2])
+
+        # 8. cli_coach: clean line-boundary playbook truncation & bounded timed-event horizon in `--mode daily`
+        pb_lines = [f"- Line {i:03d}: structured coaching note about pacing, fueling, and recovery." for i in range(1, 140)]
+        self.page("coach/playbook.md", "---\nsummary: Playbook\ntags: [sport]\n---\n# Playbook\n\n" + "\n".join(pb_lines) + "\n")
+        self.page("coach/profile.md", "---\nsummary: Athlete\ntags: [self, sport]\ndepth: pro\n---\n# Profile\n\n- **Primary Sport:** Cycling\n- **FTP:** 280 W\n- **Weight:** 72 kg\n")
+        self.page("coach/macro-plan.md", "---\nsummary: Macro Plan\ntags: [sport]\nupdated: 2025-01-01\n---\n# Macro\n\nMACRO_FULL_TABLE_SENTINEL\n")
+        d_near = (dt.date.today() + dt.timedelta(days=2)).isoformat()
+        d_far = (dt.date.today() + dt.timedelta(days=45)).isoformat()
+        self.page(
+            "calendar/README.md",
+            f"---\nsummary: Calendar\ntags: [calendar]\n---\n# Calendar\n\n## Timeline\n"
+            f"- [ ] {d_near} 10:00 [event] Near Standup\n"
+            f"- [ ] {d_far} 10:00 [event] Far Recurring Standup\n"
+            f"- [ ] {d_far} [blocked] Far Travel Block\n",
+        )
+        ctx_daily = self.atlas("coach", "context", "--mode", "daily", "--no-sync").stdout
+        self.assertIn("... [truncated at ", ctx_daily)
+        self.assertIn("read `brain/coach/playbook.md` for full details]", ctx_daily)
+        self.assertIn("Near Standup", ctx_daily)
+        self.assertNotIn("Far Recurring Standup", ctx_daily)
+        self.assertIn("Far Travel Block", ctx_daily)
+        self.assertNotIn("MACRO_FULL_TABLE_SENTINEL", ctx_daily)
+
 
 if __name__ == "__main__":
     os.makedirs(BASE_DIR, exist_ok=True)
