@@ -2890,6 +2890,15 @@ TODO_RX = re.compile(
     r"|(?:leg|trag|stell|pack|setz|schreib|schieb|verschieb|add|create|schedule|move|reschedule|unschedule|park)\w*\b[^.!?\n]{0,45}\b(?:aufgabe\w*|to-?do\w*|task\w*|termin\w*|frist\w*|deadline\w*|backlog)"
     r"|(?:aufgabe\w*|to-?do\w*|task\w*|termin\w*|frist\w*|deadline\w*)\b[^.!?\n]{0,45}\b(?:abhaken|verschieben|schieben|erledigt|anlegen|eintragen|speichern|entparken|streichen|backlog|done|skip|move|unschedule|reschedule))\b"
 )
+CLOSE_RX = re.compile(
+    r"(?i)(?:^|\s)/atlas-close\b|"
+    r"\b(?:atlas-close|"
+    r"chat\s+(?:l[oö]schen|schlie[ßs]en)|"
+    r"kann\s+der\s+chat\s+weg|"
+    r"auf\s+dein\s+go|"
+    r"(?:ready|safe)\s+to\s+delete(?:\s+(?:this\s+)?chat)?|"
+    r"close\s+(?:this\s+)?chat)\b"
+)
 
 
 # ---------------------------------------------------------------- small helpers
@@ -4087,7 +4096,7 @@ def prompt_text(prompt, cwd, session, user_step_meta=None):
                 new_coach_mode = c_mode
                 new_coach_idle = 0
             elif sess.get("coach_mode"):
-                if MAIL_RX.search(prompt) or TODO_RX.search(prompt):
+                if MAIL_RX.search(prompt) or TODO_RX.search(prompt) or CLOSE_RX.search(prompt):
                     clear_coach_mode = True
                 else:
                     idle_next = int(sess.get("coach_turns_idle") or 0) + 1
@@ -4116,6 +4125,13 @@ def prompt_text(prompt, cwd, session, user_step_meta=None):
                 _log_hook_error("prompt.cal_sync_summary", exc)
             lines.append(
                 f"Atlas tasks/calendar -> Use `{py} -I {tools_py} todo` (`list|done|move|unschedule|skip|add \"<text>\" [--to YYYY-MM-DD] [--time HH:MM] [--kind event|todo|deadline|blocked|goal]`) or `{py} -I {tools_py} calendar`.{sync_extra}"
+            )
+        if not c_mode and CLOSE_RX.search(prompt):
+            close_proc = _show("_atlas/procedures/close.md", cwd)
+            user_close_sk = os.path.join(BRAIN, "skills", "atlas-close", "SKILL.md")
+            overlay_bit = f" + {_show('skills/atlas-close/SKILL.md', cwd)}" if os.path.isfile(user_close_sk) else ""
+            lines.append(
+                f"Atlas close -> Run ready-to-delete close gate and follow {close_proc}{overlay_bit}."
             )
         # Zero-token incremental external calendar auto-pull (Google + Apple iCloud/CalDAV; TTL 60s urgent, else 15m; 2s fail-open)
         if not PROBE:

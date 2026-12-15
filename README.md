@@ -103,6 +103,7 @@ to file what was learned (always after a learning signal, otherwise throttled).
 | `/atlas-mail` | multi-account IMAP mail client with batched `FETCH`, `STARTTLS`, header-fast search/audit, compact thread digest (`mail digest`), 0-token `.ics` invite triage (`mail triage`), `mail ingest` bridge, and safety-gated `move`/`trash`/`flags`/`labels` (`--expect-uidvalidity`) |
 | `/atlas-sort` | file `brain/inbox/` (incl. WebDAV/HTTP Relay mobile captures via `atlas.py inbox pull` and cloud inbox), or bring a messy folder into Atlas |
 | `/atlas-learn` | review this chat: file facts, propose rules and skills |
+| `/atlas-close` | ready-to-delete chat close gate: file missed facts/lessons, run `check --fix`, sync `brain/` & touched code repos, and return `GO` / `HOLD` |
 | `/atlas-interview` | structured fact-check, staleness (`verified:` / `valid_until:`), conflict & gap radar |
 | `/atlas-deep` | Pro-Ultra friend-and-psychologist mode for deep understanding |
 | `/atlas-maintain` | weekly self-maintenance on demand (`check --fix`, `consolidate` episodic→semantic dossier, `conflicts --scan`) |
@@ -118,7 +119,7 @@ Everything personal lives in the **grown layer** (`brain/`) and is never overwri
 
 - **Custom CLI commands (`brain/howto/scripts/<cmd>.py`):** Drop any Python, shell, or PowerShell script into `brain/howto/scripts/` (or `brain/skills/<name>/scripts/`) and run it directly via `atlas.py <cmd> ...` or `atlas.py run <cmd> ...` (with `ATLAS_ROOT`, `ATLAS_BRAIN`, `ATLAS_SECRETS`, and `ATLAS_CORE_TOOLS` injected automatically). Inspect all extensions with `atlas.py ext`.
 - **Custom skills (`brain/skills/<name>/SKILL.md`):** Add optional `triggers:` in YAML frontmatter for zero-token deterministic hook routing and include `scripts/` or `references/` subdirectories; `atlas.py wire` bundles them into both Claude Code and Antigravity.
-- **Core skill overlays (`brain/skills/atlas-<core>/SKILL.md`):** Extend built-in skills (`atlas-calendar`, `atlas-coach`, `atlas-mail`, …) with your personal accounts, layer topology, and rules without touching `brain/_atlas/`.
+- **Core skill overlays (`brain/skills/atlas-<core>/SKILL.md`):** Extend built-in skills (`atlas-calendar`, `atlas-close`, `atlas-coach`, `atlas-mail`, …) with your personal accounts, layer topology, and rules without touching `brain/_atlas/`.
 - **Opt-in Stdlib MCP Server & Mobile Capture Bridge:** Expose 5 scoped Atlas tools (`atlas_find`, `atlas_context`, `atlas_where`, `atlas_calendar`, `atlas_todo`) to clients without a hook system via `atlas.py mcp-serve` (pure-stdlib stdio JSON-RPC 2.0); pull mobile voice memos, photos, and PDFs from WebDAV or a stateless HTTP relay into `brain/inbox/` via `atlas.py inbox pull`.
 - **Proactive safety, background jobs & diagnostics:** `PreToolUse` (`< 20 ms`) enforces Charter §2 (`_atlas/`), Charter §4 (credential stores), and pre-write calendar bulk-delete protection before tool calls; run `atlas.py pulse --job warmup|coach-sync|cal-sync|mail-ingest|health-check --execute` from OS Cron / Task Scheduler; debug routing with `atlas.py trace "<prompt>"` and check all 4 hooks + latencies with `atlas.py probe --diagnose`.
 
@@ -145,7 +146,7 @@ test suite (`python -I tests/run.py`) and a separate test Atlas (`python -I dev/
 
 ## Status
 
-Version 2.0.11. Built from a setup in daily professional use, generalised for every part of life. Pure Python stdlib,
+Version 2.1.0. Built from a setup in daily professional use, generalised for every part of life. Pure Python stdlib,
 Chat-first by design (modular `< 900`-line CLI router; 4-signal RRF + Temporal Decay search with compound decomposition; `< 20 ms` proactive
 `PreToolUse` safety hook & `< 25 ms` prompt fast-path with `/swarm` & subagent hook isolation, pushback/correction
 lesson verification, and locked Git sync;

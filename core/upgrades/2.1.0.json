@@ -1,0 +1,5 @@
+{
+  "notes": [
+    "Atlas `2.1.0` adds the built-in `/atlas-close` core skill (`core/skills/atlas-close/SKILL.md`, `core/procedures/close.md`, and `CLOSE_RX` hook/`atlas.py trace` routing): a ready-to-delete chat close gate that files missed facts/lessons/gotchas, runs `atlas.py check --fix`, commits and pushes `brain/` and touched code repos according to repo policy, and returns an unambiguous `GO` or `HOLD` verdict. If you already maintain a personal `brain/skills/atlas-close/SKILL.md`, it is preserved automatically as an update-safe core overlay alongside the core procedure."
+  ]
+}

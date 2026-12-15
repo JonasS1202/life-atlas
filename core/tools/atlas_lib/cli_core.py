@@ -1419,12 +1419,14 @@ def cmd_trace(args):
         c_mode, c_why = None, ""
         mail_hit = False
         todo_hit = False
+        close_hit = False
         ext_hits = []
     else:
         from atlas_lib import workout_dsl
         c_mode, c_why = workout_dsl.classify_coach_prompt(prompt)
         mail_hit = bool(hk.MAIL_RX.search(prompt))
         todo_hit = bool(hk.TODO_RX.search(prompt))
+        close_hit = bool(hk.CLOSE_RX.search(prompt))
         ext_hits = [{"name": n, "page": rel, "cli": cmd} for n, rel, cmd in hk._detect_user_extensions(prompt)]
 
     do_not_store = bool(hk.SIGNAL_DO_NOT_STORE.search(prompt))
@@ -1488,6 +1490,7 @@ def cmd_trace(args):
             "coach": {"mode": c_mode, "reason": c_why} if c_mode else None,
             "mail": mail_hit,
             "todo_calendar": todo_hit,
+            "close": close_hit,
             "user_extensions": ext_hits,
         },
         "capture_signal": {"do_not_store": do_not_store, "kind": sig_kind},
@@ -1511,6 +1514,8 @@ def cmd_trace(args):
         doms.append("mail")
     if todo_hit:
         doms.append("todo/calendar")
+    if close_hit:
+        doms.append("close")
     for e in ext_hits:
         doms.append(f"ext:{e['name']} ({e['page']})")
     say("Domain routers: " + (", ".join(doms) if doms else ("(suppressed in project mode)" if in_project else "(none)")))

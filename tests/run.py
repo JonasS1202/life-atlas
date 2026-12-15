@@ -5427,6 +5427,95 @@ class ReleaseV200(AtlasCase):
             if os.path.islink(sym_p):
                 os.unlink(sym_p)
 
+    def test_v210_core_atlas_close_skill_overlay_and_routing(self):
+        # 1. Core skill & procedure exist and are wired into both Claude Code and Antigravity
+        self.wire_both()
+        core_sk = os.path.join(self.brain, "_atlas", "skills", "atlas-close", "SKILL.md")
+        core_proc = os.path.join(self.brain, "_atlas", "procedures", "close.md")
+        self.assertTrue(os.path.isfile(core_sk))
+        self.assertTrue(os.path.isfile(core_proc))
+        self.assertIn("procedures/close.md", self.read(core_sk))
+        proc_txt = self.read(core_proc)
+        self.assertIn("GO", proc_txt)
+        self.assertIn("HOLD", proc_txt)
+        self.assertIn("atlas.py check", proc_txt)
+        self.assertIn("brain/skills/atlas-close/SKILL.md", proc_txt)
+
+        ag_sk = os.path.join(self.root, ".agents", "skills", "atlas-close", "SKILL.md")
+        cl_sk = os.path.join(self.root, ".claude", "skills", "atlas-close", "SKILL.md")
+        self.assertTrue(os.path.isfile(ag_sk))
+        self.assertTrue(os.path.isfile(cl_sk))
+        self.assertIn("_atlas/procedures/close.md", self.read(ag_sk))
+        self.assertNotIn("skills/atlas-close/SKILL.md", self.read(ag_sk))
+
+        # 2. CLOSE_RX prompt routing (DE/EN) & atlas.py trace parity without user overlay
+        for phrase in (
+            "/atlas-close",
+            "Kann der Chat weg?",
+            "Kann ich den Chat löschen?",
+            "Chat schließen bitte",
+            "Ich warte auf dein Go",
+            "Ready to delete?",
+            "Is it safe to delete this chat?",
+            "Close this chat",
+        ):
+            out = self.hook("claude", "prompt", {"prompt": phrase, "cwd": fwd(self.root), "session_id": "v210-c1"})
+            self.assertIn("Atlas close ->", out, f"CLOSE_RX missed: {phrase!r}")
+            self.assertIn("_atlas/procedures/close.md", out)
+            self.assertNotIn("skills/atlas-close/SKILL.md", out)
+
+        tr_close = json.loads(self.atlas("trace", "--json", "Kann der Chat weg?").stdout)
+        self.assertTrue(tr_close["domain_routers"]["close"])
+
+        # 3. Charter §1.5: inside a code project, natural phrases stay silent, while explicit /atlas-close works
+        os.makedirs(os.path.join(self.root, "code", "chatapp"), exist_ok=True)
+        self.page(
+            "projects/chatapp/README.md",
+            "---\nsummary: Chat demo app\ntags: [project]\naliases: [ChatApp]\nstatus: active\npath: code/chatapp\n---\n# ChatApp\n",
+        )
+        self.atlas("index")
+        out_in_proj = self.hook("claude", "prompt", {
+            "prompt": "work in ChatApp and add a close this chat button",
+            "cwd": fwd(self.root),
+            "session_id": "v210-proj",
+        })
+        self.assertIn("Atlas route -> project 'ChatApp'", out_in_proj)
+        self.assertNotIn("Atlas close ->", out_in_proj)
+
+        out_slash_proj = self.hook("claude", "prompt", {
+            "prompt": "/atlas-close für ChatApp",
+            "cwd": fwd(self.root),
+            "session_id": "v210-proj-slash",
+        })
+        self.assertIn("Atlas close ->", out_slash_proj)
+        self.assertIn("Atlas route -> project 'ChatApp'", out_slash_proj)
+
+        tr_proj = json.loads(self.atlas("trace", "--json", "work in ChatApp and add a close this chat button").stdout)
+        self.assertTrue(tr_proj["in_project"])
+        self.assertFalse(tr_proj["domain_routers"]["close"])
+
+        # 4. Personal core overlay (`brain/skills/atlas-close/SKILL.md`) is preserved across wire & core-apply
+        self.page(
+            "skills/atlas-close/SKILL.md",
+            "---\nname: atlas-close\ndescription: Custom close overlay\ntriggers: [noch was lernen, atlas-close]\n---\n"
+            "# Personal Overlay\nAlways run my custom company sync check.\n",
+        )
+        self.wire_both()
+        ag_ov = self.read(ag_sk)
+        cl_ov = self.read(cl_sk)
+        self.assertIn("_atlas/procedures/close.md", ag_ov)
+        self.assertIn("skills/atlas-close/SKILL.md", ag_ov)
+        self.assertIn("skills/atlas-close/SKILL.md", cl_ov)
+
+        out_ov = self.hook("claude", "prompt", {"prompt": "Kann der Chat weg?", "cwd": fwd(self.root), "session_id": "v210-ov"})
+        self.assertIn("Atlas close ->", out_ov)
+        self.assertIn("skills/atlas-close/SKILL.md", out_ov)
+
+        # Router lists /atlas-close and token budget check stays clean
+        self.assertIn("/atlas-close", self.read(os.path.join(self.brain, "ROUTER.md")))
+        chk = self.atlas("check", "--tokens").stdout
+        self.assertIn("0 error(s)", chk)
+
 
 if __name__ == "__main__":
     os.makedirs(BASE_DIR, exist_ok=True)

@@ -47,7 +47,8 @@ Every request goes to one of three places:
   credential stores (browser passwords, keychains, private keys) on your own.
 - Write content in {{LANGUAGE}}; core folder names stay English.
 - Skills: `/atlas-brief` · `/atlas-calendar` · `/atlas-coach` · `/atlas-mail` · `/atlas-sort` · `/atlas-learn` ·
-  `/atlas-interview` · `/atlas-deep` · `/atlas-maintain` · `/atlas-check` · `/atlas-update` · `/atlas-adopt-repo`.
+  `/atlas-close` · `/atlas-interview` · `/atlas-deep` · `/atlas-maintain` · `/atlas-check` · `/atlas-update` ·
+  `/atlas-adopt-repo`.
   Tool: `python3 -I brain/_atlas/tools/atlas.py` (Windows: `python -I`).
 
 <!-- atlas:core:end -->

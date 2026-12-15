@@ -2,6 +2,13 @@
 
 Written for users: `/atlas-update` shows the sections between the installed and the new version.
 
+## [2.1.0] - 2026-12-15
+
+- **Built-In `/atlas-close` Core Skill — Ready-to-Delete Chat Close Gate (`core/skills/atlas-close/SKILL.md`, `core/procedures/close.md`, `core/hooks/atlas_hook.py`, `atlas_lib/cli_core.py`, `core/templates/router.md`):**
+  - **End-of-Chat Gate for Every Atlas User:** Added `/atlas-close` as a first-class core skill that scans the conversation for missed facts, to-dos, user pushbacks, and tool/workflow gotchas, applies reusable lessons directly (`brain/howto/`, `brain/skills/` + re-wire), runs `atlas.py check` / `check --fix`, commits & pushes `brain/` and touched code repositories according to repository policy (respecting local-only repos and `Never miss` gates), and returns a concise, unambiguous `GO` (safe to delete) or `HOLD` (only for genuine unresolved blockers) verdict.
+  - **Deterministic `CLOSE_RX` Prompt Routing & `atlas.py trace` Parity:** Prompt hook detects `/atlas-close` and natural German/English close phrases (*"chat löschen"*, *"chat schließen"*, *"kann der chat weg"*, *"auf dein go"*, *"ready to delete"*, *"safe to delete"*, *"close this chat"*) outside code-project silence (while `/atlas-close` works everywhere without poisoning session project mode), clears stale coach follow-up mode, and exposes `domain_routers.close` in `atlas.py trace`.
+  - **Seamless Core Overlay Support:** Users who already maintain a custom `brain/skills/atlas-close/SKILL.md` keep their personal rules automatically untouched across updates — both `atlas.py wire` and the `CLOSE_RX` hook pointer automatically reference the user's overlay alongside `brain/_atlas/procedures/close.md`.
+
 ## [2.0.11] - 2026-12-12
 
 - **PreToolUse Deep Adversarial Hardening (Charter §4, Shell Control Flow, Heredocs/Pipes, Inline Aliases, CLI Flags & Calendar Symlinks in `core/hooks/atlas_hook.py`):**
